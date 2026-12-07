@@ -613,7 +613,7 @@ async function loadGit() {
   const [st, diff, br] = await Promise.all([
     api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/status`),
     api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/diff`),
-    api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/branches`).catch(() => ({ branches: [], current: st?.branch || 'main' })),
+    api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/branches`).catch(() => ({ branches: [], current: '' })),
   ]);
   const cur = br.current || st.branch || 'main';
   $('gitBranchLabel').textContent = `Branch: ${cur}`;
