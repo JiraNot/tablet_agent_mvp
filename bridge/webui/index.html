@@ -65,11 +65,15 @@
             <button type="button" class="tab-btn" data-view="terminal" role="tab" aria-selected="false">Terminal</button>
             <button type="button" class="tab-btn" data-view="git" role="tab" aria-selected="false">Git</button>
             <button type="button" class="tab-btn" data-view="preview" role="tab" aria-selected="false">Preview</button>
+            <button type="button" class="tab-btn" data-view="docker" role="tab" aria-selected="false">Docker</button>
           </div>
           <div class="tool-buttons">
+            <button type="button" class="chip-btn" id="btnInstructions">AGENTS.md</button>
+            <button type="button" class="chip-btn" id="btnMemory">Memory</button>
             <button type="button" class="chip-btn" id="btnCoolify">Coolify</button>
             <button type="button" class="chip-btn" id="btnSkills">Skills</button>
             <button type="button" class="chip-btn" id="btnMcp">MCP</button>
+            <button type="button" class="chip-btn" id="btnExportZip">Export .zip</button>
             <button type="button" class="chip-btn" id="btnToken">Token</button>
           </div>
         </nav>
@@ -209,6 +213,30 @@
             <pre class="mono-box preview-logs" id="previewLogs"></pre>
           </div>
         </section>
+
+        <!-- DOCKER VIEW -->
+        <section class="view-panel" id="view-docker" aria-label="Docker Compose">
+          <div class="pane-head">
+            <span id="dockerStatusLabel">Docker Compose</span>
+            <div class="row-actions">
+              <button type="button" class="chip-btn" id="btnDockerRefresh">Refresh</button>
+              <button type="button" class="primary-btn small" id="btnDockerUp">Up -d</button>
+              <button type="button" class="chip-btn" id="btnDockerRestart">Restart</button>
+              <button type="button" class="danger-btn small" id="btnDockerDown">Down</button>
+              <button type="button" class="chip-btn" id="btnDockerLogs">Logs</button>
+            </div>
+          </div>
+          <div class="git-grid">
+            <div class="card">
+              <h3>Containers</h3>
+              <pre class="mono-box" id="dockerContainersBox">Select a project and click Refresh.</pre>
+            </div>
+            <div class="card">
+              <h3>Compose Logs</h3>
+              <pre class="mono-box" id="dockerLogsBox">Click Logs to inspect container output.</pre>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -322,6 +350,15 @@
           <input type="checkbox" id="chkCodexBypass">
         </label>
         <div class="card">
+          <h3>Webhook Notifications (ntfy / Discord / Telegram)</h3>
+          <p class="muted" id="webhookStatusText">Not configured</p>
+          <input id="webhookUrlInput" type="url" placeholder="https://ntfy.sh/my-omnidev-topic or Discord/Telegram webhook">
+          <div class="row-actions">
+            <button type="button" class="primary-btn small" id="btnSaveWebhook">Save Webhook</button>
+            <button type="button" class="chip-btn" id="btnTestWebhook">Test Notification</button>
+          </div>
+        </div>
+        <div class="card">
           <h3>Available CLI Agents</h3>
           <pre class="mono-box" id="settingsAgentsBox">Loading…</pre>
         </div>
@@ -330,6 +367,32 @@
           <pre class="mono-box" id="settingsSlmBox">Loading…</pre>
         </div>
       </div>
+    </div>
+  </dialog>
+
+  <!-- INSTRUCTIONS DIALOG -->
+  <dialog id="dlgInstructions" class="wide-dialog" aria-labelledby="dlgInstructionsTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgInstructionsTitle">Project Instructions (AGENTS.md)</h1>
+        <button type="button" class="icon-btn" data-close="dlgInstructions" aria-label="Close">✕</button>
+      </div>
+      <textarea class="code-editor" id="instructionsEditor" rows="14" placeholder="# Project guidelines for AI agents..."></textarea>
+      <div class="modal-actions">
+        <button type="button" class="ghost-btn" data-close="dlgInstructions">Cancel</button>
+        <button type="button" class="primary-btn" id="btnSaveInstructions">Save AGENTS.md</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MEMORY DIALOG -->
+  <dialog id="dlgMemory" class="wide-dialog" aria-labelledby="dlgMemoryTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgMemoryTitle">Hermes Memory (.agents/memory.md)</h1>
+        <button type="button" class="icon-btn" data-close="dlgMemory" aria-label="Close">✕</button>
+      </div>
+      <pre class="mono-box" id="memoryBox">Loading…</pre>
     </div>
   </dialog>
 

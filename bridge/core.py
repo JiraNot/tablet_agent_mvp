@@ -707,13 +707,19 @@ class LocalCore:
             rows = db.execute('SELECT key, value FROM settings').fetchall()
         raw = {r['key']: r['value'] for r in rows}
         default_app_server = 'true' if os.environ.get('TABLET_AGENT_EMBEDDED') == '1' else 'false'
+        wh = raw.get('notify_webhook_url', '').strip()
+        wh_hint = f"...{wh[-6:]}" if len(wh) > 10 else ('configured' if wh else '')
         return {
             'codex_proot_sandbox_bypass': raw.get('codex_proot_sandbox_bypass', 'false') == 'true',
             'codex_use_app_server': raw.get('codex_use_app_server', default_app_server) == 'true',
+            'notify_webhook_configured': bool(wh),
+            'notify_webhook_hint': wh_hint,
+            'notify_on_complete': raw.get('notify_on_complete', 'true') == 'true',
+            'notify_on_approval': raw.get('notify_on_approval', 'true') == 'true',
         }
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
-        for key in ('codex_proot_sandbox_bypass', 'codex_use_app_server'):
+        for key in ('codex_proot_sandbox_bypass', 'codex_use_app_server', 'notify_on_complete', 'notify_on_approval'):
             if key in patch:
                 val = patch[key]
                 if not isinstance(val, bool):
@@ -723,7 +729,68 @@ class LocalCore:
                         'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                         (key, 'true' if val else 'false')
                     )
+        if 'notify_webhook_url' in patch:
+            wh = str(patch.get('notify_webhook_url') or '').strip()
+            if wh and not (wh.startswith('https://') or wh.startswith('http://')):
+                raise BridgeError('notify_webhook_url must start with https:// or http://')
+            with self._db() as db:
+                db.execute(
+                    'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                    ('notify_webhook_url', wh)
+                )
         return self.get_settings()
+
+    def _get_webhook_url(self) -> tuple[str, bool, bool]:
+        with self._db() as db:
+            rows = db.execute("SELECT key, value FROM settings WHERE key IN ('notify_webhook_url','notify_on_complete','notify_on_approval')").fetchall()
+        raw = {r['key']: r['value'] for r in rows}
+        return (
+            raw.get('notify_webhook_url', '').strip(),
+            raw.get('notify_on_complete', 'true') == 'true',
+            raw.get('notify_on_approval', 'true') == 'true',
+        )
+
+    def _dispatch_webhook(self, url: str, title: str, message: str) -> dict[str, Any]:
+        import urllib.request
+        safe_title = REDACTION.sub('[REDACTED]', title)[:120]
+        safe_msg = REDACTION.sub('[REDACTED]', message)[:1200]
+        low = url.lower()
+        if 'ntfy.sh' in low or '/ntfy' in low:
+            data = f"{safe_title}\n{safe_msg}".encode('utf-8')
+            headers = {'Title': safe_title, 'Content-Type': 'text/plain; charset=utf-8'}
+        elif 'discord.com/api/webhooks' in low or 'hooks.slack.com' in low:
+            data = json.dumps({'content': f'**{safe_title}**\n{safe_msg}', 'text': f'*{safe_title}*\n{safe_msg}'}).encode('utf-8')
+            headers = {'Content-Type': 'application/json'}
+        elif 'api.telegram.org' in low:
+            data = json.dumps({'text': f'{safe_title}\n{safe_msg}'}).encode('utf-8')
+            headers = {'Content-Type': 'application/json'}
+        else:
+            data = json.dumps({'event': 'omnidev', 'title': safe_title, 'message': safe_msg}).encode('utf-8')
+            headers = {'Content-Type': 'application/json'}
+        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return {'ok': True, 'status': resp.status}
+
+    def _notify_webhook_async(self, title: str, message: str):
+        try:
+            url, _, _ = self._get_webhook_url()
+            if not url:
+                return
+            threading.Thread(target=lambda: self._safe_webhook(url, title, message), daemon=True).start()
+        except Exception:
+            pass
+
+    def _safe_webhook(self, url: str, title: str, message: str):
+        try:
+            self._dispatch_webhook(url, title, message)
+        except Exception:
+            pass
+
+    def test_webhook(self) -> dict[str, Any]:
+        url, _, _ = self._get_webhook_url()
+        if not url:
+            raise BridgeError('Webhook URL not configured')
+        return self._dispatch_webhook(url, 'OmniDev Studio Test', 'Webhook notifications are connected and working.')
 
     def _project(self, name: str) -> Path:
         if not NAME_RE.fullmatch(name) or name in {'.', '..'}:
@@ -971,6 +1038,19 @@ class LocalCore:
                     return
             db.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE id=?", vals)
         self.append(task, 'status', status)
+        if status in {'COMPLETED', 'FAILED', 'NEEDS_VERIFICATION', 'PLANNED', 'WAITING_APPROVAL'}:
+            try:
+                url, on_done, on_appr = self._get_webhook_url()
+                if url and ((status == 'WAITING_APPROVAL' and on_appr) or (status != 'WAITING_APPROVAL' and on_done)):
+                    rec = self.task(task)
+                    proj = rec.get('project', '')
+                    prompt_preview = (rec.get('prompt') or '')[:120]
+                    self._notify_webhook_async(
+                        f'OmniDev [{proj}] {status}',
+                        f'Task {task[:8]} ({rec.get("mode", "build")}): {prompt_preview}'
+                    )
+            except Exception:
+                pass
 
     def tasks(self, project: str | None = None) -> list[dict[str, Any]]:
         sql = 'SELECT * FROM tasks'; params=[]
@@ -1231,6 +1311,69 @@ class LocalCore:
                 daemon=True,
                 name=f'task-{next_tid[:8]}'
             ).start()
+
+    def docker_status(self, project: str) -> dict[str, Any]:
+        base = self._project(project)
+        compose_files = [n for n in ('docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml') if (base / n).is_file()]
+        docker_cmd = shutil.which('docker')
+        if not docker_cmd:
+            return {'available': False, 'has_compose': bool(compose_files), 'compose_files': compose_files, 'containers': [], 'error': 'docker CLI not installed on server'}
+        try:
+            res = subprocess.run([docker_cmd, 'compose', 'ps', '--format', 'json'], cwd=base, capture_output=True, text=True, timeout=10)
+            containers = []
+            for line in (res.stdout or '').splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                    if isinstance(item, list):
+                        containers.extend(item)
+                    elif isinstance(item, dict):
+                        containers.append(item)
+                except Exception:
+                    pass
+            return {'available': True, 'has_compose': bool(compose_files), 'compose_files': compose_files, 'containers': containers, 'error': '' if res.returncode == 0 else (res.stderr or '').strip()[:300]}
+        except Exception as e:
+            return {'available': True, 'has_compose': bool(compose_files), 'compose_files': compose_files, 'containers': [], 'error': str(e)[:200]}
+
+    def docker_action(self, project: str, action: str, service: str = '') -> dict[str, Any]:
+        base = self._project(project)
+        act = (action or '').strip().lower()
+        if act not in {'up', 'down', 'restart', 'pull'}:
+            raise BridgeError('Invalid docker action; expected up, down, restart, or pull')
+        docker_cmd = shutil.which('docker')
+        if not docker_cmd:
+            raise BridgeError('docker CLI not installed on server', 400)
+        args = [docker_cmd, 'compose', act]
+        if act == 'up':
+            args.append('-d')
+        svc = (service or '').strip()
+        if svc:
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+', svc):
+                raise BridgeError('Invalid service name')
+            args.append(svc)
+        res = subprocess.run(args, cwd=base, capture_output=True, text=True, timeout=60)
+        out = REDACTION.sub('[REDACTED]', (res.stdout or '') + '\n' + (res.stderr or '')).strip()[-2500:]
+        if res.returncode != 0:
+            raise BridgeError(out or f'docker compose {act} failed', 400)
+        return {'ok': True, 'action': act, 'output': out}
+
+    def docker_logs(self, project: str, service: str = '', tail: int = 120) -> dict[str, Any]:
+        base = self._project(project)
+        docker_cmd = shutil.which('docker')
+        if not docker_cmd:
+            raise BridgeError('docker CLI not installed on server', 400)
+        n = max(10, min(500, int(tail)))
+        args = [docker_cmd, 'compose', 'logs', '--no-color', '--tail', str(n)]
+        svc = (service or '').strip()
+        if svc:
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+', svc):
+                raise BridgeError('Invalid service name')
+            args.append(svc)
+        res = subprocess.run(args, cwd=base, capture_output=True, text=True, timeout=15)
+        logs = REDACTION.sub('[REDACTED]', (res.stdout or '') + '\n' + (res.stderr or '')).strip()[-8000:]
+        return {'logs': logs, 'returncode': res.returncode}
 
     def export_project(self, project: str, export_dir: Path | None = None, include_env: bool = False) -> dict[str, Any]:
         base = self._project(project)

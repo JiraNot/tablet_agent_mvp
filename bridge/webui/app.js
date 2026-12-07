@@ -17,6 +17,7 @@ const state = {
   termSeq: 0,
   pollTimer: null,
   termTimer: null,
+  eventSource: null,
 };
 
 document.documentElement.dataset.theme = state.theme;
@@ -113,6 +114,7 @@ async function switchView(view) {
   if (view === 'files') await loadFiles(state.fileDir);
   if (view === 'git') await loadGit();
   if (view === 'preview') await loadPreview();
+  if (view === 'docker') await loadDocker();
 }
 
 async function bootstrap() {
@@ -263,6 +265,10 @@ $('btnNewSession').addEventListener('click', () => {
 
 async function loadSelectedTask(reset = false) {
   clearTimeout(state.pollTimer);
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
   if (!state.selectedTask) {
     $('activeTaskTitle').textContent = 'New Session';
     $('activeTaskSub').textContent = state.selectedProject || 'No project selected';
@@ -278,7 +284,7 @@ async function loadSelectedTask(reset = false) {
   $('activeTaskTitle').textContent = (task.prompt || task.id).slice(0, 64);
   $('activeTaskSub').textContent = `${task.project} · ${task.agent || 'codex'} · ${task.id.slice(0, 8)}`;
 
-  const active = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING'].includes(task.status);
+  const active = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING', 'WAITING_APPROVAL'].includes(task.status);
   $('taskStatusBanner').hidden = false;
   $('taskStatusText').textContent = `Status: ${task.status}${task.verify_summary ? ' — ' + task.verify_summary : ''}`;
   $('btnCancelTask').hidden = !active;
@@ -294,8 +300,41 @@ async function loadSelectedTask(reset = false) {
   renderChat();
 
   if (active) {
-    state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1500);
+    startTaskStream(state.selectedTask);
   }
+}
+
+function startTaskStream(tid) {
+  if (typeof EventSource === 'undefined') {
+    state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1500);
+    return;
+  }
+  const es = new EventSource(`/v1/tasks/${encodeURIComponent(tid)}/stream?after=${state.afterSeq}`);
+  state.eventSource = es;
+  es.addEventListener('task_event', (msg) => {
+    try {
+      const ev = JSON.parse(msg.data);
+      const seq = Number(ev.seq || 0);
+      if (seq > state.afterSeq) {
+        state.events.push(ev);
+        state.afterSeq = seq;
+        if (ev.kind === 'approval') {
+          api('GET', `/v1/tasks/${encodeURIComponent(tid)}/approvals`).then((r) => renderApprovals(r.approvals || [])).catch(() => {});
+        }
+        renderChat();
+      }
+    } catch { /* ignore */ }
+  });
+  es.addEventListener('task_status', (msg) => {
+    es.close();
+    if (state.eventSource === es) state.eventSource = null;
+    loadSelectedTask(false).catch(() => {});
+  });
+  es.onerror = () => {
+    es.close();
+    if (state.eventSource === es) state.eventSource = null;
+    state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1800);
+  };
 }
 
 function renderApprovals(list) {
@@ -839,6 +878,9 @@ $('btnCoolifyOverview').addEventListener('click', async () => {
 $('btnSettings').addEventListener('click', () => safeRun(async () => {
   const [st, ag, slm] = await Promise.all([api('GET', '/v1/settings'), api('GET', '/v1/agents'), api('GET', '/v1/slm/status')]);
   $('chkCodexBypass').checked = Boolean(st.codex_proot_sandbox_bypass);
+  $('webhookStatusText').textContent = st.notify_webhook_configured
+    ? `Configured (${st.notify_webhook_hint || 'active'})`
+    : 'Not configured';
   $('settingsAgentsBox').textContent = JSON.stringify(ag.agents || [], null, 2);
   $('settingsSlmBox').textContent = JSON.stringify(slm, null, 2);
   $('dlgSettings').showModal();
@@ -847,5 +889,68 @@ $('chkCodexBypass').addEventListener('change', () => safeRun(async () => {
   await api('PUT', '/v1/settings', { codex_proot_sandbox_bypass: $('chkCodexBypass').checked });
   showToast('Settings saved');
 }));
+$('btnSaveWebhook').addEventListener('click', () => safeRun(async () => {
+  const res = await api('PUT', '/v1/settings', { notify_webhook_url: $('webhookUrlInput').value.trim() });
+  $('webhookStatusText').textContent = res.notify_webhook_configured
+    ? `Configured (${res.notify_webhook_hint || 'active'})`
+    : 'Not configured';
+  $('webhookUrlInput').value = '';
+  showToast('Webhook saved');
+}));
+$('btnTestWebhook').addEventListener('click', () => safeRun(async () => {
+  await api('POST', '/v1/settings/test-webhook', {});
+  showToast('Test notification sent');
+}));
+
+// Docker View
+async function loadDocker() {
+  if (!state.selectedProject) return;
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/docker`);
+  $('dockerStatusLabel').textContent = res.available
+    ? (res.has_compose ? `Compose (${(res.compose_files || []).join(', ')})` : 'Docker ready (no compose file)')
+    : 'Docker CLI not installed on server';
+  $('dockerContainersBox').textContent = res.error || JSON.stringify(res.containers || [], null, 2);
+}
+async function runDockerAction(action) {
+  if (!state.selectedProject) return showToast('Select a project first');
+  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/docker/action`, { action });
+  $('dockerLogsBox').textContent = res.output || `docker compose ${action} completed`;
+  await loadDocker();
+  showToast(`Docker ${action} done`);
+}
+$('btnDockerRefresh').addEventListener('click', () => safeRun(loadDocker));
+$('btnDockerUp').addEventListener('click', () => safeRun(() => runDockerAction('up')));
+$('btnDockerRestart').addEventListener('click', () => safeRun(() => runDockerAction('restart')));
+$('btnDockerDown').addEventListener('click', () => safeRun(() => runDockerAction('down')));
+$('btnDockerLogs').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return;
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/docker/logs`);
+  $('dockerLogsBox').textContent = res.logs || '(no logs)';
+}));
+
+// Instructions (AGENTS.md), Memory & Export .zip
+$('btnInstructions').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/instructions`);
+  $('instructionsEditor').value = res.content || '';
+  $('dlgInstructions').showModal();
+}));
+$('btnSaveInstructions').addEventListener('click', () => safeRun(async () => {
+  await api('PUT', `/v1/projects/${encodeURIComponent(state.selectedProject)}/instructions`, {
+    content: $('instructionsEditor').value,
+  });
+  $('dlgInstructions').close();
+  showToast('Saved AGENTS.md');
+}));
+$('btnMemory').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/memory`);
+  $('memoryBox').textContent = res.content || '(no Hermes memory recorded yet)';
+  $('dlgMemory').showModal();
+}));
+$('btnExportZip').addEventListener('click', () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  window.open(`/v1/projects/${encodeURIComponent(state.selectedProject)}/export/download`, '_blank', 'noopener');
+});
 
 bootstrap();

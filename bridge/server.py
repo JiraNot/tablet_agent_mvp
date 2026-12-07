@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import sys
+import time
 import traceback
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -119,6 +120,40 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self.reply(502, {'error': f'Preview proxy failed: {e}'})
 
+    def _stream_task_events(self, tid: str, after: int):
+        if not self._has_valid_auth():
+            return self.reply(401, {'error': 'Invalid device token'})
+        self.core.task(tid)
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'keep-alive')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+        cursor = after
+        terminal = {'PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED', 'CANCELLED', 'BLOCKED_SETUP', 'INTERRUPTED'}
+        last_ping = time.time()
+        try:
+            while True:
+                page = self.core.events_page(tid, cursor)
+                for ev in page.get('events', []):
+                    cursor = max(cursor, int(ev.get('seq', 0)))
+                    chunk = f"id: {cursor}\nevent: task_event\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    self.wfile.write(chunk.encode('utf-8'))
+                t = self.core.task(tid)
+                if t.get('status') in terminal:
+                    done_chunk = f"event: task_status\ndata: {json.dumps({'status': t.get('status'), 'verify_summary': t.get('verify_summary', '')}, ensure_ascii=False)}\n\n"
+                    self.wfile.write(done_chunk.encode('utf-8'))
+                    self.wfile.flush()
+                    break
+                if time.time() - last_ping >= 10:
+                    self.wfile.write(b': keepalive\n\n')
+                    last_ping = time.time()
+                self.wfile.flush()
+                time.sleep(0.35)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
     def _serve_webui(self, rel_path: str):
         clean = (rel_path or 'index.html').lstrip('/')
         if not clean:
@@ -175,10 +210,26 @@ class Handler(BaseHTTPRequestHandler):
             prev_proj = self._cookie_value('omnidev_preview_proj')
             if sess and prev_proj and secrets.compare_digest(sess, self._session_cookie_value()):
                 return self._proxy_preview(prev_proj, path.path.lstrip('/'), path.query)
+        method=self.command
+        if len(seg)>=3 and seg[:2]==['v1','tasks'] and len(seg)==4 and seg[3]=='stream' and method=='GET':
+            try: after=int(q.get('after',[0])[0])
+            except (ValueError,TypeError): raise BridgeError('Invalid sequence')
+            return self._stream_task_events(seg[2], after)
+        if len(seg)>=4 and seg[:2]==['v1','projects'] and seg[3]=='export' and len(seg)==5 and seg[4]=='download' and method=='GET':
+            if not self._has_valid_auth():
+                return self.reply(401,{'error':'Invalid device token'})
+            res=self.core.export_project(seg[2])
+            data=Path(res['path']).read_bytes()
+            self.send_response(200)
+            self.send_header('Content-Type','application/zip')
+            self.send_header('Content-Disposition',f'attachment; filename="{res["filename"]}"')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         bearer=self.headers.get('Authorization','')
         if not secrets.compare_digest(bearer,'Bearer '+self.core.token):
             return self.reply(401,{'error':'Invalid device token'})
-        method=self.command
         if seg==['v1','auth','session'] and method=='POST':
             payload=json.dumps({'ok':True}).encode('utf-8')
             self.send_response(200)
@@ -210,6 +261,8 @@ class Handler(BaseHTTPRequestHandler):
         if seg==['v1','settings']:
             if method=='GET':return self.reply(200,self.core.get_settings())
             if method=='PUT':return self.reply(200,self.core.update_settings(self._body()))
+        if seg==['v1','settings','test-webhook'] and method=='POST':
+            return self.reply(200,self.core.test_webhook())
         if seg==['v1','tasks']:
             if method=='GET':return self.reply(200,{'tasks':self.core.tasks(q.get('project',[None])[0])})
             if method=='POST':
@@ -357,6 +410,16 @@ class Handler(BaseHTTPRequestHandler):
             if len(seg)>=4 and seg[3]=='pwa':
                 if len(seg)==5 and seg[4]=='configure' and method=='POST':
                     return self.reply(200,self.core.pwa_configure(name))
+            if len(seg)>=4 and seg[3]=='docker':
+                if len(seg)==4 and method=='GET':
+                    return self.reply(200,self.core.docker_status(name))
+                if len(seg)==5 and seg[4]=='action' and method=='POST':
+                    obj=self._body()
+                    return self.reply(200,self.core.docker_action(name,str(obj.get('action','')),str(obj.get('service',''))))
+                if len(seg)==5 and seg[4]=='logs' and method=='GET':
+                    svc=str(q.get('service',[''])[0])
+                    tail=int(q.get('tail',['120'])[0])
+                    return self.reply(200,self.core.docker_logs(name,svc,tail))
         if len(seg)==3 and seg[0]=='v1' and seg[1]=='coolify' and method=='POST':
             obj=self._body()
             u, t = str(obj.get('url','')), str(obj.get('token',''))

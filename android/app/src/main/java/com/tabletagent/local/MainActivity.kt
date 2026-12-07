@@ -2633,6 +2633,70 @@ private fun SettingsScreen(
                         }
                     }
                 }
+
+                // Server Webhook Notifications (ntfy / Discord / Telegram)
+                var whUrl by remember { mutableStateOf("") }
+                var whHint by remember { mutableStateOf("") }
+                var whStatus by remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(online, api) {
+                    if (online && api != null) {
+                        runCatching { api.settings() }.onSuccess { s ->
+                            whHint = if (s.optBoolean("notify_webhook_configured", false)) {
+                                "Configured (${s.optString("notify_webhook_hint", "active")})"
+                            } else "Not configured"
+                        }
+                    }
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Notifications, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Webhook Notifications (ntfy / Discord / Telegram)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Text(whHint.ifBlank { "Notify phone/tablet when tasks complete or need approval" }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        OutlinedTextField(
+                            value = whUrl,
+                            onValueChange = { whUrl = it },
+                            label = { Text("Webhook URL (leave blank + Save to clear)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        whStatus?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                enabled = online && api != null,
+                                onClick = {
+                                    scope.launch {
+                                        runCatching { api?.updateWebhookUrl(whUrl.trim()) }
+                                            .onSuccess { res ->
+                                                whHint = if (res?.optBoolean("notify_webhook_configured", false) == true) "Configured (${res.optString("notify_webhook_hint", "active")})" else "Not configured"
+                                                whUrl = ""
+                                                whStatus = "Webhook saved"
+                                            }
+                                            .onFailure { whStatus = it.message ?: "Failed" }
+                                    }
+                                }
+                            ) { Text("Save Webhook") }
+                            OutlinedButton(
+                                enabled = online && api != null,
+                                onClick = {
+                                    scope.launch {
+                                        runCatching { api?.testWebhook() }
+                                            .onSuccess { whStatus = "Test notification sent" }
+                                            .onFailure { whStatus = it.message ?: "Test failed" }
+                                    }
+                                }
+                            ) { Text("Test") }
+                        }
+                    }
+                }
             }
 
             1 -> {

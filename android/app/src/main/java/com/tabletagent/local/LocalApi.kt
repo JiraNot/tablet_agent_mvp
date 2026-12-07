@@ -260,4 +260,16 @@ class LocalApi(
         request("POST", "/v1/mcp/toggle", JSONObject().put("id", id).put("enabled", enabled))
     suspend fun deleteMcpServer(id: String): JSONObject =
         request("POST", "/v1/mcp/delete", JSONObject().put("id", id))
+
+    // Docker Compose & Webhook Notifications API
+    suspend fun dockerStatus(project: String): JSONObject =
+        request("GET", "/v1/projects/${encode(project)}/docker")
+    suspend fun dockerAction(project: String, action: String, service: String = ""): JSONObject =
+        request("POST", "/v1/projects/${encode(project)}/docker/action", JSONObject().put("action", action).put("service", service))
+    suspend fun dockerLogs(project: String, service: String = "", tail: Int = 120): JSONObject =
+        request("GET", "/v1/projects/${encode(project)}/docker/logs?service=${encode(service)}&tail=$tail")
+    suspend fun updateWebhookUrl(url: String): JSONObject =
+        request("PUT", "/v1/settings", JSONObject().put("notify_webhook_url", url))
+    suspend fun testWebhook(): JSONObject =
+        request("POST", "/v1/settings/test-webhook", JSONObject())
 }

@@ -70,6 +70,43 @@ class WebUiTests(unittest.TestCase):
             urlopen(req2, timeout=4)
         self.assertEqual(e2.exception.code, 503)
 
+    def test_webhook_settings_masked_and_docker_and_export_download(self):
+        import json
+        self.core.create_project('demo2')
+        # Save webhook URL and confirm GET /v1/settings masks it
+        req = Request(
+            self.base + '/v1/settings',
+            data=json.dumps({'notify_webhook_url': 'https://ntfy.sh/secret_topic_123'}).encode('utf-8'),
+            headers={'Authorization': 'Bearer ' + self.core.token, 'Content-Type': 'application/json'},
+            method='PUT',
+        )
+        with urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read())
+            self.assertTrue(data['notify_webhook_configured'])
+            self.assertNotIn('secret_topic_123', json.dumps(data))
+
+        # Docker status & invalid action validation
+        req_dk = Request(self.base + '/v1/projects/demo2/docker', headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(req_dk, timeout=4) as resp:
+            dk = json.loads(resp.read())
+            self.assertIn('containers', dk)
+        req_bad = Request(
+            self.base + '/v1/projects/demo2/docker/action',
+            data=json.dumps({'action': 'rm -rf'}).encode('utf-8'),
+            headers={'Authorization': 'Bearer ' + self.core.token, 'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with self.assertRaises(HTTPError) as e:
+            urlopen(req_bad, timeout=4)
+        self.assertEqual(e.exception.code, 400)
+
+        # Export zip download
+        req_zip = Request(self.base + '/v1/projects/demo2/export/download', headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(req_zip, timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get('Content-Type'), 'application/zip')
+            self.assertTrue(resp.read().startswith(b'PK'))
+
 
 if __name__ == '__main__':
     unittest.main()
