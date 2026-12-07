@@ -42,20 +42,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.tabletagent.local.runtime.AllCliAuthStatus
-import com.tabletagent.local.runtime.BootstrapManager
-import com.tabletagent.local.runtime.BootstrapStatus
-import com.tabletagent.local.runtime.CliAuthManager
-import com.tabletagent.local.runtime.CliInstaller
 import com.tabletagent.local.runtime.CliVersions
-import com.tabletagent.local.runtime.EmbeddedBridgeManager
-import com.tabletagent.local.runtime.EmbeddedBridgeStatus
-import com.tabletagent.local.runtime.ExecutionResult
 import com.tabletagent.local.runtime.ProviderKeySummary
 import com.tabletagent.local.runtime.SecureSecrets
 import com.tabletagent.local.ui.AionClaudeAgentPane
 import com.tabletagent.local.ui.AionClaudeSidebar
 import com.tabletagent.local.ui.ClaudeCodeTopBar
-import com.tabletagent.local.ui.CliOAuthDialog
 import com.tabletagent.local.ui.CodeEditorWithLineNumbers
 import com.tabletagent.local.ui.CoolifyDialog
 import com.tabletagent.local.ui.GitHubUnifiedAccountCard
@@ -118,23 +110,18 @@ fun TabletAgentApp() {
     val scope = rememberCoroutineScope()
     var token by remember { mutableStateOf(SecureDeviceToken.get(context)) }
     var remoteConfig by remember { mutableStateOf(SecureRemoteBridge.load(context)) }
-    val bridgeStatus by EmbeddedBridgeManager.status.collectAsState()
-    val bridgePort by EmbeddedBridgeManager.port.collectAsState()
-    val api = remember(token, bridgePort, remoteConfig) {
-        if (remoteConfig.enabled && remoteConfig.remoteUrl.isNotBlank()) {
-            val headers = buildMap {
-                if (remoteConfig.cfClientId.isNotBlank()) put("CF-Access-Client-Id", remoteConfig.cfClientId)
-                if (remoteConfig.cfClientSecret.isNotBlank()) put("CF-Access-Client-Secret", remoteConfig.cfClientSecret)
-            }
-            LocalApi(
-                deviceToken = remoteConfig.remoteToken.ifBlank { token },
-                port = bridgePort,
-                baseUrl = remoteConfig.remoteUrl,
-                extraHeaders = headers
-            )
-        } else {
-            LocalApi(token, bridgePort)
+    val bridgePort = 8765
+    val api = remember(token, remoteConfig) {
+        val headers = buildMap {
+            if (remoteConfig.cfClientId.isNotBlank()) put("CF-Access-Client-Id", remoteConfig.cfClientId)
+            if (remoteConfig.cfClientSecret.isNotBlank()) put("CF-Access-Client-Secret", remoteConfig.cfClientSecret)
         }
+        LocalApi(
+            deviceToken = remoteConfig.remoteToken.ifBlank { token },
+            port = bridgePort,
+            baseUrl = remoteConfig.remoteUrl.takeIf { it.isNotBlank() },
+            extraHeaders = headers
+        )
     }
     var bridgeRuntime by remember { mutableStateOf("") }
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -197,11 +184,9 @@ fun TabletAgentApp() {
         }
     }
     var tokenEntry by remember { mutableStateOf(token) }
-    val bootstrapStatus by BootstrapManager.status.collectAsState()
-    val isRuntimeReady = remember(bootstrapStatus) { BootstrapManager.isReady(context) }
+    val isRuntimeReady = remember(remoteConfig, online) { online && remoteConfig.remoteUrl.isNotBlank() }
     var cliVersions by remember { mutableStateOf<CliVersions?>(null) }
     var installingCli by remember { mutableStateOf<String?>(null) }
-    val oauthState by CliAuthManager.oauthState.collectAsState()
     var cliAuthStatus by remember { mutableStateOf(AllCliAuthStatus()) }
     var keySummary by remember { mutableStateOf(SecureSecrets.getSummary(context)) }
     var authBusy by remember { mutableStateOf(false) }
@@ -372,27 +357,8 @@ fun TabletAgentApp() {
     }
 
     LaunchedEffect(Unit) {
-        if (!BootstrapManager.isReady(context)) {
-            BootstrapManager.bootstrapIfNeeded(context)
-        } else {
-            BootstrapManager.ensureRuntimeDirs(context)
-        }
-        if (BootstrapManager.isReady(context)) {
-            val ensured = EmbeddedBridgeManager.ensureDeviceToken(context)
-            if (ensured.isNotBlank()) {
-                token = ensured
-                tokenEntry = ensured
-            }
-            EmbeddedBridgeManager.startIfNeeded(context)
-            cliVersions = CliInstaller.getInstalledVersions(context)
-            cliAuthStatus = CliAuthManager.getAuthStatus(context)
-        }
-    }
-
-    LaunchedEffect(oauthState.completed) {
-        if (oauthState.completed && BootstrapManager.isReady(context)) {
-            cliAuthStatus = CliAuthManager.getAuthStatus(context)
-            keySummary = SecureSecrets.getSummary(context)
+        if (remoteConfig.remoteUrl.isBlank()) {
+            tab = 4
         }
     }
 
@@ -654,29 +620,6 @@ fun TabletAgentApp() {
                         onViewMemory = doViewMemory
                     )
                     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        if (bootstrapStatus is BootstrapStatus.Extracting) {
-                            val ext = bootstrapStatus as BootstrapStatus.Extracting
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                shape = MaterialTheme.shapes.medium,
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                            ) {
-                                Column(Modifier.padding(12.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Default.CloudSync, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
-                                        Spacer(Modifier.width(8.dp))
-                                        Text("Setting up Standalone AI Runtime (offline ready)...", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
-                                    }
-                                    Spacer(Modifier.height(4.dp))
-                                    Text("Extracting embedded PRoot + Alpine Linux aarch64 (Node 22, Git, Python 3)...", style = MaterialTheme.typography.bodySmall)
-                                    Spacer(Modifier.height(8.dp))
-                                    LinearProgressIndicator(progress = { ext.progress }, modifier = Modifier.fillMaxWidth())
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(ext.currentFile, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                                }
-                            }
-                            Spacer(Modifier.height(6.dp))
-                        }
                         if (error.isNotBlank()) {
                             Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small) {
                                 Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -712,13 +655,13 @@ fun TabletAgentApp() {
                                 mode = mode, onMode = { mode = it },
                                 agents = availableAgents, selectedAgent = selectedAgent, onSelectAgent = { selectedAgent = it },
                                 selectedModel = selectedModel, onSelectModel = { selectedModel = it },
-                                cliAuthStatus = cliAuthStatus, isEmbeddedRuntime = isRuntimeReady,
+                                cliAuthStatus = cliAuthStatus, isEmbeddedRuntime = false,
                                 selectedProject = selectedProject, projects = projects,
                                 onSelectProject = { name ->
                                     selectedProject = name; selectedTask = ""; events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                                 },
                                 onCreateOrCloneProject = createOrCloneHandler,
-                                onSignInGitHub = { CliAuthManager.startOAuthLogin(context, "GitHub") },
+                                onSignInGitHub = { tab = 4 },
                                 cloningProject = cloningProject,
                                 onOpenSettings = { tab = 4 },
                                 tasks = tasks, selectedTask = selectedTask,
@@ -788,13 +731,13 @@ fun TabletAgentApp() {
                                             mode = mode, onMode = { mode = it },
                                             agents = availableAgents, selectedAgent = selectedAgent, onSelectAgent = { selectedAgent = it },
                                             selectedModel = selectedModel, onSelectModel = { selectedModel = it },
-                                            cliAuthStatus = cliAuthStatus, isEmbeddedRuntime = isRuntimeReady,
+                                            cliAuthStatus = cliAuthStatus, isEmbeddedRuntime = false,
                                             selectedProject = selectedProject, projects = projects,
                                             onSelectProject = { name ->
                                                 selectedProject = name; selectedTask = ""; events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                                             },
                                             onCreateOrCloneProject = createOrCloneHandler,
-                                            onSignInGitHub = { CliAuthManager.startOAuthLogin(context, "GitHub") },
+                                            onSignInGitHub = { tab = 4 },
                                             cloningProject = cloningProject,
                                             onOpenSettings = { tab = 4 },
                                             tasks = tasks, selectedTask = selectedTask,
@@ -960,84 +903,30 @@ fun TabletAgentApp() {
                         try {
                             val trimmed = tokenEntry.trim()
                             SecureDeviceToken.save(context, trimmed)
-                            EmbeddedBridgeManager.syncTokenFile(context, trimmed)
                             token = trimmed
                             error = "Device token saved"
-                            scope.launch {
-                                if (BootstrapManager.isReady(context)) {
-                                    EmbeddedBridgeManager.restart(context)
-                                }
-                            }
                         } catch (e: Exception) { notify(e) }
                     },
-                    onStart = { error = TermuxLauncher.startBridge(context) },
-                    onRestartEmbedded = {
-                        scope.launch {
-                            error = "Restarting embedded PRoot bridge..."
-                            val ok = EmbeddedBridgeManager.restart(context)
-                            error = if (ok) "Embedded PRoot bridge active on 127.0.0.1:${EmbeddedBridgeManager.port.value}"
-                            else "Embedded bridge failed to start"
-                        }
-                    },
+                    onStart = { error = "Remote Server Mode: configure Server URL in Runtime settings" },
+                    onRestartEmbedded = {},
                     online = online,
                     bridgeRuntime = bridgeRuntime,
                     bridgePort = bridgePort,
-                    bridgeStatus = bridgeStatus,
                     agents = availableAgents,
                     selectedProject = selectedProject,
                     api = api,
                     cliVersions = cliVersions,
                     installingCli = installingCli,
-                    onInstallCli = { type ->
-                        installingCli = type
-                        scope.launch {
-                            try {
-                                val res = when (type) {
-                                    "Codex" -> CliInstaller.installCodex(context)
-                                    "AGY" -> CliInstaller.installAgy(context)
-                                    "Claude" -> CliInstaller.installClaude(context)
-                                    "WebQA" -> CliInstaller.installWebQaTools(context)
-                                    else -> ExecutionResult(-1, "", "Unknown CLI")
-                                }
-                                val detail = res.stderr.ifBlank { res.stdout }.trim().takeLast(240)
-                                notify(Throwable(if (res.exitCode == 0) "$type CLI installed successfully!" else "Failed ($type): $detail"))
-                            } catch (e: Exception) {
-                                notify(e)
-                            } finally {
-                                cliVersions = CliInstaller.getInstalledVersions(context)
-                                cliAuthStatus = CliAuthManager.getAuthStatus(context)
-                                installingCli = null
-                            }
-                        }
-                    },
+                    onInstallCli = { error = "Install CLIs directly on your Linux/WSL2 server" },
                     cliAuthStatus = cliAuthStatus,
                     keySummary = keySummary,
                     authBusy = authBusy,
-                    onSignInCli = { cliType -> CliAuthManager.startOAuthLogin(context, cliType) },
-                    onSignOutCli = { cliType ->
-                        scope.launch {
-                            authBusy = true
-                            CliAuthManager.logoutCli(context, cliType)
-                                .onSuccess { error = it }
-                                .onFailure { notify(it) }
-                            cliAuthStatus = CliAuthManager.getAuthStatus(context)
-                            keySummary = SecureSecrets.getSummary(context)
-                            authBusy = false
-                        }
-                    },
+                    onSignInCli = { error = "Authenticate CLIs directly on your Linux/WSL2 server" },
+                    onSignOutCli = {},
                     onSaveProviderKey = { envName, value ->
-                        scope.launch {
-                            authBusy = true
-                            CliAuthManager.saveProviderApiKey(context, envName, value)
-                                .onSuccess {
-                                    error = it
-                                    keySummary = SecureSecrets.getSummary(context)
-                                }
-                                .onFailure { notify(it) }
-                            cliAuthStatus = CliAuthManager.getAuthStatus(context)
-                            keySummary = SecureSecrets.getSummary(context)
-                            authBusy = false
-                        }
+                        SecureSecrets.saveKey(context, envName, value)
+                        keySummary = SecureSecrets.getSummary(context)
+                        error = "Saved $envName"
                     },
                     onRefreshKeySummary = { keySummary = SecureSecrets.getSummary(context) },
                     remoteConfig = remoteConfig,
@@ -1057,20 +946,6 @@ fun TabletAgentApp() {
                 }
             }
         }
-    if (oauthState.cliType.isNotBlank()) {
-        CliOAuthDialog(
-            state = oauthState,
-            onSubmitCode = { CliAuthManager.submitPastedCode(context, it) },
-            onCancel = { CliAuthManager.cancelOAuth() },
-            onDone = {
-                CliAuthManager.cancelOAuth()
-                scope.launch {
-                    cliAuthStatus = CliAuthManager.getAuthStatus(context)
-                    keySummary = SecureSecrets.getSummary(context)
-                }
-            }
-        )
-    }
     if (createDialog) {
         var dialogTab by remember { mutableIntStateOf(0) }
         var name by remember { mutableStateOf("") }
@@ -1083,14 +958,7 @@ fun TabletAgentApp() {
         val ghSignedIn = cliAuthStatus.github.signedIn
 
         LaunchedEffect(dialogTab, ghSignedIn) {
-            if (dialogTab == 0 && ghSignedIn) {
-                loadingRepos = true
-                cloneError = ""
-                CliAuthManager.fetchGitHubUserRepos(context)
-                    .onSuccess { userRepos = it }
-                    .onFailure { cloneError = it.message ?: "Failed to fetch GitHub repos" }
-                loadingRepos = false
-            }
+            loadingRepos = false
         }
 
         AlertDialog(
@@ -1123,7 +991,7 @@ fun TabletAgentApp() {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text("Sign in to GitHub to browse & clone your repositories", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                                     Text("Authorize once via GitHub Device OAuth to see both your public and private repositories.", style = MaterialTheme.typography.bodySmall)
-                                    Button(onClick = { CliAuthManager.startOAuthLogin(context, "GitHub") }) {
+                                    Button(onClick = { createDialog = false }) {
                                         Icon(Icons.Default.Login, null, Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text("Sign in to GitHub")
@@ -2450,7 +2318,6 @@ private fun SettingsScreen(
     online: Boolean,
     bridgeRuntime: String = "",
     bridgePort: Int = 8765,
-    bridgeStatus: EmbeddedBridgeStatus = EmbeddedBridgeStatus.Stopped,
     agents: List<JSONObject> = emptyList(),
     selectedProject: String = "",
     api: LocalApi? = null,
@@ -2532,142 +2399,40 @@ private fun SettingsScreen(
 
         when (section) {
             0 -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.weight(1.3f)
-                    ) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Memory, null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    "Embedded PRoot Runtime (Zero-Termux)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Surface(
-                                    color = if (BootstrapManager.isReady(context)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                                    shape = RoundedCornerShape(4.dp)
-                                ) {
-                                    Text(
-                                        if (BootstrapManager.isReady(context)) "ACTIVE" else "NOT READY",
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.surface,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                            Text(
-                                "PRoot 5.1 ARM64 · Alpine v3.21 · Node ${cliVersions?.node ?: "v22.23.5"} · Git ${cliVersions?.git ?: "2.47.3"} · Python ${cliVersions?.python ?: "3.12.16"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            val bridgeLabel = when {
-                                online && bridgeRuntime == "embedded" -> "Loopback Bridge Online (127.0.0.1:$bridgePort)"
-                                bridgeStatus is EmbeddedBridgeStatus.Starting -> "Starting Embedded PRoot Bridge…"
-                                bridgeStatus is EmbeddedBridgeStatus.Error -> "Bridge Error: ${bridgeStatus.message}"
-                                else -> "Bridge Standby (127.0.0.1:$bridgePort)"
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    bridgeLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                FilledTonalButton(
-                                    onClick = onRestartEmbedded,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
-                                    modifier = Modifier.height(28.dp)
-                                ) {
-                                    Icon(Icons.Default.Refresh, null, Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Restart", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-                    }
-
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.weight(0.9f)
-                    ) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.VerifiedUser, null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    "KeyStore AES-256 Bridge Auth",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            Text(
-                                "Device token & API keys are hardware-encrypted in Android KeyStore and synced automatically into PRoot. No external Termux app needed.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-
-                // Web QA Tools (Chromium ARM64 + Playwright)
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(12.dp)
-                    ) {
-                        Icon(Icons.Default.BugReport, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.CloudDone, null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                "Web QA Tools (Chromium ARM64 + Playwright)",
+                                "Thin Remote Client Mode",
                                 style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.weight(1f)
                             )
-                            val crText = cliVersions?.chromium ?: "Not installed"
-                            val pwText = cliVersions?.playwright?.let { "Playwright $it" } ?: "Playwright not installed"
-                            Text(
-                                "Chromium: $crText · $pwText",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                "Installs Alpine Chromium ARM64 + Playwright (--no-sandbox) so agents can run real browser E2E checks locally.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        val isWebQaReady = cliVersions?.chromium != null && cliVersions.playwright != null
-                        FilledTonalButton(
-                            enabled = installingCli == null && BootstrapManager.isReady(context),
-                            onClick = { onInstallCli("WebQA") },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            if (installingCli == "WebQA") {
-                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                                Spacer(Modifier.width(6.dp))
-                                Text("Installing…", style = MaterialTheme.typography.labelSmall)
-                            } else {
-                                Text(if (isWebQaReady) "Reinstall" else "Install Web QA", style = MaterialTheme.typography.labelSmall)
+                            Surface(
+                                color = if (online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    if (online) "CONNECTED" else "OFFLINE",
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
+                        Text(
+                            if (remoteConfig.remoteUrl.isNotBlank()) "Server: ${remoteConfig.remoteUrl}" else "Enter your Remote Bridge URL (Cloudflare Tunnel / WSL2) below.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
                     }
                 }
 

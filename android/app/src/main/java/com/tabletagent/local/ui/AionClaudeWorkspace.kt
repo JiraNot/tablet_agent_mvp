@@ -45,7 +45,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tabletagent.local.runtime.AllCliAuthStatus
-import com.tabletagent.local.runtime.CliAuthManager
 import com.tabletagent.local.runtime.GitHubRepoItem
 import android.app.Activity
 import android.content.Context
@@ -1662,13 +1661,9 @@ fun AionClaudeAgentPane(
                 var cloneFolderEntry by rememberSaveable { mutableStateOf("") }
 
                 LaunchedEffect(workspacePickerTab, cliAuthStatus.github.signedIn) {
-                    if (workspacePickerTab == 1 && cliAuthStatus.github.signedIn) {
-                        loadingRepos = true
-                        repoError = ""
-                        CliAuthManager.fetchGitHubUserRepos(context)
-                            .onSuccess { userRepos = it }
-                            .onFailure { repoError = it.message ?: "Failed to load repositories" }
+                    if (workspacePickerTab == 1) {
                         loadingRepos = false
+                        repoError = ""
                     }
                 }
 

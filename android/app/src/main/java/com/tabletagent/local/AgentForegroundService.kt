@@ -111,10 +111,14 @@ class AgentForegroundService : Service() {
                     activeTaskIds.remove(taskId)
                     serviceScope.launch {
                         try {
-                            val token = SecureDeviceToken.get(applicationContext)
-                            if (token.isNotBlank()) {
-                                val port = com.tabletagent.local.runtime.EmbeddedBridgeManager.port.value
-                                LocalApi(token, port).cancelTask(taskId)
+                            val cfg = SecureRemoteBridge.load(applicationContext)
+                            val tok = cfg.remoteToken.ifBlank { SecureDeviceToken.get(applicationContext) }
+                            if (tok.isNotBlank() && cfg.remoteUrl.isNotBlank()) {
+                                val headers = buildMap {
+                                    if (cfg.cfClientId.isNotBlank()) put("CF-Access-Client-Id", cfg.cfClientId)
+                                    if (cfg.cfClientSecret.isNotBlank()) put("CF-Access-Client-Secret", cfg.cfClientSecret)
+                                }
+                                LocalApi(tok, 8765, cfg.remoteUrl, headers).cancelTask(taskId)
                             }
                         } catch (_: Exception) {}
                         if (activeTaskIds.isEmpty()) stopServiceInternal()

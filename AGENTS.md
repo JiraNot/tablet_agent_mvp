@@ -2,15 +2,15 @@
 
 > **Canonical agent instructions.** This document is the source of truth for AI coding agents (Codex, Claude Code, etc.) working in this repository. Read it **before** changing any file. See [`ROADMAP.md`](ROADMAP.md) for milestones and acceptance gates.
 >
-> **Status (2026-11-22):** Android native **source MVP**, not a verified APK or proven on-device product. The current implementation runs a Kotlin/Jetpack Compose Android client plus a Python standard-library supervisor in **Termux on the same Android tablet**. Do not claim that an embedded single-APK Linux runtime, production-grade sandbox, complete multi-agent support, or background survival exists.
+> **Status (2026-12-08):** **Thin Remote Client + Server Bridge** architecture. The Android APK (`android/`) is a lightweight native Kotlin/Jetpack Compose remote client (no embedded PRoot/Termux runtime), and the Python supervisor + Web UI (`bridge/`) runs on a Linux/WSL2 dev server exposed safely via `cloudflared` (Cloudflare Tunnel + Access).
 
 ## 1. Product intent (non-negotiable)
 
-Build a **prompt-first native Android agent development app**, not a browser IDE or a thin remote-control shell. Users primarily issue prompts, view plan/progress/approvals, inspect a live preview, and occasionally edit `.env`, JSON, or other small configuration files. The default development environment and project files **run on the Android tablet itself**, including local Git, Node.js and CLI agents. An internet connection may still be necessary for hosted AI models and GitHub.
+Build a **prompt-first agent development workspace** with both a **Thin Native Android Client** (`android/`) and a **Browser Web UI** (`bridge/webui/`), backed by a **Linux/WSL2 Dev Server** running `bridge/server.py`. Users primarily issue prompts, view plan/progress/approvals, inspect a live preview, and occasionally edit `.env`, JSON, or other small configuration files.
 
 - **Default UX:** Projects → Agent / Prompt → Task Progress → Live Preview → Quick Files → Settings.
 - **No full desktop IDE required.** Editor and terminal are secondary tools, never prerequisites to issuing a task.
-- **No remote PC, SSH, VPS, or browser-hosted dev server required** to complete the primary workflow. Remote support may be added later as strictly optional.
+- **Server-first execution:** Heavy workloads (Git, Node.js, Docker, Playwright, Codex/Claude CLIs) run on the Linux/WSL2 dev server (`127.0.0.1:8765` behind `cloudflared`), not inside an Android PRoot sandbox.
 - **Agent output is not proof of success.** Completion requires verification evidence matching the task's acceptance criteria.
 - Do not continue the old MobileIDE architecture or merge upstream projects wholesale. Source-audit them, isolate behaviors, and port only after a recorded decision.
 
@@ -18,10 +18,11 @@ Build a **prompt-first native Android agent development app**, not a browser IDE
 
 | Path | Ownership / purpose | Current implementation |
 |---|---|---|
-| `android/` | Native Android Kotlin + Jetpack Compose application | Projects, Agent prompt, task/events, Preview `WebView`, quick file editor, Settings, Termux launch integration |
-| `bridge/core.py` | Local supervisor (Python stdlib) | SQLite tasks/events, Git, Codex CLI `exec --json`, verification, one repair attempt, previews |
-| `bridge/server.py` | Loopback HTTP bridge | `127.0.0.1:8765`, bearer auth, REST API; see `docs/api-contract.md` |
-| `bridge/tests/` | Executable Python unit/integration tests | Does **not** replace on-device tests |
+| `android/` | Thin Native Android Kotlin + Jetpack Compose client | Projects, Agent prompt, task/events, Preview `WebView`, quick file editor, Settings (Remote Server + Cloudflare Access), no embedded PRoot |
+| `bridge/core.py` | Server supervisor (Python stdlib) | SQLite tasks/events, Git, Codex/Claude CLI, verification, previews, Skills, MCP manager |
+| `bridge/server.py` | Loopback HTTP bridge + Web UI host | `127.0.0.1:8765`, bearer auth, REST API, static Web UI (`bridge/webui/`); see `docs/api-contract.md` |
+| `bridge/webui/` | Zero-build Browser Workspace UI | Responsive HTML/CSS/JS client for Chat, Files, Terminal, Git, Preview, Coolify, Skills, MCP |
+| `bridge/tests/` | Executable Python unit/integration tests | Does **not** replace live server/device tests |
 | `scripts/setup_termux.sh` | Bootstrap bridge and Node/Python/Git in Termux | Requires Termux installed separately |
 | `.github/workflows/build-android.yml` | CI intent for Python tests and Android debug APK | Workflow exists; successful hosted APK build is **unverified** |
 | `audit/` | Upstream source research and pinned revisions | Selective source inspection; full clones/builds still pending |
@@ -57,7 +58,7 @@ Never report a command as passing unless it was actually executed. If Android SD
 
 - **Native UI:** Kotlin + Jetpack Compose. Do not replace the main Android UI with Next.js/React running in a WebView. `WebView` is allowed **only for local website preview** or narrowly scoped provider login if authorized.
 - **Runtime first:** Preserve the working Termux/Python bridge contract until a Kotlin/Go replacement is proven behaviorally equivalent. A single-language rewrite is an **option**, not an unconditional requirement.
-- **API boundary:** Android talks to the local bridge on `127.0.0.1` only. Do not change bind address to `0.0.0.0`, enable broad CORS, or expose a listening development endpoint by default.
+- **API boundary:** `bridge/server.py` binds to `127.0.0.1:8765` only (never `0.0.0.0` by default or broad CORS `*`). Remote clients (Android APK / Browser) connect over HTTPS through `cloudflared` + optional Cloudflare Access + Bearer token.
 - **Contracts:** Update `docs/api-contract.md` and tests before changing endpoint names, JSON fields, state names, cursor semantics, or authentication.
 - **Adapters:** Each CLI/provider must implement explicit capability metadata and normalized events. Keep protocol-specific logic out of UI and generic supervisor. Do not assume all agents support the same permissions, resume mode, attachments, MCP, or model controls.
 - **State:** Preserve a single canonical persisted task lifecycle. Current active states: `QUEUED`, `PLANNING`, `EXECUTING`, `VERIFYING`, `REPAIRING`. Current terminal states: `PLANNED`, `COMPLETED`, `NEEDS_VERIFICATION`, `FAILED`, `CANCELLED`, `BLOCKED_SETUP`, `INTERRUPTED`.
