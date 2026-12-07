@@ -112,6 +112,7 @@ async function bootstrap() {
     const h = await fetch('/health').then((r) => r.json()).catch(() => null);
     if (h?.ok) $('runtimeBadge').textContent = `Bridge Online (${h.runtime || 'server'})`;
     const [projRes, agentRes] = await Promise.all([api('GET', '/v1/projects'), api('GET', '/v1/agents')]);
+    await api('POST', '/v1/auth/session', {}).catch(() => {});
     state.projects = projRes.projects || [];
     state.agents = agentRes.agents || [];
     renderAgents();
@@ -160,9 +161,12 @@ function renderProjects() {
   ul.textContent = '';
   for (const p of state.projects) {
     const li = document.createElement('li');
+    const row = document.createElement('div');
+    row.className = 'row-actions';
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'nav-item' + (p.name === state.selectedProject ? ' active' : '');
+    btn.style.flex = '1';
     const left = document.createElement('span');
     left.textContent = p.name;
     btn.appendChild(left);
@@ -174,7 +178,19 @@ function renderProjects() {
       await loadProjectData();
       closeSidebarMobile();
     });
-    li.appendChild(btn);
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'ghost-btn small';
+    delBtn.setAttribute('aria-label', `Delete ${p.name}`);
+    delBtn.textContent = '✕';
+    delBtn.addEventListener('click', async () => {
+      if (!confirm(`Delete project "${p.name}"?`)) return;
+      await api('DELETE', `/v1/projects/${encodeURIComponent(p.name)}`);
+      if (state.selectedProject === p.name) state.selectedProject = '';
+      await bootstrap();
+    });
+    row.append(btn, delBtn);
+    li.appendChild(row);
     ul.appendChild(li);
   }
 }
@@ -636,12 +652,13 @@ async function loadPreview() {
   if (!state.selectedProject) return;
   const p = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview`);
   const running = p.status === 'running' && p.url;
-  $('previewUrlLabel').textContent = running ? `${p.url} (${p.stack || 'dev'})` : 'Preview stopped';
+  const proxyUrl = `/preview/${encodeURIComponent(state.selectedProject)}/`;
+  $('previewUrlLabel').textContent = running ? `${proxyUrl} → ${p.url} (${p.stack || 'dev'})` : 'Preview stopped';
   $('previewLogs').textContent = (p.logs || []).join('\n') || 'No preview logs yet.';
   $('btnPreviewOpen').hidden = !running;
   if (running) {
-    $('btnPreviewOpen').href = p.url;
-    $('previewFrame').src = p.url;
+    $('btnPreviewOpen').href = proxyUrl;
+    $('previewFrame').src = proxyUrl;
   } else {
     $('previewFrame').removeAttribute('src');
   }

@@ -3741,16 +3741,18 @@ if __name__ == '__main__':
                 cli_path.chmod(0o755)
             except Exception:
                 pass
-            # Also install into /usr/local/bin so login shells (`/bin/sh -lc`) always find `tablet-coolify`
+            # Also install into /usr/local/bin and ~/.local/bin so login shells (`/bin/sh -lc`) always find `tablet-coolify`
             if os.name == 'posix':
-                try:
-                    sys_bin = Path('/usr/local/bin')
-                    if sys_bin.is_dir():
-                        sys_cli = sys_bin / 'tablet-coolify'
-                        sys_cli.write_text(script, encoding='utf-8')
-                        sys_cli.chmod(0o755)
-                except Exception:
-                    pass
+                for sys_bin in (Path('/usr/local/bin'), Path.home() / '.local' / 'bin'):
+                    try:
+                        if sys_bin == Path.home() / '.local' / 'bin':
+                            sys_bin.mkdir(parents=True, exist_ok=True)
+                        if sys_bin.is_dir():
+                            sys_cli = sys_bin / 'tablet-coolify'
+                            sys_cli.write_text(script, encoding='utf-8')
+                            sys_cli.chmod(0o755)
+                    except Exception:
+                        pass
             os.environ['TABLET_BRIDGE_TOKEN_FILE'] = str(self.token_path)
             cur_path = os.environ.get('PATH', '')
             if str(bin_dir) not in cur_path.split(os.pathsep):
@@ -3795,18 +3797,15 @@ async function main() {
     console.error('Playwright not found. Install Web QA Tools in Settings -> Runtime.');
     process.exit(1);
   }
-  const execPath = ['/usr/bin/chromium-browser', '/usr/bin/chromium', process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH]
+  const execPath = ['/usr/bin/chromium-browser', '/usr/bin/chromium', '/usr/bin/google-chrome', process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH]
     .find(p => p && fs.existsSync(p));
-  if (!execPath) {
-    console.error('Chromium binary not found. Install Web QA Tools in Settings -> Runtime.');
-    process.exit(1);
-  }
 
-  const browser = await pw.chromium.launch({
-    executablePath: execPath,
+  const launchOpts = {
     headless: true,
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
-  });
+  };
+  if (execPath) launchOpts.executablePath = execPath;
+  const browser = await pw.chromium.launch(launchOpts);
   const consoleErrors = [];
   const pageErrors = [];
   const httpErrors = [];
@@ -3853,14 +3852,16 @@ NODE_EOF
             except Exception:
                 pass
             if os.name == 'posix':
-                try:
-                    sys_bin = Path('/usr/local/bin')
-                    if sys_bin.is_dir():
-                        sys_cli = sys_bin / 'tablet-browser'
-                        sys_cli.write_text(script, encoding='utf-8')
-                        sys_cli.chmod(0o755)
-                except Exception:
-                    pass
+                for sys_bin in (Path('/usr/local/bin'), Path.home() / '.local' / 'bin'):
+                    try:
+                        if sys_bin == Path.home() / '.local' / 'bin':
+                            sys_bin.mkdir(parents=True, exist_ok=True)
+                        if sys_bin.is_dir():
+                            sys_cli = sys_bin / 'tablet-browser'
+                            sys_cli.write_text(script, encoding='utf-8')
+                            sys_cli.chmod(0o755)
+                    except Exception:
+                        pass
         except Exception:
             pass
 

@@ -96,5 +96,6 @@ States: `QUEUED`, `PLANNING`, `WAITING_APPROVAL`, `EXECUTING`, `VERIFYING`, `REP
 
 ### 8. Browser Web Workspace UI & Optional Remote Bridge
 - **`GET /`**, **`GET /ui/`**, **`GET /ui/{asset}`**: Serves the zero-build static Web UI (`bridge/webui/index.html`, `styles.css`, `app.js`) with `X-Content-Type-Options: nosniff` and path-traversal protection (`403`/`404`). All `/v1/*` API calls from the Web UI still require `Authorization: Bearer <token>`.
+- **`POST /v1/auth/session`** & **`/preview/{project}/{path}`**: Issues an `HttpOnly; SameSite=Lax` HMAC session cookie (`omnidev_session`) for authenticated requests and reverse-proxies `/preview/{project}/*` to the running dev server (`127.0.0.1:<port>`) so remote browsers over `cloudflared` can view Live Preview.
 - **Server Binding**: Remains strictly bound to `127.0.0.1:8765` by default (`cloudflared` on the same host tunnels directly to `http://127.0.0.1:8765`, optionally protected by Cloudflare Access).
 - **Android Optional Remote Bridge**: `LocalApi` defaults to `127.0.0.1:<port>` and optionally accepts a saved Remote Bridge URL + Device Token + `CF-Access-Client-Id` / `CF-Access-Client-Secret` stored in Android KeyStore (`SecureRemoteBridge`).

@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """HTTP API bound exclusively to Android loopback. No third-party Python packages."""
 from __future__ import annotations
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import sys
 import traceback
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError as UrlHTTPError
 from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import Request as UrlRequest, urlopen
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from core import LocalCore, BridgeError
@@ -39,6 +45,70 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _session_cookie_value(self) -> str:
+        return hmac.new(self.core.token.encode('utf-8'), b'omnidev-preview', hashlib.sha256).hexdigest()
+
+    def _has_valid_auth(self) -> bool:
+        bearer = self.headers.get('Authorization', '')
+        if secrets.compare_digest(bearer, 'Bearer ' + self.core.token):
+            return True
+        raw_cookie = self.headers.get('Cookie', '')
+        if raw_cookie:
+            c = SimpleCookie()
+            try:
+                c.load(raw_cookie)
+                morsel = c.get('omnidev_session')
+                if morsel and secrets.compare_digest(morsel.value, self._session_cookie_value()):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _proxy_preview(self, project: str, rest_path: str, query_str: str):
+        if not self._has_valid_auth():
+            return self.reply(401, {'error': 'Invalid device token'})
+        info = self.core.preview(project)
+        url_str = str(info.get('url') or '')
+        if info.get('status') != 'running' or not url_str:
+            return self.reply(503, {'error': 'Preview server is not running for this project'})
+        parsed_up = urlsplit(url_str)
+        target_port = parsed_up.port or 80
+        upstream = f'http://127.0.0.1:{target_port}/{rest_path.lstrip("/")}'
+        if query_str:
+            upstream += f'?{query_str}'
+        body = None
+        if self.command in ('POST', 'PUT', 'PATCH'):
+            try:
+                n = int(self.headers.get('Content-Length', '0'))
+                if 0 < n <= 4 * 1024 * 1024:
+                    body = self.rfile.read(n)
+            except Exception:
+                pass
+        fwd_headers = {}
+        for h in ('Content-Type', 'Accept'):
+            if self.headers.get(h):
+                fwd_headers[h] = self.headers.get(h)
+        req = UrlRequest(upstream, data=body, headers=fwd_headers, method=self.command)
+        try:
+            with urlopen(req, timeout=10) as resp:
+                data = resp.read()
+                self.send_response(resp.status)
+                for k, v in resp.headers.items():
+                    if k.lower() in ('content-type', 'cache-control'):
+                        self.send_header(k, v)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        except UrlHTTPError as e:
+            data = e.read()
+            self.send_response(e.code)
+            self.send_header('Content-Type', e.headers.get('Content-Type', 'text/plain; charset=utf-8'))
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception as e:
+            return self.reply(502, {'error': f'Preview proxy failed: {e}'})
 
     def _serve_webui(self, rel_path: str):
         clean = (rel_path or 'index.html').lstrip('/')
@@ -85,11 +155,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_webui('index.html')
         if self.command=='GET' and path.path.startswith('/ui/'):
             return self._serve_webui(path.path[4:])
+        if len(seg)>=2 and seg[0]=='preview':
+            proj=seg[1]
+            rest='/'.join(seg[2:])
+            if path.path.endswith('/') and rest:
+                rest += '/'
+            return self._proxy_preview(proj, rest, path.query)
         bearer=self.headers.get('Authorization','')
-        import secrets
         if not secrets.compare_digest(bearer,'Bearer '+self.core.token):
             return self.reply(401,{'error':'Invalid device token'})
         method=self.command
+        if seg==['v1','auth','session'] and method=='POST':
+            payload=json.dumps({'ok':True}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type','application/json; charset=utf-8')
+            self.send_header('Set-Cookie',f'omnidev_session={self._session_cookie_value()}; HttpOnly; SameSite=Lax; Path=/')
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Length',str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if seg==['v1','projects']:
             if method=='GET':return self.reply(200,{'projects':self.core.projects()})
             if method=='POST':
