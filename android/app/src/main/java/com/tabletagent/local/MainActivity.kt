@@ -1751,7 +1751,7 @@ private fun PreviewScreen(
         }
 
         Spacer(Modifier.height(6.dp))
-        if (url.startsWith("http://127.0.0.1:")) {
+        if (url.startsWith("http://") || url.startsWith("https://")) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                 val previewMod = when (viewportMode) {
                     "tablet" -> Modifier.width(768.dp).fillMaxHeight()

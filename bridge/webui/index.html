@@ -165,7 +165,11 @@
         <!-- GIT VIEW -->
         <section class="view-panel" id="view-git" aria-label="Git Management">
           <div class="pane-head">
-            <span id="gitBranchLabel">Branch: —</span>
+            <div class="row-actions">
+              <span id="gitBranchLabel">Branch: —</span>
+              <select id="gitBranchSelect" aria-label="Switch branch"></select>
+              <button type="button" class="chip-btn" id="btnGitNewBranch">+ Branch</button>
+            </div>
             <div class="row-actions">
               <button type="button" class="chip-btn" id="btnGitRefresh">Refresh</button>
               <button type="button" class="chip-btn" id="btnGitPull">Pull</button>

@@ -372,7 +372,17 @@ function renderChat() {
       if (!isUser) {
         const meta = document.createElement('div');
         meta.className = 'msg-meta';
-        meta.textContent = kind === 'error' ? 'Error' : 'Assistant';
+        const lbl = document.createElement('span');
+        lbl.textContent = kind === 'error' ? 'Error' : 'Assistant';
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'ghost-btn small';
+        copyBtn.textContent = 'Copy';
+        copyBtn.addEventListener('click', async () => {
+          await navigator.clipboard?.writeText(ev.message || '');
+          showToast('Copied');
+        });
+        meta.append(lbl, copyBtn);
         box.appendChild(meta);
       }
       const body = document.createElement('div');
@@ -600,14 +610,43 @@ async function pollTerminal() {
 // Git View
 async function loadGit() {
   if (!state.selectedProject) return;
-  const [st, diff] = await Promise.all([
+  const [st, diff, br] = await Promise.all([
     api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/status`),
     api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/diff`),
+    api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/branches`).catch(() => ({ branches: [], current: st?.branch || 'main' })),
   ]);
-  $('gitBranchLabel').textContent = `Branch: ${st.branch || 'main'}`;
+  const cur = br.current || st.branch || 'main';
+  $('gitBranchLabel').textContent = `Branch: ${cur}`;
+  const sel = $('gitBranchSelect');
+  sel.textContent = '';
+  for (const b of (br.branches && br.branches.length ? br.branches : [cur])) {
+    const opt = document.createElement('option');
+    opt.value = b;
+    opt.textContent = b;
+    opt.selected = b === cur;
+    sel.appendChild(opt);
+  }
   $('gitStatusBox').textContent = JSON.stringify(st, null, 2);
   $('gitDiffBox').textContent = diff.diff || '(clean working tree)';
 }
+$('gitBranchSelect').addEventListener('change', async () => {
+  const b = $('gitBranchSelect').value;
+  if (!b || !state.selectedProject) return;
+  try {
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/checkout`, { branch: b, create: false });
+    await loadGit();
+    showToast(`Switched to ${b}`);
+  } catch (err) { showToast(err.message); }
+});
+$('btnGitNewBranch').addEventListener('click', async () => {
+  const b = prompt('New branch name:');
+  if (!b || !b.trim() || !state.selectedProject) return;
+  try {
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/checkout`, { branch: b.trim(), create: true });
+    await loadGit();
+    showToast(`Created & switched to ${b.trim()}`);
+  } catch (err) { showToast(err.message); }
+});
 $('btnGitRefresh').addEventListener('click', loadGit);
 $('btnGitCommit').addEventListener('click', async () => {
   try {
