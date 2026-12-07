@@ -29,6 +29,14 @@ function showToast(msg) {
   showToast._t = setTimeout(() => { el.hidden = true; }, 3200);
 }
 
+async function safeRun(fn) {
+  try {
+    await fn();
+  } catch (err) {
+    showToast(err?.message || String(err));
+  }
+}
+
 async function api(method, path, body = null) {
   const headers = { Accept: 'application/json' };
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
@@ -702,17 +710,17 @@ async function loadPreview() {
     $('previewFrame').removeAttribute('src');
   }
 }
-$('btnPreviewStart').addEventListener('click', async () => {
+$('btnPreviewStart').addEventListener('click', () => safeRun(async () => {
   await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/start`, {});
-  setTimeout(loadPreview, 1200);
-});
-$('btnPreviewStop').addEventListener('click', async () => {
+  setTimeout(() => safeRun(loadPreview), 1200);
+}));
+$('btnPreviewStop').addEventListener('click', () => safeRun(async () => {
   await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/stop`, {});
   await loadPreview();
-});
+}));
 
 // Skills Dialog
-$('btnSkills').addEventListener('click', async () => {
+$('btnSkills').addEventListener('click', () => safeRun(async () => {
   const res = await api('GET', `/v1/skills?project=${encodeURIComponent(state.selectedProject || '')}`);
   state.skills = res.skills || [];
   const box = $('skillsList');
@@ -725,26 +733,28 @@ $('btnSkills').addEventListener('click', async () => {
     const chk = document.createElement('input');
     chk.type = 'checkbox';
     chk.checked = Boolean(s.enabled);
-    chk.addEventListener('change', async () => {
+    chk.addEventListener('change', () => safeRun(async () => {
       await api('POST', '/v1/skills/toggle', { project: state.selectedProject, skill_id: s.id, enabled: chk.checked });
-    });
+    }));
     label.append(info, chk);
     box.appendChild(label);
   }
   $('dlgSkills').showModal();
-});
+}));
 
-$('customSkillForm').addEventListener('submit', async (e) => {
+$('customSkillForm').addEventListener('submit', (e) => {
   e.preventDefault();
-  await api('POST', '/v1/skills/custom', {
-    project: state.selectedProject,
-    name: $('skillName').value,
-    description: $('skillDesc').value,
-    instruction: $('skillInstr').value,
+  safeRun(async () => {
+    await api('POST', '/v1/skills/custom', {
+      project: state.selectedProject,
+      name: $('skillName').value,
+      description: $('skillDesc').value,
+      instruction: $('skillInstr').value,
+    });
+    $('customSkillForm').reset();
+    $('dlgSkills').close();
+    showToast('Skill added');
   });
-  $('customSkillForm').reset();
-  $('dlgSkills').close();
-  showToast('Skill added');
 });
 
 // MCP Dialog
@@ -791,17 +801,19 @@ async function loadMcp() {
     list.appendChild(row);
   }
 }
-$('btnMcp').addEventListener('click', async () => { await loadMcp(); $('dlgMcp').showModal(); });
-$('mcpAddForm').addEventListener('submit', async (e) => {
+$('btnMcp').addEventListener('click', () => safeRun(async () => { await loadMcp(); $('dlgMcp').showModal(); }));
+$('mcpAddForm').addEventListener('submit', (e) => {
   e.preventDefault();
-  await api('POST', '/v1/mcp/upsert', {
-    name: $('mcpName').value.trim(),
-    command: $('mcpCmd').value.trim(),
-    args: $('mcpArgs').value.trim().split(/\s+/).filter(Boolean),
-    enabled: true,
+  safeRun(async () => {
+    await api('POST', '/v1/mcp/upsert', {
+      name: $('mcpName').value.trim(),
+      command: $('mcpCmd').value.trim(),
+      args: $('mcpArgs').value.trim().split(/\s+/).filter(Boolean),
+      enabled: true,
+    });
+    $('mcpAddForm').reset();
+    await loadMcp();
   });
-  $('mcpAddForm').reset();
-  await loadMcp();
 });
 
 // Coolify Dialog
@@ -824,16 +836,16 @@ $('btnCoolifyOverview').addEventListener('click', async () => {
 });
 
 // Settings Dialog
-$('btnSettings').addEventListener('click', async () => {
+$('btnSettings').addEventListener('click', () => safeRun(async () => {
   const [st, ag, slm] = await Promise.all([api('GET', '/v1/settings'), api('GET', '/v1/agents'), api('GET', '/v1/slm/status')]);
   $('chkCodexBypass').checked = Boolean(st.codex_proot_sandbox_bypass);
   $('settingsAgentsBox').textContent = JSON.stringify(ag.agents || [], null, 2);
   $('settingsSlmBox').textContent = JSON.stringify(slm, null, 2);
   $('dlgSettings').showModal();
-});
-$('chkCodexBypass').addEventListener('change', async () => {
+}));
+$('chkCodexBypass').addEventListener('change', () => safeRun(async () => {
   await api('PUT', '/v1/settings', { codex_proot_sandbox_bypass: $('chkCodexBypass').checked });
   showToast('Settings saved');
-});
+}));
 
 bootstrap();
