@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OmniDev Studio — Web Workspace</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <aside class="sidebar" id="sidebar" aria-label="Projects and conversations">
+      <div class="sidebar-head">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">◆</div>
+          <div>
+            <div class="brand-title">OmniDev Studio</div>
+            <div class="brand-sub" id="runtimeBadge">Server Bridge</div>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <button type="button" class="icon-btn" id="btnNewProject" aria-label="New project" title="New project">+</button>
+        </div>
+      </div>
+
+      <button type="button" class="primary-btn full-width" id="btnNewSession">+ New Session</button>
+
+      <div class="sidebar-section">
+        <div class="section-label">
+          <span>Projects</span>
+          <span class="count-pill" id="projectCount">0</span>
+        </div>
+        <ul class="nav-list" id="projectList"></ul>
+      </div>
+
+      <div class="sidebar-section flex-grow">
+        <div class="section-label">
+          <span>Conversations</span>
+          <span class="count-pill" id="taskCount">0</span>
+        </div>
+        <ul class="nav-list" id="taskList"></ul>
+      </div>
+
+      <div class="sidebar-foot">
+        <button type="button" class="ghost-btn" id="btnSettings">⚙ Settings</button>
+        <button type="button" class="icon-btn" id="btnTheme" aria-label="Toggle theme" title="Toggle theme">◐</button>
+      </div>
+    </aside>
+
+    <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn" id="btnToggleSidebar" aria-label="Toggle sidebar" aria-expanded="true">☰</button>
+          <div class="session-meta">
+            <h1 class="session-title" id="activeTaskTitle">Select or start a session</h1>
+            <div class="session-sub" id="activeTaskSub">No project selected</div>
+          </div>
+        </div>
+
+        <nav class="topbar-nav" aria-label="Workspace views">
+          <div class="view-tabs" role="tablist" aria-label="Primary view">
+            <button type="button" class="tab-btn active" data-view="chat" role="tab" aria-selected="true">Chat</button>
+            <button type="button" class="tab-btn" data-view="files" role="tab" aria-selected="false">Files</button>
+            <button type="button" class="tab-btn" data-view="terminal" role="tab" aria-selected="false">Terminal</button>
+            <button type="button" class="tab-btn" data-view="git" role="tab" aria-selected="false">Git</button>
+            <button type="button" class="tab-btn" data-view="preview" role="tab" aria-selected="false">Preview</button>
+          </div>
+          <div class="tool-buttons">
+            <button type="button" class="chip-btn" id="btnCoolify">Coolify</button>
+            <button type="button" class="chip-btn" id="btnSkills">Skills</button>
+            <button type="button" class="chip-btn" id="btnMcp">MCP</button>
+            <button type="button" class="chip-btn" id="btnToken">Token</button>
+          </div>
+        </nav>
+      </header>
+
+      <main class="main-content" id="mainContent">
+        <!-- CHAT VIEW -->
+        <section class="view-panel active" id="view-chat" aria-label="Agent Chat">
+          <div class="status-banner" id="taskStatusBanner" hidden>
+            <span id="taskStatusText"></span>
+            <button type="button" class="danger-btn small" id="btnCancelTask" hidden>Cancel</button>
+          </div>
+
+          <div class="chat-feed" id="chatFeed" aria-live="polite">
+            <div class="empty-state">
+              <h2>Ready on your Dev Server</h2>
+              <p>Select a project on the left or create one, then send a prompt in <strong>Plan</strong> or <strong>Build</strong> mode.</p>
+            </div>
+          </div>
+
+          <div class="approvals-bar" id="approvalsBar" hidden></div>
+
+          <form class="composer" id="composerForm">
+            <div class="slash-popover" id="slashPopover" hidden></div>
+            <div class="attachments-row" id="attachmentsRow" hidden></div>
+            <textarea id="promptInput" rows="2" placeholder="Ask Codex or Claude CLI… (type / for skills)" aria-label="Prompt"></textarea>
+            <div class="composer-controls">
+              <div class="composer-left">
+                <label class="icon-btn file-label" title="Attach file">
+                  📎
+                  <input type="file" id="fileAttachInput" hidden multiple>
+                </label>
+                <select id="modeSelect" aria-label="Execution mode">
+                  <option value="plan">Plan</option>
+                  <option value="build" selected>Build</option>
+                </select>
+                <select id="agentSelect" aria-label="Agent">
+                  <option value="codex">Codex</option>
+                  <option value="claude">Claude</option>
+                </select>
+                <select id="modelSelect" aria-label="Model">
+                  <option value="">default</option>
+                </select>
+                <label class="checkbox-pill" title="Isolate write task in a Git worktree">
+                  <input type="checkbox" id="worktreeCheck">
+                  <span>Worktree</span>
+                </label>
+              </div>
+              <button type="submit" class="primary-btn" id="btnSend">Send</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- FILES VIEW -->
+        <section class="view-panel" id="view-files" aria-label="Quick Files">
+          <div class="split-pane">
+            <div class="pane-side">
+              <div class="pane-head">
+                <span id="filesPathLabel">.</span>
+                <button type="button" class="chip-btn" id="btnFilesUp">↑ Up</button>
+              </div>
+              <ul class="file-list" id="fileList"></ul>
+            </div>
+            <div class="pane-main">
+              <div class="pane-head">
+                <span id="editingFileLabel">Select a file to inspect or edit</span>
+                <div class="row-actions">
+                  <button type="button" class="primary-btn small" id="btnSaveFile" disabled>Save</button>
+                </div>
+              </div>
+              <textarea class="code-editor" id="fileEditor" spellcheck="false" aria-label="File editor"></textarea>
+            </div>
+          </div>
+        </section>
+
+        <!-- TERMINAL VIEW -->
+        <section class="view-panel" id="view-terminal" aria-label="Interactive Terminal">
+          <div class="pane-head">
+            <span>Linux PTY Terminal</span>
+            <div class="row-actions">
+              <button type="button" class="chip-btn" id="btnTermStart">Start / Reset</button>
+              <button type="button" class="chip-btn" id="btnTermCtrlC">Ctrl+C</button>
+              <button type="button" class="danger-btn small" id="btnTermStop">Stop</button>
+            </div>
+          </div>
+          <pre class="terminal-output" id="terminalOutput"></pre>
+          <form class="terminal-input-row" id="terminalForm">
+            <input type="text" id="terminalCmd" placeholder="Enter command (e.g. ls -la, git status)…" autocomplete="off" aria-label="Terminal command">
+            <button type="submit" class="primary-btn small">Run</button>
+          </form>
+        </section>
+
+        <!-- GIT VIEW -->
+        <section class="view-panel" id="view-git" aria-label="Git Management">
+          <div class="pane-head">
+            <span id="gitBranchLabel">Branch: —</span>
+            <div class="row-actions">
+              <button type="button" class="chip-btn" id="btnGitRefresh">Refresh</button>
+              <button type="button" class="chip-btn" id="btnGitPull">Pull</button>
+              <button type="button" class="chip-btn" id="btnGitPush">Push</button>
+              <button type="button" class="chip-btn" id="btnGitAiCommit">AI Commit</button>
+              <button type="button" class="danger-btn small" id="btnGitRollback">Rollback</button>
+            </div>
+          </div>
+          <div class="git-commit-bar">
+            <input type="text" id="gitCommitMsg" placeholder="Commit message…" aria-label="Commit message">
+            <button type="button" class="primary-btn small" id="btnGitCommit">Commit</button>
+          </div>
+          <div class="git-grid">
+            <div class="card">
+              <h3>Status</h3>
+              <pre class="mono-box" id="gitStatusBox"></pre>
+            </div>
+            <div class="card">
+              <h3>Diff</h3>
+              <pre class="mono-box" id="gitDiffBox"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- PREVIEW VIEW -->
+        <section class="view-panel" id="view-preview" aria-label="Live Preview">
+          <div class="pane-head">
+            <span id="previewUrlLabel">Preview stopped</span>
+            <div class="row-actions">
+              <button type="button" class="primary-btn small" id="btnPreviewStart">Start Dev Server</button>
+              <button type="button" class="danger-btn small" id="btnPreviewStop">Stop</button>
+              <a class="chip-btn" id="btnPreviewOpen" href="#" target="_blank" rel="noopener" hidden>Open Tab ↗</a>
+            </div>
+          </div>
+          <div class="preview-split">
+            <iframe class="preview-frame" id="previewFrame" title="Live application preview"></iframe>
+            <pre class="mono-box preview-logs" id="previewLogs"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- TOKEN AUTH DIALOG -->
+  <dialog id="dlgToken" aria-labelledby="dlgTokenTitle">
+    <form method="dialog" class="modal-box" id="tokenForm">
+      <h1 id="dlgTokenTitle">Connect to OmniDev Bridge</h1>
+      <p class="muted">Enter the Device Token printed by <code>bridge/server.py</code> (or stored on your server).</p>
+      <label for="tokenInput">Device Bearer Token</label>
+      <input id="tokenInput" type="password" autocomplete="off" required autofocus placeholder="Paste device token…">
+      <div class="modal-actions">
+        <button type="button" class="ghost-btn" id="btnCloseToken">Cancel</button>
+        <button type="submit" class="primary-btn">Connect</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- NEW PROJECT DIALOG -->
+  <dialog id="dlgProject" aria-labelledby="dlgProjectTitle">
+    <form method="dialog" class="modal-box" id="newProjectForm">
+      <h1 id="dlgProjectTitle">New Project</h1>
+      <label for="newProjName">Project Name</label>
+      <input id="newProjName" type="text" required autofocus placeholder="my-app">
+      <label for="newProjGit">Git Clone URL (optional)</label>
+      <input id="newProjGit" type="url" placeholder="https://github.com/user/repo.git">
+      <label for="newProjTemplate">Starter Template (if no Git URL)</label>
+      <select id="newProjTemplate">
+        <option value="">Empty Workspace</option>
+        <option value="react_vite">React + Vite</option>
+        <option value="nextjs_app">Next.js App</option>
+        <option value="fastapi_python">FastAPI (Python)</option>
+      </select>
+      <div class="modal-actions">
+        <button type="button" class="ghost-btn" data-close="dlgProject">Cancel</button>
+        <button type="submit" class="primary-btn">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- SKILLS DIALOG -->
+  <dialog id="dlgSkills" class="wide-dialog" aria-labelledby="dlgSkillsTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgSkillsTitle">Agent Skills</h1>
+        <button type="button" class="icon-btn" data-close="dlgSkills" aria-label="Close">✕</button>
+      </div>
+      <div id="skillsList" class="stack-list"></div>
+      <hr>
+      <h3>Create Custom Skill</h3>
+      <form id="customSkillForm" class="stack-form">
+        <input id="skillName" type="text" placeholder="Skill name (e.g. api-audit)" required>
+        <input id="skillDesc" type="text" placeholder="Short description" required>
+        <textarea id="skillInstr" rows="3" placeholder="Instruction prompt injected when /skill is used…" required></textarea>
+        <button type="submit" class="primary-btn small">Add Custom Skill</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- MCP MANAGER DIALOG -->
+  <dialog id="dlgMcp" class="wide-dialog" aria-labelledby="dlgMcpTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgMcpTitle">MCP Servers Manager</h1>
+        <button type="button" class="icon-btn" data-close="dlgMcp" aria-label="Close">✕</button>
+      </div>
+      <p class="muted">Syncs Model Context Protocol tools to Codex (<code>~/.codex/config.toml</code>) &amp; Claude Code (<code>~/.claude.json</code>).</p>
+      <div id="mcpPresets" class="pill-row"></div>
+      <div id="mcpList" class="stack-list"></div>
+      <hr>
+      <h3>Add / Update MCP Server</h3>
+      <form id="mcpAddForm" class="stack-form">
+        <input id="mcpName" type="text" placeholder="Server name (e.g. fetch)" required>
+        <input id="mcpCmd" type="text" placeholder="Command (e.g. npx)" required>
+        <input id="mcpArgs" type="text" placeholder="Args space-separated (e.g. -y @modelcontextprotocol/server-fetch)">
+        <button type="submit" class="primary-btn small">Save MCP</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- COOLIFY DIALOG -->
+  <dialog id="dlgCoolify" class="wide-dialog" aria-labelledby="dlgCoolifyTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgCoolifyTitle">Coolify Deployments</h1>
+        <button type="button" class="icon-btn" data-close="dlgCoolify" aria-label="Close">✕</button>
+      </div>
+      <div class="stack-form">
+        <input id="coolifyUrl" type="url" placeholder="Coolify Base URL (e.g. https://coolify.example.com)">
+        <input id="coolifyToken" type="password" placeholder="Coolify API Bearer Token">
+        <div class="row-actions">
+          <button type="button" class="chip-btn" id="btnCoolifyTest">Test</button>
+          <button type="button" class="primary-btn small" id="btnCoolifyOverview">Load Apps</button>
+        </div>
+      </div>
+      <pre class="mono-box" id="coolifyOutput">Configure Coolify URL &amp; Token above.</pre>
+    </div>
+  </dialog>
+
+  <!-- SETTINGS DIALOG -->
+  <dialog id="dlgSettings" class="wide-dialog" aria-labelledby="dlgSettingsTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgSettingsTitle">Server Settings &amp; Diagnostics</h1>
+        <button type="button" class="icon-btn" data-close="dlgSettings" aria-label="Close">✕</button>
+      </div>
+      <div class="stack-list">
+        <label class="toggle-row">
+          <span>Codex PRoot Sandbox Bypass (use only inside isolated PRoot/container)</span>
+          <input type="checkbox" id="chkCodexBypass">
+        </label>
+        <div class="card">
+          <h3>Available CLI Agents</h3>
+          <pre class="mono-box" id="settingsAgentsBox">Loading…</pre>
+        </div>
+        <div class="card">
+          <h3>Offline SLM (llama.cpp)</h3>
+          <pre class="mono-box" id="settingsSlmBox">Loading…</pre>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

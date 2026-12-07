@@ -93,3 +93,8 @@ States: `QUEUED`, `PLANNING`, `WAITING_APPROVAL`, `EXECUTING`, `VERIFYING`, `REP
 - **`POST /v1/mcp/toggle`**: Enables or disables an MCP server (`{"name": "...", "enabled": true}`) and re-syncs CLI configs.
 - **`POST /v1/mcp/delete`**: Deletes an MCP server (`{"name": "..."}`) and re-syncs CLI configs.
 - **Concurrent Chats (`POST /v1/projects/{name}/tasks`)**: Multiple `plan` (read-only) tasks and cross-project tasks run concurrently; only conflicting `mode == "build"` writes in the same project are blocked (`409` / queued).
+
+### 8. Browser Web Workspace UI & Optional Remote Bridge
+- **`GET /`**, **`GET /ui/`**, **`GET /ui/{asset}`**: Serves the zero-build static Web UI (`bridge/webui/index.html`, `styles.css`, `app.js`) with `X-Content-Type-Options: nosniff` and path-traversal protection (`403`/`404`). All `/v1/*` API calls from the Web UI still require `Authorization: Bearer <token>`.
+- **Server Binding**: Remains strictly bound to `127.0.0.1:8765` by default (`cloudflared` on the same host tunnels directly to `http://127.0.0.1:8765`, optionally protected by Cloudflare Access).
+- **Android Optional Remote Bridge**: `LocalApi` defaults to `127.0.0.1:<port>` and optionally accepts a saved Remote Bridge URL + Device Token + `CF-Access-Client-Id` / `CF-Access-Client-Secret` stored in Android KeyStore (`SecureRemoteBridge`).

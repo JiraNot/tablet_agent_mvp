@@ -12,6 +12,16 @@ from urllib.parse import parse_qs, unquote, urlsplit
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from core import LocalCore, BridgeError
 
+WEBUI_DIR = Path(__file__).resolve().parent / 'webui'
+WEBUI_MIME = {
+    '.html': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.json': 'application/json; charset=utf-8',
+}
+
 class Handler(BaseHTTPRequestHandler):
     core: LocalCore
     server_version = 'TabletAgentBridge/0.1'
@@ -29,6 +39,29 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _serve_webui(self, rel_path: str):
+        clean = (rel_path or 'index.html').lstrip('/')
+        if not clean:
+            clean = 'index.html'
+        try:
+            root = WEBUI_DIR.resolve()
+            target = (root / clean).resolve()
+            if target != root and root not in target.parents:
+                return self.reply(403, {'error': 'Forbidden'})
+            if not target.is_file():
+                return self.reply(404, {'error': 'Not found'})
+            data = target.read_bytes()
+        except OSError:
+            return self.reply(404, {'error': 'Not found'})
+        ctype = WEBUI_MIME.get(target.suffix.lower(), 'application/octet-stream')
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _body(self, max_bytes: int = 1024 * 1024):
         try: n=int(self.headers.get('Content-Length','0'))
@@ -48,6 +81,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=='GET' and path.path=='/health':
             runtime='embedded' if os.getenv('TABLET_AGENT_EMBEDDED')=='1' else 'termux'
             return self.reply(200,{'ok':True,'service':'tablet-agent-local','version':'0.1.0','runtime':runtime})
+        if self.command=='GET' and path.path in ('/','/ui','/ui/'):
+            return self._serve_webui('index.html')
+        if self.command=='GET' and path.path.startswith('/ui/'):
+            return self._serve_webui(path.path[4:])
         bearer=self.headers.get('Authorization','')
         import secrets
         if not secrets.compare_digest(bearer,'Bearer '+self.core.token):

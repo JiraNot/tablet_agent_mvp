@@ -8,9 +8,14 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-/** Restrict all API traffic to the bridge on the current Android device. */
-class LocalApi(private val deviceToken: String, port: Int = 8765) {
-    private val host = "http://127.0.0.1:$port"
+/** Defaults to the local Android bridge; supports optional Remote Bridge (e.g., Cloudflare Tunnel). */
+class LocalApi(
+    private val deviceToken: String,
+    port: Int = 8765,
+    baseUrl: String? = null,
+    private val extraHeaders: Map<String, String> = emptyMap()
+) {
+    private val host = baseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() } ?: "http://127.0.0.1:$port"
     private fun encode(s: String) = URLEncoder.encode(s, "UTF-8")
 
     private suspend fun request(method: String, path: String, body: JSONObject? = null): JSONObject =
@@ -18,15 +23,16 @@ class LocalApi(private val deviceToken: String, port: Int = 8765) {
             val conn = URL(host + path).openConnection() as HttpURLConnection
             try {
                 conn.requestMethod = method
-                conn.connectTimeout = 3000
+                conn.connectTimeout = 5000
                 conn.readTimeout = when {
                     path == "/v1/projects" && method == "POST" -> 180000
                     path.endsWith("/attachments") && method == "POST" -> 60000
                     path.contains("/git/") && method == "POST" -> 90000
-                    else -> 12000
+                    else -> 15000
                 }
                 conn.setRequestProperty("Authorization", "Bearer $deviceToken")
                 conn.setRequestProperty("Accept", "application/json")
+                extraHeaders.forEach { (k, v) -> if (v.isNotBlank()) conn.setRequestProperty(k, v) }
                 if (body != null) {
                     conn.doOutput = true
                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -44,7 +50,8 @@ class LocalApi(private val deviceToken: String, port: Int = 8765) {
     suspend fun healthInfo(): JSONObject? = withContext(Dispatchers.IO) {
         try {
             val conn = URL(host + "/health").openConnection() as HttpURLConnection
-            conn.connectTimeout = 2000; conn.readTimeout = 2000
+            conn.connectTimeout = 3000; conn.readTimeout = 3000
+            extraHeaders.forEach { (k, v) -> if (v.isNotBlank()) conn.setRequestProperty(k, v) }
             try {
                 if (conn.responseCode == 200) {
                     val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }

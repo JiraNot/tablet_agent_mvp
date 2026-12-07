@@ -117,9 +117,25 @@ fun TabletAgentApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var token by remember { mutableStateOf(SecureDeviceToken.get(context)) }
+    var remoteConfig by remember { mutableStateOf(SecureRemoteBridge.load(context)) }
     val bridgeStatus by EmbeddedBridgeManager.status.collectAsState()
     val bridgePort by EmbeddedBridgeManager.port.collectAsState()
-    val api = remember(token, bridgePort) { LocalApi(token, bridgePort) }
+    val api = remember(token, bridgePort, remoteConfig) {
+        if (remoteConfig.enabled && remoteConfig.remoteUrl.isNotBlank()) {
+            val headers = buildMap {
+                if (remoteConfig.cfClientId.isNotBlank()) put("CF-Access-Client-Id", remoteConfig.cfClientId)
+                if (remoteConfig.cfClientSecret.isNotBlank()) put("CF-Access-Client-Secret", remoteConfig.cfClientSecret)
+            }
+            LocalApi(
+                deviceToken = remoteConfig.remoteToken.ifBlank { token },
+                port = bridgePort,
+                baseUrl = remoteConfig.remoteUrl,
+                extraHeaders = headers
+            )
+        } else {
+            LocalApi(token, bridgePort)
+        }
+    }
     var bridgeRuntime by remember { mutableStateOf("") }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var darkTheme by rememberSaveable { mutableStateOf(false) }
@@ -1024,6 +1040,12 @@ fun TabletAgentApp() {
                         }
                     },
                     onRefreshKeySummary = { keySummary = SecureSecrets.getSummary(context) },
+                    remoteConfig = remoteConfig,
+                    onSaveRemoteConfig = { updated ->
+                        SecureRemoteBridge.save(context, updated)
+                        remoteConfig = updated
+                        error = if (updated.enabled) "Switched to Remote Server: ${updated.remoteUrl}" else "Switched back to Local Embedded PRoot"
+                    },
                     notify = notify
                 )
                 5 -> InteractivePtyTerminal(
@@ -2442,6 +2464,8 @@ private fun SettingsScreen(
     onSignOutCli: (String) -> Unit = {},
     onSaveProviderKey: (String, String) -> Unit = { _, _ -> },
     onRefreshKeySummary: () -> Unit = {},
+    remoteConfig: RemoteBridgeConfig = RemoteBridgeConfig(),
+    onSaveRemoteConfig: (RemoteBridgeConfig) -> Unit = {},
     notify: (Throwable) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -2705,6 +2729,116 @@ private fun SettingsScreen(
                             modifier = Modifier.height(32.dp)
                         ) {
                             Text(if (ignoringBattery) "Allowed" else "Allow Unrestricted", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
+                // Remote Dev Server (Cloudflare Tunnel / WSL2)
+                var rEnabled by remember(remoteConfig) { mutableStateOf(remoteConfig.enabled) }
+                var rUrl by remember(remoteConfig) { mutableStateOf(remoteConfig.remoteUrl) }
+                var rToken by remember(remoteConfig) { mutableStateOf(remoteConfig.remoteToken) }
+                var rCfId by remember(remoteConfig) { mutableStateOf(remoteConfig.cfClientId) }
+                var rCfSecret by remember(remoteConfig) { mutableStateOf(remoteConfig.cfClientSecret) }
+                var rStatus by remember { mutableStateOf<String?>(null) }
+                var rTesting by remember { mutableStateOf(false) }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Cloud, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Remote Dev Server (Cloudflare Tunnel / WSL2)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    if (remoteConfig.enabled && remoteConfig.remoteUrl.isNotBlank()) "Active: ${remoteConfig.remoteUrl}" else "Optional — default is Local Embedded PRoot (127.0.0.1)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(checked = rEnabled, onCheckedChange = { rEnabled = it })
+                        }
+                        OutlinedTextField(
+                            value = rUrl,
+                            onValueChange = { rUrl = it },
+                            label = { Text("Remote Bridge URL (e.g. https://bridge.example.com)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = rToken,
+                            onValueChange = { rToken = it },
+                            label = { Text("Server Device Token") },
+                            singleLine = true,
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedTextField(
+                                value = rCfId,
+                                onValueChange = { rCfId = it },
+                                label = { Text("CF-Access-Client-Id (optional)") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = rCfSecret,
+                                onValueChange = { rCfSecret = it },
+                                label = { Text("CF-Access-Client-Secret (optional)") },
+                                singleLine = true,
+                                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        rStatus?.let {
+                            Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = !rTesting && rUrl.isNotBlank(),
+                                onClick = {
+                                    rTesting = true
+                                    rStatus = "Testing connection..."
+                                    scope.launch {
+                                        val testApi = LocalApi(
+                                            deviceToken = rToken.trim(),
+                                            baseUrl = rUrl.trim(),
+                                            extraHeaders = buildMap {
+                                                if (rCfId.isNotBlank()) put("CF-Access-Client-Id", rCfId.trim())
+                                                if (rCfSecret.isNotBlank()) put("CF-Access-Client-Secret", rCfSecret.trim())
+                                            }
+                                        )
+                                        val ok = runCatching {
+                                            val h = testApi.healthInfo()
+                                            if (h?.optBoolean("ok", false) != true) error("Health check failed")
+                                            testApi.projects()
+                                        }.isSuccess
+                                        rStatus = if (ok) "Connected & authenticated!" else "Connection or token failed"
+                                        rTesting = false
+                                    }
+                                }
+                            ) { Text(if (rTesting) "Testing..." else "Test") }
+                            Button(
+                                onClick = {
+                                    onSaveRemoteConfig(
+                                        RemoteBridgeConfig(
+                                            enabled = rEnabled,
+                                            remoteUrl = rUrl.trim().trimEnd('/'),
+                                            remoteToken = rToken.trim(),
+                                            cfClientId = rCfId.trim(),
+                                            cfClientSecret = rCfSecret.trim()
+                                        )
+                                    )
+                                    rStatus = if (rEnabled) "Saved & switched to Remote Server" else "Saved (Local Embedded mode active)"
+                                }
+                            ) { Text("Save Remote Config") }
                         }
                     }
                 }

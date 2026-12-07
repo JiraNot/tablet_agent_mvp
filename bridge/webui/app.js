@@ -1,0 +1,783 @@
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  token: localStorage.getItem('omnidev_token') || '',
+  theme: localStorage.getItem('omnidev_theme') || 'dark',
+  projects: [],
+  tasks: [],
+  agents: [],
+  skills: [],
+  selectedProject: localStorage.getItem('omnidev_project') || '',
+  selectedTask: localStorage.getItem('omnidev_task') || '',
+  events: [],
+  afterSeq: 0,
+  fileDir: '.',
+  editingFile: '',
+  pendingAttachments: [],
+  termSeq: 0,
+  pollTimer: null,
+  termTimer: null,
+};
+
+document.documentElement.dataset.theme = state.theme;
+
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { el.hidden = true; }, 3200);
+}
+
+async function api(method, path, body = null) {
+  const headers = { Accept: 'application/json' };
+  if (state.token) headers.Authorization = `Bearer ${state.token}`;
+  if (body !== null) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: body === null ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    openTokenDialog();
+    throw new Error(data.error || 'Unauthorized');
+  }
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function openTokenDialog() {
+  $('tokenInput').value = state.token;
+  const dlg = $('dlgToken');
+  if (!dlg.open) dlg.showModal();
+}
+
+function closeSidebarMobile() {
+  $('appShell').classList.remove('sidebar-open-mobile');
+  $('sidebarBackdrop').hidden = true;
+}
+
+$('btnToggleSidebar').addEventListener('click', () => {
+  if (window.innerWidth <= 860) {
+    const open = $('appShell').classList.toggle('sidebar-open-mobile');
+    $('sidebarBackdrop').hidden = !open;
+  } else {
+    const collapsed = $('appShell').classList.toggle('sidebar-collapsed');
+    $('btnToggleSidebar').setAttribute('aria-expanded', String(!collapsed));
+  }
+});
+$('sidebarBackdrop').addEventListener('click', closeSidebarMobile);
+
+$('btnTheme').addEventListener('click', () => {
+  state.theme = state.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = state.theme;
+  localStorage.setItem('omnidev_theme', state.theme);
+});
+
+document.querySelectorAll('[data-close]').forEach((btn) => {
+  btn.addEventListener('click', () => $(btn.dataset.close)?.close());
+});
+$('btnCloseToken').addEventListener('click', () => $('dlgToken').close());
+$('btnToken').addEventListener('click', openTokenDialog);
+
+$('tokenForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  state.token = $('tokenInput').value.trim();
+  localStorage.setItem('omnidev_token', state.token);
+  $('dlgToken').close();
+  await bootstrap();
+});
+
+document.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => switchView(btn.dataset.view));
+});
+
+async function switchView(view) {
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    const active = b.dataset.view === view;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', String(active));
+  });
+  document.querySelectorAll('.view-panel').forEach((p) => {
+    p.classList.toggle('active', p.id === `view-${view}`);
+  });
+  if (view === 'files') await loadFiles(state.fileDir);
+  if (view === 'git') await loadGit();
+  if (view === 'preview') await loadPreview();
+}
+
+async function bootstrap() {
+  try {
+    const h = await fetch('/health').then((r) => r.json()).catch(() => null);
+    if (h?.ok) $('runtimeBadge').textContent = `Bridge Online (${h.runtime || 'server'})`;
+    const [projRes, agentRes] = await Promise.all([api('GET', '/v1/projects'), api('GET', '/v1/agents')]);
+    state.projects = projRes.projects || [];
+    state.agents = agentRes.agents || [];
+    renderAgents();
+    if (!state.selectedProject || !state.projects.some((p) => p.name === state.selectedProject)) {
+      state.selectedProject = state.projects[0]?.name || '';
+    }
+    renderProjects();
+    await loadProjectData();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function renderAgents() {
+  const sel = $('agentSelect');
+  sel.textContent = '';
+  for (const a of state.agents) {
+    const opt = document.createElement('option');
+    opt.value = a.id;
+    opt.textContent = a.installed ? a.label : `${a.label} (not installed)`;
+    sel.appendChild(opt);
+  }
+  updateModelsForAgent();
+}
+
+function updateModelsForAgent() {
+  const agent = state.agents.find((a) => a.id === $('agentSelect').value);
+  const sel = $('modelSelect');
+  sel.textContent = '';
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = 'default';
+  sel.appendChild(def);
+  for (const m of agent?.models || []) {
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = m;
+    sel.appendChild(opt);
+  }
+}
+$('agentSelect').addEventListener('change', updateModelsForAgent);
+
+function renderProjects() {
+  $('projectCount').textContent = String(state.projects.length);
+  const ul = $('projectList');
+  ul.textContent = '';
+  for (const p of state.projects) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nav-item' + (p.name === state.selectedProject ? ' active' : '');
+    const left = document.createElement('span');
+    left.textContent = p.name;
+    btn.appendChild(left);
+    btn.addEventListener('click', async () => {
+      state.selectedProject = p.name;
+      localStorage.setItem('omnidev_project', p.name);
+      state.selectedTask = '';
+      renderProjects();
+      await loadProjectData();
+      closeSidebarMobile();
+    });
+    li.appendChild(btn);
+    ul.appendChild(li);
+  }
+}
+
+async function loadProjectData() {
+  if (!state.selectedProject) {
+    state.tasks = [];
+    renderTasks();
+    renderChat();
+    return;
+  }
+  const [tasksRes, skillsRes] = await Promise.all([
+    api('GET', `/v1/tasks?project=${encodeURIComponent(state.selectedProject)}`),
+    api('GET', `/v1/skills?project=${encodeURIComponent(state.selectedProject)}`),
+  ]);
+  state.tasks = tasksRes.tasks || [];
+  state.skills = skillsRes.skills || [];
+  if (!state.selectedTask || !state.tasks.some((t) => t.id === state.selectedTask)) {
+    state.selectedTask = state.tasks[0]?.id || '';
+  }
+  renderTasks();
+  await loadSelectedTask(true);
+}
+
+function renderTasks() {
+  $('taskCount').textContent = String(state.tasks.length);
+  const ul = $('taskList');
+  ul.textContent = '';
+  for (const t of state.tasks) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nav-item' + (t.id === state.selectedTask ? ' active' : '');
+    const wrap = document.createElement('div');
+    const title = document.createElement('div');
+    title.textContent = (t.prompt || t.id).slice(0, 38);
+    const sub = document.createElement('span');
+    sub.className = 'nav-item-sub';
+    sub.textContent = `${t.agent || 'codex'} · ${t.status} · ${(t.mode || 'build').toUpperCase()}`;
+    wrap.append(title, sub);
+    btn.appendChild(wrap);
+    btn.addEventListener('click', async () => {
+      state.selectedTask = t.id;
+      localStorage.setItem('omnidev_task', t.id);
+      renderTasks();
+      await loadSelectedTask(true);
+      closeSidebarMobile();
+    });
+    li.appendChild(btn);
+    ul.appendChild(li);
+  }
+}
+
+$('btnNewSession').addEventListener('click', () => {
+  state.selectedTask = '';
+  state.events = [];
+  state.afterSeq = 0;
+  renderTasks();
+  renderChat();
+  $('promptInput').focus();
+});
+
+async function loadSelectedTask(reset = false) {
+  clearTimeout(state.pollTimer);
+  if (!state.selectedTask) {
+    $('activeTaskTitle').textContent = 'New Session';
+    $('activeTaskSub').textContent = state.selectedProject || 'No project selected';
+    $('taskStatusBanner').hidden = true;
+    renderChat();
+    return;
+  }
+  if (reset) {
+    state.events = [];
+    state.afterSeq = 0;
+  }
+  const task = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}`);
+  $('activeTaskTitle').textContent = (task.prompt || task.id).slice(0, 64);
+  $('activeTaskSub').textContent = `${task.project} · ${task.agent || 'codex'} · ${task.id.slice(0, 8)}`;
+
+  const active = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING'].includes(task.status);
+  $('taskStatusBanner').hidden = false;
+  $('taskStatusText').textContent = `Status: ${task.status}${task.verify_summary ? ' — ' + task.verify_summary : ''}`;
+  $('btnCancelTask').hidden = !active;
+
+  const page = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/events?after=${state.afterSeq}`);
+  for (const ev of page.events || []) {
+    state.events.push(ev);
+    state.afterSeq = Math.max(state.afterSeq, Number(ev.seq || 0));
+  }
+
+  const appr = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/approvals`);
+  renderApprovals(appr.approvals || []);
+  renderChat();
+
+  if (active) {
+    state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1500);
+  }
+}
+
+function renderApprovals(list) {
+  const bar = $('approvalsBar');
+  const pending = list.filter((a) => a.status === 'PENDING');
+  bar.textContent = '';
+  bar.hidden = pending.length === 0;
+  for (const a of pending) {
+    const row = document.createElement('div');
+    row.className = 'approval-card';
+    const txt = document.createElement('span');
+    txt.textContent = `Approval required: ${a.tool_name || a.action || a.id} — ${a.reason || ''}`;
+    const actions = document.createElement('div');
+    actions.className = 'row-actions';
+    const allow = document.createElement('button');
+    allow.type = 'button';
+    allow.className = 'primary-btn small';
+    allow.textContent = 'Allow';
+    allow.addEventListener('click', () => resolveApproval(a.id, 'allow'));
+    const deny = document.createElement('button');
+    deny.type = 'button';
+    deny.className = 'danger-btn small';
+    deny.textContent = 'Deny';
+    deny.addEventListener('click', () => resolveApproval(a.id, 'deny'));
+    actions.append(allow, deny);
+    row.append(txt, actions);
+    bar.appendChild(row);
+  }
+}
+
+async function resolveApproval(aid, decision) {
+  try {
+    await api('POST', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/approvals/${encodeURIComponent(aid)}`, { decision });
+    await loadSelectedTask(false);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+$('btnCancelTask').addEventListener('click', async () => {
+  if (!state.selectedTask) return;
+  await api('POST', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/cancel`, {});
+  await loadSelectedTask(false);
+});
+
+function renderChat() {
+  const feed = $('chatFeed');
+  feed.textContent = '';
+  if (!state.events.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    const h2 = document.createElement('h2');
+    h2.textContent = state.selectedProject ? `Workspace: ${state.selectedProject}` : 'Ready on your Dev Server';
+    const p = document.createElement('p');
+    p.textContent = 'Send a prompt in Plan or Build mode. Use / for Skills, or switch tabs for Files, Terminal, Git, and Preview.';
+    empty.append(h2, p);
+    feed.appendChild(empty);
+    return;
+  }
+
+  let traceGroup = [];
+  const flushTrace = () => {
+    if (!traceGroup.length) return;
+    const det = document.createElement('details');
+    det.className = 'trace-details';
+    const sum = document.createElement('summary');
+    sum.textContent = `Session trace (${traceGroup.length} steps)`;
+    const pre = document.createElement('pre');
+    pre.textContent = traceGroup.map((e) => `[${e.kind}] ${e.message}`).join('\n');
+    det.append(sum, pre);
+    feed.appendChild(det);
+    traceGroup = [];
+  };
+
+  for (const ev of state.events) {
+    const kind = ev.kind || '';
+    if (kind === 'user_prompt' || kind === 'assistant_message' || kind === 'agent_message' || kind === 'result' || kind === 'error') {
+      flushTrace();
+      const box = document.createElement('div');
+      const isUser = kind === 'user_prompt';
+      box.className = `msg ${isUser ? 'user' : 'assistant'}`;
+      if (!isUser) {
+        const meta = document.createElement('div');
+        meta.className = 'msg-meta';
+        meta.textContent = kind === 'error' ? 'Error' : 'Assistant';
+        box.appendChild(meta);
+      }
+      const body = document.createElement('div');
+      body.textContent = ev.message || '';
+      box.appendChild(body);
+      feed.appendChild(box);
+    } else {
+      traceGroup.push(ev);
+    }
+  }
+  flushTrace();
+  feed.scrollTop = feed.scrollHeight;
+}
+
+$('composerForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!state.selectedProject) return showToast('Select or create a project first');
+  let prompt = $('promptInput').value.trim();
+  if (!prompt && !state.pendingAttachments.length) return;
+
+  if (state.pendingAttachments.length) {
+    const refs = state.pendingAttachments.map((p) => `[Attached: ${p}]`).join(' ');
+    prompt = `${refs}\n${prompt}`.trim();
+    state.pendingAttachments = [];
+    renderAttachments();
+  }
+
+  $('btnSend').disabled = true;
+  try {
+    const res = await api('POST', '/v1/tasks', {
+      project: state.selectedProject,
+      prompt,
+      mode: $('modeSelect').value,
+      agent: $('agentSelect').value,
+      model: $('modelSelect').value,
+      task_id: state.selectedTask,
+      use_worktree: $('worktreeCheck').checked,
+    });
+    $('promptInput').value = '';
+    state.selectedTask = res.id;
+    localStorage.setItem('omnidev_task', res.id);
+    await loadProjectData();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    $('btnSend').disabled = false;
+  }
+});
+
+$('fileAttachInput').addEventListener('change', async (e) => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  for (const file of e.target.files || []) {
+    const b64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+    try {
+      const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/attachments`, {
+        filename: file.name,
+        data_b64: b64,
+      });
+      state.pendingAttachments.push(res.path);
+      renderAttachments();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+  e.target.value = '';
+});
+
+function renderAttachments() {
+  const row = $('attachmentsRow');
+  row.textContent = '';
+  row.hidden = state.pendingAttachments.length === 0;
+  for (const p of state.pendingAttachments) {
+    const chip = document.createElement('span');
+    chip.className = 'count-pill';
+    chip.textContent = p;
+    row.appendChild(chip);
+  }
+}
+
+$('promptInput').addEventListener('input', () => {
+  const val = $('promptInput').value;
+  const pop = $('slashPopover');
+  if (!val.startsWith('/')) {
+    pop.hidden = true;
+    return;
+  }
+  const q = val.slice(1).toLowerCase();
+  const matches = state.skills.filter((s) => s.enabled && (s.id.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)));
+  if (!matches.length) {
+    pop.hidden = true;
+    return;
+  }
+  pop.textContent = '';
+  for (const s of matches.slice(0, 8)) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nav-item';
+    btn.textContent = `/${s.id} — ${s.description}`;
+    btn.addEventListener('click', () => {
+      $('promptInput').value = `/${s.id} `;
+      pop.hidden = true;
+      $('promptInput').focus();
+    });
+    pop.appendChild(btn);
+  }
+  pop.hidden = false;
+});
+
+// New Project
+$('btnNewProject').addEventListener('click', () => $('dlgProject').showModal());
+$('newProjectForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = $('newProjName').value.trim();
+  const gitUrl = $('newProjGit').value.trim();
+  const tpl = $('newProjTemplate').value;
+  try {
+    await api('POST', '/v1/projects', { name, git_url: gitUrl });
+    if (!gitUrl && tpl) {
+      await api('POST', '/v1/templates/init', { project: name, template_id: tpl });
+    }
+    state.selectedProject = name;
+    localStorage.setItem('omnidev_project', name);
+    $('dlgProject').close();
+    await bootstrap();
+    showToast(`Created ${name}`);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+// Files View
+async function loadFiles(dir = '.') {
+  if (!state.selectedProject) return;
+  state.fileDir = dir;
+  $('filesPathLabel').textContent = dir;
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/files?path=${encodeURIComponent(dir)}`);
+  const ul = $('fileList');
+  ul.textContent = '';
+  for (const f of res.files || []) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nav-item';
+    btn.textContent = f.is_dir ? `📁 ${f.name}/` : `📄 ${f.name}`;
+    btn.addEventListener('click', async () => {
+      const next = dir === '.' ? f.name : `${dir}/${f.name}`;
+      if (f.is_dir) await loadFiles(next);
+      else await openFile(next);
+    });
+    li.appendChild(btn);
+    ul.appendChild(li);
+  }
+}
+
+$('btnFilesUp').addEventListener('click', () => {
+  if (state.fileDir === '.' || !state.fileDir.includes('/')) return loadFiles('.');
+  loadFiles(state.fileDir.split('/').slice(0, -1).join('/') || '.');
+});
+
+async function openFile(rel) {
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/file?path=${encodeURIComponent(rel)}`);
+  state.editingFile = rel;
+  $('editingFileLabel').textContent = rel;
+  $('fileEditor').value = res.content || '';
+  $('btnSaveFile').disabled = false;
+}
+
+$('btnSaveFile').addEventListener('click', async () => {
+  if (!state.editingFile) return;
+  try {
+    await api('PUT', `/v1/projects/${encodeURIComponent(state.selectedProject)}/file?path=${encodeURIComponent(state.editingFile)}`, {
+      content: $('fileEditor').value,
+    });
+    showToast(`Saved ${state.editingFile}`);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+// Terminal View
+$('btnTermStart').addEventListener('click', async () => {
+  if (!state.selectedProject) return;
+  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/start`, { cols: 100, rows: 28 });
+  state.termSeq = 0;
+  $('terminalOutput').textContent = '';
+  pollTerminal();
+});
+$('btnTermStop').addEventListener('click', async () => {
+  if (!state.selectedProject) return;
+  clearTimeout(state.termTimer);
+  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/stop`, {});
+});
+$('btnTermCtrlC').addEventListener('click', async () => {
+  if (!state.selectedProject) return;
+  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/input`, { data: '\x03' });
+});
+$('terminalForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!state.selectedProject) return;
+  const cmd = $('terminalCmd').value;
+  $('terminalCmd').value = '';
+  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/input`, { data: cmd + '\n' });
+  pollTerminal();
+});
+
+async function pollTerminal() {
+  clearTimeout(state.termTimer);
+  if (!state.selectedProject) return;
+  try {
+    const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/poll?after=${state.termSeq}`);
+    if (res.data) {
+      $('terminalOutput').textContent += res.data;
+      $('terminalOutput').scrollTop = $('terminalOutput').scrollHeight;
+    }
+    state.termSeq = Number(res.seq || state.termSeq);
+    if (res.running) state.termTimer = setTimeout(pollTerminal, 800);
+  } catch { /* terminal not started */ }
+}
+
+// Git View
+async function loadGit() {
+  if (!state.selectedProject) return;
+  const [st, diff] = await Promise.all([
+    api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/status`),
+    api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/diff`),
+  ]);
+  $('gitBranchLabel').textContent = `Branch: ${st.branch || 'main'}`;
+  $('gitStatusBox').textContent = JSON.stringify(st, null, 2);
+  $('gitDiffBox').textContent = diff.diff || '(clean working tree)';
+}
+$('btnGitRefresh').addEventListener('click', loadGit);
+$('btnGitCommit').addEventListener('click', async () => {
+  try {
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/commit`, {
+      message: $('gitCommitMsg').value.trim() || 'checkpoint commit',
+    });
+    $('gitCommitMsg').value = '';
+    await loadGit();
+    showToast('Committed');
+  } catch (err) { showToast(err.message); }
+});
+$('btnGitAiCommit').addEventListener('click', async () => {
+  try {
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/ai-commit`, {});
+    await loadGit();
+    showToast('AI Commit complete');
+  } catch (err) { showToast(err.message); }
+});
+$('btnGitPull').addEventListener('click', async () => {
+  try {
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/pull`, {});
+    await loadGit();
+    showToast('Pulled');
+  } catch (err) { showToast(err.message); }
+});
+$('btnGitPush').addEventListener('click', async () => {
+  try {
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/push`, {});
+    showToast('Pushed');
+  } catch (err) { showToast(err.message); }
+});
+$('btnGitRollback').addEventListener('click', async () => {
+  if (!confirm('Discard uncommitted changes?')) return;
+  try {
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/rollback`, { sha: 'HEAD' });
+    await loadGit();
+  } catch (err) { showToast(err.message); }
+});
+
+// Preview View
+async function loadPreview() {
+  if (!state.selectedProject) return;
+  const p = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview`);
+  const running = p.status === 'running' && p.url;
+  $('previewUrlLabel').textContent = running ? `${p.url} (${p.stack || 'dev'})` : 'Preview stopped';
+  $('previewLogs').textContent = (p.logs || []).join('\n') || 'No preview logs yet.';
+  $('btnPreviewOpen').hidden = !running;
+  if (running) {
+    $('btnPreviewOpen').href = p.url;
+    $('previewFrame').src = p.url;
+  } else {
+    $('previewFrame').removeAttribute('src');
+  }
+}
+$('btnPreviewStart').addEventListener('click', async () => {
+  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/start`, {});
+  setTimeout(loadPreview, 1200);
+});
+$('btnPreviewStop').addEventListener('click', async () => {
+  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/stop`, {});
+  await loadPreview();
+});
+
+// Skills Dialog
+$('btnSkills').addEventListener('click', async () => {
+  const res = await api('GET', `/v1/skills?project=${encodeURIComponent(state.selectedProject || '')}`);
+  state.skills = res.skills || [];
+  const box = $('skillsList');
+  box.textContent = '';
+  for (const s of state.skills) {
+    const label = document.createElement('label');
+    label.className = 'toggle-row';
+    const info = document.createElement('span');
+    info.textContent = `/${s.id} — ${s.description}`;
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = Boolean(s.enabled);
+    chk.addEventListener('change', async () => {
+      await api('POST', '/v1/skills/toggle', { project: state.selectedProject, skill_id: s.id, enabled: chk.checked });
+    });
+    label.append(info, chk);
+    box.appendChild(label);
+  }
+  $('dlgSkills').showModal();
+});
+
+$('customSkillForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await api('POST', '/v1/skills/custom', {
+    project: state.selectedProject,
+    name: $('skillName').value,
+    description: $('skillDesc').value,
+    instruction: $('skillInstr').value,
+  });
+  $('customSkillForm').reset();
+  $('dlgSkills').close();
+  showToast('Skill added');
+});
+
+// MCP Dialog
+async function loadMcp() {
+  const res = await api('GET', '/v1/mcp');
+  const presets = $('mcpPresets');
+  presets.textContent = '';
+  for (const p of res.presets || []) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip-btn';
+    b.textContent = `+ ${p.name}`;
+    b.addEventListener('click', async () => {
+      await api('POST', '/v1/mcp/upsert', { ...p, enabled: true });
+      await loadMcp();
+    });
+    presets.appendChild(b);
+  }
+  const list = $('mcpList');
+  list.textContent = '';
+  for (const s of res.servers || []) {
+    const row = document.createElement('div');
+    row.className = 'toggle-row';
+    const txt = document.createElement('span');
+    txt.textContent = `${s.name} (${s.command} ${(s.args || []).join(' ')})`;
+    const actions = document.createElement('div');
+    actions.className = 'row-actions';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = Boolean(s.enabled);
+    chk.addEventListener('change', async () => {
+      await api('POST', '/v1/mcp/toggle', { id: s.id, enabled: chk.checked });
+    });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'danger-btn small';
+    del.textContent = 'Delete';
+    del.addEventListener('click', async () => {
+      await api('POST', '/v1/mcp/delete', { id: s.id });
+      await loadMcp();
+    });
+    actions.append(chk, del);
+    row.append(txt, actions);
+    list.appendChild(row);
+  }
+}
+$('btnMcp').addEventListener('click', async () => { await loadMcp(); $('dlgMcp').showModal(); });
+$('mcpAddForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await api('POST', '/v1/mcp/upsert', {
+    name: $('mcpName').value.trim(),
+    command: $('mcpCmd').value.trim(),
+    args: $('mcpArgs').value.trim().split(/\s+/).filter(Boolean),
+    enabled: true,
+  });
+  $('mcpAddForm').reset();
+  await loadMcp();
+});
+
+// Coolify Dialog
+$('btnCoolify').addEventListener('click', () => $('dlgCoolify').showModal());
+$('btnCoolifyTest').addEventListener('click', async () => {
+  try {
+    const res = await api('POST', '/v1/coolify/test', { url: $('coolifyUrl').value.trim(), token: $('coolifyToken').value.trim() });
+    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
+$('btnCoolifyOverview').addEventListener('click', async () => {
+  try {
+    const res = await api('POST', '/v1/coolify/overview', {
+      url: $('coolifyUrl').value.trim(),
+      token: $('coolifyToken').value.trim(),
+      project: state.selectedProject,
+    });
+    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
+
+// Settings Dialog
+$('btnSettings').addEventListener('click', async () => {
+  const [st, ag, slm] = await Promise.all([api('GET', '/v1/settings'), api('GET', '/v1/agents'), api('GET', '/v1/slm/status')]);
+  $('chkCodexBypass').checked = Boolean(st.codex_proot_sandbox_bypass);
+  $('settingsAgentsBox').textContent = JSON.stringify(ag.agents || [], null, 2);
+  $('settingsSlmBox').textContent = JSON.stringify(slm, null, 2);
+  $('dlgSettings').showModal();
+});
+$('chkCodexBypass').addEventListener('change', async () => {
+  await api('PUT', '/v1/settings', { codex_proot_sandbox_bypass: $('chkCodexBypass').checked });
+  showToast('Settings saved');
+});
+
+bootstrap();
