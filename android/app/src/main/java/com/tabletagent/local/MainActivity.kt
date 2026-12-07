@@ -451,7 +451,10 @@ fun TabletAgentApp() {
                         if (pollTick % 3 == 0) {
                             val p = api.previewStatus(selectedProject)
                             val pState = p.optString("status", "stopped")
-                            val pUrl = p.optString("url", "")
+                            val rawUrl = p.optString("url", "")
+                            val pUrl = if (pState == "running" && rawUrl.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
+                                "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(selectedProject, "UTF-8")}/"
+                            } else rawUrl
                             if (previewState != pState) previewState = pState
                             if (previewUrl != pUrl) previewUrl = pUrl
                         }
@@ -847,7 +850,11 @@ fun TabletAgentApp() {
                                             },
                                             onStart = { scope.launch { runCatching {
                                                 val p = api.previewStart(selectedProject)
-                                                previewUrl = p.optString("url", "")
+                                                previewUrl = p.optString("url", "").let { rawU ->
+                                    if (rawU.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
+                                        "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(selectedProject, "UTF-8")}/"
+                                    } else rawU
+                                }
                                                 previewState = p.optString("status", "starting")
                                                 val arr = p.optJSONArray("logs")
                                                 if (arr != null) previewLogs = (0 until arr.length()).map { arr.getString(it) }
@@ -878,7 +885,11 @@ fun TabletAgentApp() {
                                 },
                                 onStart = { scope.launch { runCatching {
                                     val p = api.previewStart(selectedProject)
-                                    previewUrl = p.optString("url", "")
+                                    previewUrl = p.optString("url", "").let { rawU ->
+                                    if (rawU.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
+                                        "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(selectedProject, "UTF-8")}/"
+                                    } else rawU
+                                }
                                     previewState = p.optString("status", "starting")
                                     val arr = p.optJSONArray("logs")
                                     if (arr != null) previewLogs = (0 until arr.length()).map { arr.getString(it) }
@@ -1892,6 +1903,21 @@ private fun LocalPreview(
     modifier: Modifier = Modifier,
     onWebViewCreated: ((WebView) -> Unit)? = null
 ) {
+    val ctx = LocalContext.current
+    val remoteCfg = remember { SecureRemoteBridge.load(ctx) }
+    val tok = remoteCfg.remoteToken.ifBlank { SecureDeviceToken.get(ctx) }
+    val allowedHost = remember(url, remoteCfg.remoteUrl) {
+        runCatching { android.net.Uri.parse(url).host }.getOrNull()
+            ?: runCatching { android.net.Uri.parse(remoteCfg.remoteUrl).host }.getOrNull()
+            ?: "127.0.0.1"
+    }
+    val headers = remember(tok, remoteCfg) {
+        buildMap {
+            if (tok.isNotBlank()) put("Authorization", "Bearer $tok")
+            if (remoteCfg.cfClientId.isNotBlank()) put("CF-Access-Client-Id", remoteCfg.cfClientId)
+            if (remoteCfg.cfClientSecret.isNotBlank()) put("CF-Access-Client-Secret", remoteCfg.cfClientSecret)
+        }
+    }
     AndroidView(modifier = modifier, factory = { context ->
         WebView(context).apply {
             settings.javaScriptEnabled = true
@@ -1901,11 +1927,11 @@ private fun LocalPreview(
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
                     val host = request?.url?.host ?: return true
-                    return host != "127.0.0.1" && host != "localhost"
+                    return host != "127.0.0.1" && host != "localhost" && host != allowedHost
                 }
             }
             onWebViewCreated?.invoke(this)
-            loadUrl(url)
+            loadUrl(url, headers)
         }
     }, update = { wv ->
         onWebViewCreated?.invoke(wv)

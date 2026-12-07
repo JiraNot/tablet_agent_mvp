@@ -49,21 +49,27 @@ class Handler(BaseHTTPRequestHandler):
     def _session_cookie_value(self) -> str:
         return hmac.new(self.core.token.encode('utf-8'), b'omnidev-preview', hashlib.sha256).hexdigest()
 
+    def _cookie_value(self, name: str) -> str:
+        raw_cookie = self.headers.get('Cookie', '')
+        if not raw_cookie:
+            return ''
+        c = SimpleCookie()
+        try:
+            c.load(raw_cookie)
+            morsel = c.get(name)
+            return morsel.value if morsel else ''
+        except Exception:
+            return ''
+
     def _has_valid_auth(self) -> bool:
         bearer = self.headers.get('Authorization', '')
         if secrets.compare_digest(bearer, 'Bearer ' + self.core.token):
             return True
-        raw_cookie = self.headers.get('Cookie', '')
-        if raw_cookie:
-            c = SimpleCookie()
-            try:
-                c.load(raw_cookie)
-                morsel = c.get('omnidev_session')
-                if morsel and secrets.compare_digest(morsel.value, self._session_cookie_value()):
-                    return True
-            except Exception:
-                pass
-        return False
+        sess = self._cookie_value('omnidev_session')
+        return bool(sess and secrets.compare_digest(sess, self._cookie_value_expected()))
+
+    def _cookie_value_expected(self) -> str:
+        return self._session_cookie_value()
 
     def _proxy_preview(self, project: str, rest_path: str, query_str: str):
         if not self._has_valid_auth():
@@ -97,6 +103,9 @@ class Handler(BaseHTTPRequestHandler):
                 for k, v in resp.headers.items():
                     if k.lower() in ('content-type', 'cache-control'):
                         self.send_header(k, v)
+                if not rest_path:
+                    self.send_header('Set-Cookie', f'omnidev_preview_proj={project}; HttpOnly; SameSite=Lax; Path=/')
+                    self.send_header('Set-Cookie', f'omnidev_session={self._session_cookie_value()}; HttpOnly; SameSite=Lax; Path=/')
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -161,6 +170,11 @@ class Handler(BaseHTTPRequestHandler):
             if path.path.endswith('/') and rest:
                 rest += '/'
             return self._proxy_preview(proj, rest, path.query)
+        if not (seg and seg[0] in ('v1','ui')) and path.path not in ('/','/health'):
+            sess = self._cookie_value('omnidev_session')
+            prev_proj = self._cookie_value('omnidev_preview_proj')
+            if sess and prev_proj and secrets.compare_digest(sess, self._session_cookie_value()):
+                return self._proxy_preview(prev_proj, path.path.lstrip('/'), path.query)
         bearer=self.headers.get('Authorization','')
         if not secrets.compare_digest(bearer,'Bearer '+self.core.token):
             return self.reply(401,{'error':'Invalid device token'})
