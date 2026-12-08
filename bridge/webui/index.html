@@ -92,6 +92,7 @@
               <button type="button" class="danger-btn small" id="btnCancelTask" hidden>Cancel</button>
             </div>
           </div>
+          <div class="chat-progress-strip" id="chatProgressStrip" hidden></div>
 
           <div class="chat-feed" id="chatFeed" aria-live="polite">
             <div class="empty-state">
@@ -168,12 +169,18 @@
             </div>
             <div class="pane-main">
               <div class="pane-head">
-                <span id="editingFileLabel">Select a file to inspect or edit</span>
+                <div class="row-actions">
+                  <span id="editingFileLabel">Select a file to inspect or edit</span>
+                  <span class="badge-pill" id="fileEditorMeta" hidden></span>
+                </div>
                 <div class="row-actions">
                   <button type="button" class="primary-btn small" id="btnSaveFile" disabled>Save</button>
                 </div>
               </div>
-              <textarea class="code-editor" id="fileEditor" spellcheck="false" aria-label="File editor"></textarea>
+              <div class="editor-with-lines">
+                <pre class="editor-gutter" id="fileEditorGutter" aria-hidden="true">1</pre>
+                <textarea class="code-editor" id="fileEditor" spellcheck="false" aria-label="File editor"></textarea>
+              </div>
             </div>
           </div>
         </section>
@@ -183,8 +190,12 @@
           <div class="pane-head">
             <span>Linux PTY Terminal</span>
             <div class="row-actions">
+              <button type="button" class="chip-btn" data-term-cmd="git status">git status</button>
+              <button type="button" class="chip-btn" data-term-cmd="ls -la">ls -la</button>
+              <button type="button" class="chip-btn" data-term-cmd="npm test">npm test</button>
               <button type="button" class="chip-btn" id="btnTermStart">Start / Reset</button>
               <button type="button" class="chip-btn" id="btnTermCtrlC">Ctrl+C</button>
+              <button type="button" class="chip-btn" id="btnTermClear">Clear</button>
               <button type="button" class="danger-btn small" id="btnTermStop">Stop</button>
             </div>
           </div>
@@ -248,8 +259,10 @@
                 <button type="button" class="chip-btn" data-viewport="tablet">Tablet</button>
                 <button type="button" class="chip-btn" data-viewport="mobile">Mobile</button>
               </div>
-              <button type="button" class="primary-btn small" id="btnPreviewStart">Start Dev Server</button>
-              <button type="button" class="danger-btn small" id="btnPreviewStop">Stop</button>
+              <button type="button" class="primary-btn small" id="btnPreviewStart">▶ Start Dev Server</button>
+              <button type="button" class="chip-btn" id="btnPreviewReload" hidden title="Reload preview">↻ Reload</button>
+              <button type="button" class="danger-btn small" id="btnPreviewStop" hidden>■ Stop</button>
+              <button type="button" class="chip-btn" id="btnPreviewLogsToggle" aria-expanded="false">Logs</button>
               <a class="chip-btn" id="btnPreviewOpen" href="#" target="_blank" rel="noopener" hidden>Open Tab ↗</a>
             </div>
           </div>
@@ -257,7 +270,7 @@
             <div class="preview-frame-wrap" id="previewFrameWrap" data-viewport="full">
               <iframe class="preview-frame" id="previewFrame" title="Live application preview"></iframe>
             </div>
-            <pre class="mono-box preview-logs" id="previewLogs"></pre>
+            <pre class="mono-box preview-logs" id="previewLogs" hidden></pre>
           </div>
         </section>
 

@@ -353,6 +353,10 @@ async function loadSelectedTask(reset = false) {
   }
 }
 
+function isServerPreviewHint(text) {
+  return /preview|localhost:\d+|127\.0\.0\.1:\d+|serving http|vite\s+v|uvicorn|dev server|http:\/\/0\.0\.0\.0:\d+/i.test(String(text || ''));
+}
+
 function startTaskStream(tid) {
   if (typeof EventSource === 'undefined') {
     state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1500);
@@ -370,6 +374,9 @@ function startTaskStream(tid) {
         if (ev.kind === 'approval') {
           api('GET', `/v1/tasks/${encodeURIComponent(tid)}/approvals`).then((r) => renderApprovals(r.approvals || [])).catch(() => {});
         }
+        if (isServerPreviewHint(ev.message)) {
+          setTimeout(() => maybeAutoOpenPreview(false).catch(() => {}), 700);
+        }
         renderChat();
       }
     } catch { /* ignore */ }
@@ -379,6 +386,7 @@ function startTaskStream(tid) {
     if (state.eventSource === es) state.eventSource = null;
     loadSelectedTask(false).catch(() => {});
     syncWorkspaceLists().catch(() => {});
+    setTimeout(() => maybeAutoOpenPreview(true).catch(() => {}), 600);
   });
   es.onerror = () => {
     es.close();
@@ -733,12 +741,44 @@ function renderChat() {
     sum.textContent = toolCount > 0
       ? `Used ${toolCount} tool${toolCount > 1 ? 's' : ''} (${traceGroup.length} steps)`
       : `Session trace (${traceGroup.length} steps)`;
-    const pre = document.createElement('pre');
-    pre.textContent = traceGroup.map((e) => `[${e.kind}] ${e.message}`).join('\n');
-    det.append(sum, pre);
+    const list = document.createElement('div');
+    list.className = 'tool-steps-list';
+    for (const e of traceGroup) {
+      const row = document.createElement('div');
+      row.className = 'tool-step-row';
+      const badge = document.createElement('span');
+      badge.className = 'tool-step-badge';
+      badge.textContent = e.kind || 'step';
+      const txt = document.createElement('span');
+      txt.textContent = String(e.message || '').trim();
+      row.append(badge, txt);
+      list.appendChild(row);
+    }
+    det.append(sum, list);
     feed.appendChild(det);
     traceGroup = [];
   };
+
+  // Update live progress strip for active tasks
+  const strip = $('chatProgressStrip');
+  const stName = (state.activeTaskObj?.status || '').toUpperCase();
+  const isActive = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING'].includes(stName);
+  if (strip) {
+    if (isActive) {
+      const toolSteps = state.events.filter((e) => (e.kind || '').toLowerCase() === 'tool').length;
+      const lastEv = state.events[state.events.length - 1];
+      const lastMsg = lastEv ? String(lastEv.message || '').replace(/\s+/g, ' ').slice(0, 90) : 'Working…';
+      strip.textContent = '';
+      const left = document.createElement('span');
+      const strong = document.createElement('strong');
+      strong.textContent = `${stName}`;
+      left.append(strong, document.createTextNode(` · ${toolSteps} tool call${toolSteps === 1 ? '' : 's'} · ${lastMsg}`));
+      strip.appendChild(left);
+      strip.hidden = false;
+    } else {
+      strip.hidden = true;
+    }
+  }
 
   const agentName = state.activeTaskObj?.agent || $('agentSelect').value || 'codex';
   const agentTitle = agentName.charAt(0).toUpperCase() + agentName.slice(1);
@@ -810,7 +850,83 @@ function renderChat() {
     }
   }
   flushTrace();
+  if (!isActive && state.selectedProject && ['COMPLETED', 'NEEDS_VERIFICATION', 'FAILED'].includes(stName)) {
+    appendInlineModifiedFilesCard(feed).catch(() => {});
+  }
   feed.scrollTop = feed.scrollHeight;
+}
+
+let inlineDiffCacheKey = '';
+let inlineDiffCacheFiles = [];
+async function appendInlineModifiedFilesCard(feed) {
+  const proj = state.selectedProject;
+  if (!proj) return;
+  const key = `${proj}:${state.selectedTask}:${state.afterSeq}`;
+  let files = inlineDiffCacheFiles;
+  if (inlineDiffCacheKey !== key) {
+    const st = await api('GET', `/v1/projects/${encodeURIComponent(proj)}/git/status`).catch(() => null);
+    files = (st?.files || st?.changed || []).map((f) => (typeof f === 'string' ? { path: f, status: 'M' } : f)).filter((f) => f.path);
+    inlineDiffCacheKey = key;
+    inlineDiffCacheFiles = files;
+  }
+  if (!files.length) return;
+  const old = feed.querySelector('.inline-diff-card');
+  if (old) old.remove();
+  const card = document.createElement('div');
+  card.className = 'inline-diff-card';
+  const head = document.createElement('div');
+  head.className = 'inline-diff-head';
+  const title = document.createElement('span');
+  title.textContent = `Modified Files (${files.length})`;
+  const openGit = document.createElement('button');
+  openGit.type = 'button';
+  openGit.className = 'chip-btn';
+  openGit.textContent = 'Open Git Tab';
+  openGit.addEventListener('click', () => switchView('git'));
+  head.append(title, openGit);
+
+  const list = document.createElement('div');
+  list.className = 'inline-diff-files';
+  const pre = document.createElement('pre');
+  pre.className = 'mono-box inline-diff-preview';
+  pre.hidden = true;
+
+  for (const f of files.slice(0, 10)) {
+    const row = document.createElement('div');
+    row.className = 'git-changed-item';
+    const fileBtn = document.createElement('button');
+    fileBtn.type = 'button';
+    fileBtn.className = 'link-btn';
+    fileBtn.textContent = `[${f.status || 'M'}] ${f.path}`;
+    fileBtn.addEventListener('click', () => safeRun(async () => {
+      await switchView('files');
+      await openFile(f.path);
+    }));
+    const diffBtn = document.createElement('button');
+    diffBtn.type = 'button';
+    diffBtn.className = 'chip-btn';
+    diffBtn.textContent = 'Diff';
+    diffBtn.addEventListener('click', () => safeRun(async () => {
+      const fd = await api('GET', `/v1/projects/${encodeURIComponent(proj)}/git/file-diff?path=${encodeURIComponent(f.path)}`);
+      pre.textContent = fd.diff || '(no diff)';
+      pre.hidden = false;
+    }));
+    const revBtn = document.createElement('button');
+    revBtn.type = 'button';
+    revBtn.className = 'danger-btn small';
+    revBtn.textContent = 'Revert';
+    revBtn.addEventListener('click', () => safeRun(async () => {
+      if (!confirm(`Revert changes in ${f.path}?`)) return;
+      await api('POST', `/v1/projects/${encodeURIComponent(proj)}/git/discard`, { path: f.path, all: false });
+      inlineDiffCacheKey = '';
+      renderChat();
+      showToast(`Reverted ${f.path}`);
+    }));
+    row.append(fileBtn, diffBtn, revBtn);
+    list.appendChild(row);
+  }
+  card.append(head, list, pre);
+  feed.appendChild(card);
 }
 
 $('composerForm').addEventListener('submit', async (e) => {
@@ -929,33 +1045,73 @@ $('btnViewPlanArtifact').addEventListener('click', () => safeRun(async () => {
   await openFile(p);
 }));
 
+let atMentionTimer = null;
 $('promptInput').addEventListener('input', () => {
   const val = $('promptInput').value;
   const pop = $('slashPopover');
-  if (!val.startsWith('/')) {
-    pop.hidden = true;
+  if (val.startsWith('/')) {
+    const q = val.slice(1).toLowerCase();
+    const matches = state.skills.filter((s) => s.enabled && (s.id.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)));
+    if (!matches.length) { pop.hidden = true; return; }
+    pop.textContent = '';
+    for (const s of matches.slice(0, 8)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'nav-item';
+      btn.textContent = `/${s.id} — ${s.description}`;
+      btn.addEventListener('click', () => {
+        $('promptInput').value = `/${s.id} `;
+        pop.hidden = true;
+        $('promptInput').focus();
+      });
+      pop.appendChild(btn);
+    }
+    pop.hidden = false;
     return;
   }
-  const q = val.slice(1).toLowerCase();
-  const matches = state.skills.filter((s) => s.enabled && (s.id.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)));
-  if (!matches.length) {
-    pop.hidden = true;
+
+  const atMatch = /(?:^|\s)@([a-zA-Z0-9_.\-/]*)$/.exec(val);
+  if (atMatch && state.selectedProject) {
+    const q = atMatch[1];
+    clearTimeout(atMentionTimer);
+    atMentionTimer = setTimeout(async () => {
+      try {
+        let paths = [];
+        if (q.length >= 2) {
+          const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/search?q=${encodeURIComponent(q)}`);
+          const seen = new Set();
+          for (const h of (res.results || res.matches || [])) {
+            const p = typeof h === 'string' ? h : (h.path || h.file || '');
+            if (p && !seen.has(p)) { seen.add(p); paths.push(p); }
+          }
+        } else {
+          const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/files?path=.`);
+          paths = (res.files || []).map((f) => (f.directory ?? f.is_dir) ? `${f.name}/` : f.name);
+        }
+        if (!paths.length) { pop.hidden = true; return; }
+        pop.textContent = '';
+        for (const p of paths.slice(0, 8)) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'nav-item';
+          btn.textContent = `📄 @${p}`;
+          btn.addEventListener('click', () => {
+            const cur = $('promptInput').value;
+            $('promptInput').value = cur.replace(/@([a-zA-Z0-9_.\-/]*)$/, `@${p} `);
+            pop.hidden = true;
+            $('promptInput').focus();
+          });
+          pop.appendChild(btn);
+        }
+        pop.hidden = false;
+      } catch {
+        pop.hidden = true;
+      }
+    }, 150);
     return;
   }
-  pop.textContent = '';
-  for (const s of matches.slice(0, 8)) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'nav-item';
-    btn.textContent = `/${s.id} — ${s.description}`;
-    btn.addEventListener('click', () => {
-      $('promptInput').value = `/${s.id} `;
-      pop.hidden = true;
-      $('promptInput').focus();
-    });
-    pop.appendChild(btn);
-  }
-  pop.hidden = false;
+
+  pop.hidden = true;
 });
 
 // New Project
@@ -1143,12 +1299,53 @@ $('fileSearchInput').addEventListener('input', () => {
   }), 260);
 });
 
+function updateEditorGutter() {
+  const ed = $('fileEditor');
+  const gutter = $('fileEditorGutter');
+  const meta = $('fileEditorMeta');
+  if (!ed || !gutter) return;
+  const lines = Math.max(1, ed.value.split('\n').length);
+  let out = '';
+  for (let i = 1; i <= lines; i++) out += (i === lines ? i : `${i}\n`);
+  gutter.textContent = out;
+  gutter.scrollTop = ed.scrollTop;
+  if (meta) {
+    if (state.editingFile) {
+      const ext = state.editingFile.includes('.') ? state.editingFile.split('.').pop().toUpperCase() : 'TXT';
+      meta.textContent = `${ext} · ${lines} lines`;
+      meta.hidden = false;
+    } else {
+      meta.hidden = true;
+    }
+  }
+}
+
+$('fileEditor').addEventListener('input', updateEditorGutter);
+$('fileEditor').addEventListener('scroll', () => { $('fileEditorGutter').scrollTop = $('fileEditor').scrollTop; });
+$('fileEditor').addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    if (!$('btnSaveFile').disabled) $('btnSaveFile').click();
+    return;
+  }
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const ed = $('fileEditor');
+    const start = ed.selectionStart;
+    const end = ed.selectionEnd;
+    ed.value = `${ed.value.slice(0, start)}  ${ed.value.slice(end)}`;
+    ed.selectionStart = ed.selectionEnd = start + 2;
+    updateEditorGutter();
+  }
+});
+
 async function openFile(rel) {
   const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/file?path=${encodeURIComponent(rel)}`);
   state.editingFile = rel;
   $('editingFileLabel').textContent = rel;
   $('fileEditor').value = res.content || '';
   $('btnSaveFile').disabled = false;
+  updateEditorGutter();
 }
 
 $('btnSaveFile').addEventListener('click', async () => {
@@ -1180,10 +1377,42 @@ $('btnTermCtrlC').addEventListener('click', async () => {
   if (!state.selectedProject) return;
   await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/input`, { data: '\x03' });
 });
+const termHistory = [];
+let termHistoryIdx = -1;
+
+function stripAnsi(s) {
+  return String(s || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
+}
+
+$('btnTermClear').addEventListener('click', () => {
+  $('terminalOutput').textContent = '';
+});
+document.querySelectorAll('[data-term-cmd]').forEach((b) => {
+  b.addEventListener('click', () => safeRun(async () => {
+    if (!state.selectedProject) return showToast('Select a project first');
+    const cmd = b.dataset.termCmd;
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/input`, { data: cmd + '\n' });
+    pollTerminal();
+  }));
+});
+$('terminalCmd').addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowUp' && termHistory.length) {
+    e.preventDefault();
+    termHistoryIdx = termHistoryIdx < 0 ? termHistory.length - 1 : Math.max(0, termHistoryIdx - 1);
+    $('terminalCmd').value = termHistory[termHistoryIdx] || '';
+  } else if (e.key === 'ArrowDown' && termHistory.length) {
+    e.preventDefault();
+    if (termHistoryIdx < 0) return;
+    termHistoryIdx += 1;
+    if (termHistoryIdx >= termHistory.length) { termHistoryIdx = -1; $('terminalCmd').value = ''; }
+    else $('terminalCmd').value = termHistory[termHistoryIdx] || '';
+  }
+});
 $('terminalForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!state.selectedProject) return;
   const cmd = $('terminalCmd').value;
+  if (cmd.trim()) { termHistory.push(cmd); termHistoryIdx = -1; }
   $('terminalCmd').value = '';
   await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/input`, { data: cmd + '\n' });
   pollTerminal();
@@ -1195,7 +1424,7 @@ async function pollTerminal() {
   try {
     const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/poll?after=${state.termSeq}`);
     if (res.data) {
-      $('terminalOutput').textContent += res.data;
+      $('terminalOutput').textContent += stripAnsi(res.data);
       $('terminalOutput').scrollTop = $('terminalOutput').scrollHeight;
     }
     state.termSeq = Number(res.seq || state.termSeq);
@@ -1350,26 +1579,93 @@ $('btnGitRollback').addEventListener('click', async () => {
 });
 
 // Preview View
-async function loadPreview() {
-  if (!state.selectedProject) return;
-  const p = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview`);
-  const running = p.status === 'running' && p.url;
-  const proxyUrl = `/preview/${encodeURIComponent(state.selectedProject)}/`;
-  $('previewUrlLabel').textContent = running ? `${proxyUrl} → ${p.url} (${p.stack || 'dev'})` : 'Preview stopped';
-  $('previewLogs').textContent = (p.logs || []).join('\n') || 'No preview logs yet.';
+let lastPreviewProxyUrl = '';
+const autoOpenedPreviewProjects = new Set();
+
+function applyPreviewControlState(running, proxyUrl, labelText, logsText) {
+  $('previewUrlLabel').textContent = labelText;
+  $('previewLogs').textContent = logsText || 'No preview logs yet.';
+  $('btnPreviewStart').hidden = running;
+  $('btnPreviewStop').hidden = !running;
+  $('btnPreviewReload').hidden = !running;
   $('btnPreviewOpen').hidden = !running;
   if (running) {
     $('btnPreviewOpen').href = proxyUrl;
-    $('previewFrame').src = proxyUrl;
+    if ($('previewFrame').getAttribute('src') !== proxyUrl) {
+      $('previewFrame').src = proxyUrl;
+    }
+    lastPreviewProxyUrl = proxyUrl;
   } else {
     $('previewFrame').removeAttribute('src');
+    lastPreviewProxyUrl = '';
   }
 }
+
+async function loadPreview(forceReload = false) {
+  if (!state.selectedProject) return false;
+  const p = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview`);
+  const running = Boolean(p.status === 'running' && p.url);
+  const proxyUrl = `/preview/${encodeURIComponent(state.selectedProject)}/`;
+  const label = running ? `${proxyUrl} → ${p.url} (${p.stack || 'dev'})` : 'Preview stopped';
+  const logs = (p.logs || []).join('\n');
+  applyPreviewControlState(running, proxyUrl, label, logs);
+  if (running && forceReload) {
+    $('previewFrame').src = `${proxyUrl}?_t=${Date.now()}`;
+  }
+  return running;
+}
+
+async function maybeAutoOpenPreview(reloadIfOpen = false) {
+  if (!state.selectedProject) return;
+  const p = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview`).catch(() => null);
+  const running = Boolean(p?.status === 'running' && p?.url);
+  if (!running) return;
+  const main = $('mainContent');
+  const inSplit = main.classList.contains('split-mode');
+  const inPreviewTab = $('view-preview').classList.contains('active');
+  if (!inSplit && !inPreviewTab && !autoOpenedPreviewProjects.has(state.selectedProject)) {
+    autoOpenedPreviewProjects.add(state.selectedProject);
+    await switchView('chat');
+    main.classList.add('split-mode');
+    $('btnSplitView').classList.add('active');
+    $('btnSplitView').setAttribute('aria-pressed', 'true');
+    await loadPreview(true);
+    showToast('Dev server running — opened Split Preview');
+    return;
+  }
+  if (inSplit || inPreviewTab) {
+    await loadPreview(reloadIfOpen);
+  } else {
+    await loadPreview(false);
+  }
+}
+
 $('btnPreviewStart').addEventListener('click', () => safeRun(async () => {
-  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/start`, {});
-  setTimeout(() => safeRun(loadPreview), 1500);
-  setTimeout(() => safeRun(loadPreview), 3500);
+  const btn = $('btnPreviewStart');
+  btn.disabled = true;
+  btn.textContent = 'Starting…';
+  try {
+    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/start`, {});
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await new Promise((r) => setTimeout(r, 1200));
+      const ok = await loadPreview(true);
+      if (ok) break;
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '▶ Start Dev Server';
+  }
 }));
+
+$('btnPreviewReload').addEventListener('click', () => safeRun(() => loadPreview(true)));
+
+$('btnPreviewLogsToggle').addEventListener('click', () => {
+  const logsEl = $('previewLogs');
+  const nextHidden = !logsEl.hidden;
+  logsEl.hidden = nextHidden;
+  $('btnPreviewLogsToggle').setAttribute('aria-expanded', String(!nextHidden));
+  $('btnPreviewLogsToggle').classList.toggle('active', !nextHidden);
+});
 
 document.querySelectorAll('[data-viewport]').forEach((b) => {
   b.addEventListener('click', () => {

@@ -1189,3 +1189,125 @@ dialog::backdrop {
   color: #ffffff;
   border-color: #dc2626;
 }
+
+/* Preview full-height when logs collapsed */
+.preview-split {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+.preview-logs:not([hidden]) {
+  max-block-size: 160px;
+  flex-shrink: 0;
+}
+
+/* Live Task Progress Strip */
+.chat-progress-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  background: rgb(37 99 235 / 0.08);
+  border-bottom: 1px solid rgb(37 99 235 / 0.2);
+  font-size: 0.78rem;
+  color: var(--text);
+}
+.chat-progress-strip strong {
+  color: var(--accent, #2563eb);
+}
+
+/* Structured Tool Step Rows inside Session Trace */
+.tool-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px 10px;
+}
+.tool-step-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.tool-step-badge {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.7rem;
+  text-transform: uppercase;
+}
+
+/* Inline Modified Files & Diff Card */
+.inline-diff-card {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.inline-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+.inline-diff-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.inline-diff-preview {
+  max-block-size: 240px;
+  overflow: auto;
+  margin: 0;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: 0.75rem;
+}
+
+/* Editor with line-number gutter */
+.editor-with-lines {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+}
+.editor-gutter {
+  margin: 0;
+  padding: 12px 10px;
+  min-inline-size: 46px;
+  text-align: right;
+  user-select: none;
+  background: var(--surface-2);
+  color: var(--muted);
+  border-inline-end: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  overflow: hidden;
+}
+.editor-with-lines .code-editor {
+  flex: 1;
+  border: 0;
+  line-height: 1.5;
+  font-size: 0.82rem;
+  padding: 12px;
+}
