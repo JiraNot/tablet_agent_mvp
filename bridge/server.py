@@ -294,6 +294,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,self.core.server_ops_restart())
             if seg[3]=='install-android-toolchain':
                 return self.reply(200,self.core.server_ops_install_android_toolchain())
+            if seg[3]=='install-cli':
+                obj=self._body()
+                return self.reply(200,self.core.server_ops_install_cli(str(obj.get('target',''))))
         if seg==['v1','tasks']:
             if method=='GET':return self.reply(200,{'tasks':self.core.tasks(q.get('project',[None])[0])})
             if method=='POST':
@@ -451,6 +454,15 @@ class Handler(BaseHTTPRequestHandler):
                     svc=str(q.get('service',[''])[0])
                     tail=int(q.get('tail',['120'])[0])
                     return self.reply(200,self.core.docker_logs(name,svc,tail))
+            if len(seg)==5 and seg[3]=='images' and seg[4]=='generate' and method=='POST':
+                obj=self._body()
+                return self.reply(200,self.core.generate_image(
+                    name,
+                    str(obj.get('prompt','')),
+                    provider=str(obj.get('provider','auto')),
+                    out_path=str(obj.get('out_path','')),
+                    style_mode=str(obj.get('style_mode','')),
+                ))
         if len(seg)==3 and seg[0]=='v1' and seg[1]=='coolify' and method=='POST':
             obj=self._body()
             u, t = str(obj.get('url','')), str(obj.get('token',''))

@@ -530,11 +530,14 @@ class LocalCore:
         self.live_streams: dict[str, dict[str, Any]] = {}
         self.toolchain_lock = threading.Lock()
         self.toolchain_job: dict[str, Any] = {'running': False, 'ok': None, 'logs': []}
+        self.cli_job_lock = threading.Lock()
+        self.cli_job: dict[str, Any] = {'running': False, 'ok': None, 'logs': []}
         self.coolify_context_cache: dict[str, str] = {}
         self._coolify_runtime_url: str = ''
         self._coolify_runtime_token: str = ''
         self._ensure_coolify_cli()
         self._ensure_browser_cli()
+        self._ensure_imagegen_cli()
         self.adapters: dict[str, BaseAgentAdapter] = {
             'codex': CodexAdapter(),
             'claude': ClaudeCodeAdapter(),
@@ -1349,6 +1352,23 @@ class LocalCore:
         with self.toolchain_lock:
             job = dict(self.toolchain_job)
             job['logs'] = list(self.toolchain_job.get('logs', []))
+        with self.cli_job_lock:
+            cjob = dict(self.cli_job)
+            cjob['logs'] = list(self.cli_job.get('logs', []))
+        npm_bin = Path.home() / '.npm-global' / 'bin'
+        def _find_cli(cmd_name: str) -> str:
+            found = shutil.which(cmd_name)
+            if found:
+                return found
+            cand = npm_bin / cmd_name
+            return str(cand) if cand.is_file() else ''
+        clis = {
+            'codex': bool(_find_cli('codex')),
+            'agy': bool(_find_cli('agy')),
+            'claude': bool(_find_cli('claude')),
+            'cline': bool(_find_cli('cline')),
+            'router': bool(_find_cli('ccr')),
+        }
         return {
             'repo_dir': str(repo_dir),
             'branch': branch,
@@ -1358,6 +1378,8 @@ class LocalCore:
             'android_sdk': sdk_dir,
             'android_platform_35': has_platform_35,
             'toolchain_job': job,
+            'clis': clis,
+            'cli_job': cjob,
         }
 
     def server_ops_pull(self) -> dict[str, Any]:
@@ -1500,6 +1522,80 @@ class LocalCore:
                 with self.toolchain_lock:
                     self.toolchain_job['running'] = False
                     self.toolchain_job['ok'] = ok
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {'ok': True, 'started': True}
+
+    def server_ops_install_cli(self, target: str) -> dict[str, Any]:
+        if os.name != 'posix':
+            raise BridgeError('CLI installer is supported on Linux/WSL2 only', 400)
+        pkg_map = {
+            'codex': '@openai/codex',
+            'agy': '@google/antigravity-cli',
+            'claude': '@anthropic-ai/claude-code',
+            'cline': 'cline',
+            'router': '@musistudio/claude-code-router',
+        }
+        t = (target or '').strip().lower()
+        if t == 'all':
+            targets = list(pkg_map.keys())
+        elif t in pkg_map:
+            targets = [t]
+        else:
+            raise BridgeError('Invalid CLI target')
+
+        with self.cli_job_lock:
+            if self.cli_job.get('running'):
+                return {'ok': True, 'already_running': True}
+            self.cli_job = {'running': True, 'ok': None, 'logs': [f'Installing: {", ".join(targets)}...']}
+
+        def _append(line: str):
+            with self.cli_job_lock:
+                logs = self.cli_job.setdefault('logs', [])
+                logs.append(REDACTION.sub('[REDACTED]', line))
+                if len(logs) > 120:
+                    del logs[:len(logs) - 120]
+
+        def _worker():
+            ok = True
+            try:
+                npm_prefix = Path.home() / '.npm-global'
+                npm_prefix.mkdir(parents=True, exist_ok=True)
+                npm_bin = npm_prefix / 'bin'
+                if str(npm_bin) not in os.environ.get('PATH', '').split(os.pathsep):
+                    os.environ['PATH'] = f"{npm_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+                env = os.environ.copy()
+                env['NPM_CONFIG_PREFIX'] = str(npm_prefix)
+                bashrc = Path.home() / '.bashrc'
+                rc_txt = bashrc.read_text(encoding='utf-8') if bashrc.is_file() else ''
+                if '.npm-global/bin' not in rc_txt:
+                    with open(bashrc, 'a', encoding='utf-8') as bf:
+                        bf.write('\nexport PATH="$HOME/.npm-global/bin:$PATH"\n')
+
+                for key in targets:
+                    pkg = pkg_map[key]
+                    _append(f'==> npm install -g {pkg}')
+                    proc = subprocess.Popen(
+                        ['npm', 'install', '-g', '--prefix', str(npm_prefix), pkg],
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                    )
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.rstrip()
+                        if line:
+                            _append(line)
+                    rc = proc.wait(timeout=300)
+                    if rc != 0:
+                        ok = False
+                        _append(f'Warning: {pkg} exited with code {rc}')
+                _append('CLI installation finished.' if ok else 'CLI installation finished with warnings.')
+            except Exception as e:
+                _append(f'Error: {e}')
+                ok = False
+            finally:
+                with self.cli_job_lock:
+                    self.cli_job['running'] = False
+                    self.cli_job['ok'] = ok
 
         threading.Thread(target=_worker, daemon=True).start()
         return {'ok': True, 'started': True}
@@ -4200,19 +4296,192 @@ NODE_EOF
         except Exception:
             pass
 
+    def _ensure_imagegen_cli(self):
+        try:
+            bin_dir = self.home / 'bin'
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            cli_path = bin_dir / 'tablet-image'
+            script = '''#!/usr/bin/env python3
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ('-h', '--help'):
+        print('Usage: tablet-image generate "<prompt>" [--out public/hero.png] [--provider auto|codex|agy] [--style illustration|photo|vector|pattern]')
+        return 0
+    if args[0] != 'generate' or len(args) < 2:
+        print('Expected: tablet-image generate "<prompt>" [--out ...]', file=sys.stderr)
+        return 2
+    prompt = args[1]
+    def opt(flag, default=''):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args):
+                return args[i + 1]
+        return default
+    port = os.environ.get('TABLET_BRIDGE_PORT', '8765').strip() or '8765'
+    tok_file = os.environ.get('TABLET_BRIDGE_TOKEN_FILE', '').strip() or ''' + repr(str(self.token_path)) + '''
+    token = Path(tok_file).read_text(encoding='utf-8').strip() if tok_file and Path(tok_file).is_file() else ''
+    proj = opt('--project', '') or os.environ.get('TABLET_PROJECT', '').strip() or Path.cwd().name
+    if not token:
+        print('Bridge token not found', file=sys.stderr)
+        return 1
+    body = {
+        'prompt': prompt,
+        'out_path': opt('--out', ''),
+        'provider': opt('--provider', 'auto'),
+        'style_mode': opt('--style', ''),
+    }
+    req = urllib.request.Request(
+        f'http://127.0.0.1:{port}/v1/projects/{proj}/images/generate',
+        data=json.dumps(body).encode('utf-8'),
+        headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            print(resp.read().decode('utf-8', errors='replace'))
+            return 0
+    except urllib.error.HTTPError as e:
+        print(e.read().decode('utf-8', errors='replace'), file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+if __name__ == '__main__':
+    sys.exit(main())
+'''
+            cli_path.write_text(script, encoding='utf-8')
+            try:
+                cli_path.chmod(0o755)
+            except Exception:
+                pass
+            if os.name == 'posix':
+                for sys_bin in (Path('/usr/local/bin'), Path.home() / '.local' / 'bin'):
+                    try:
+                        if sys_bin == Path.home() / '.local' / 'bin':
+                            sys_bin.mkdir(parents=True, exist_ok=True)
+                        if sys_bin.is_dir():
+                            sys_cli = sys_bin / 'tablet-image'
+                            sys_cli.write_text(script, encoding='utf-8')
+                            sys_cli.chmod(0o755)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def generate_image(self, project: str, prompt: str, provider: str = 'auto', out_path: str = '', style_mode: str = '') -> dict[str, Any]:
+        clean_prompt = (prompt or '').strip()
+        if not clean_prompt:
+            raise BridgeError('Image prompt is required')
+        rel_out = (out_path or '').strip() or f'.agents/generated/img_{int(time.time())}.png'
+        target = self._file(project, rel_out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        npm_bin = Path.home() / '.npm-global' / 'bin'
+        def _find(bin_name: str) -> str:
+            return shutil.which(bin_name) or (str(npm_bin / bin_name) if (npm_bin / bin_name).is_file() else '')
+
+        codex_bin = _find('codex')
+        agy_bin = _find('agy')
+        prov = (provider or 'auto').strip().lower()
+        if prov == 'auto':
+            prov = 'codex' if codex_bin else ('agy' if agy_bin else '')
+        if prov not in ('codex', 'agy'):
+            raise BridgeError('Neither codex nor agy CLI is installed for image generation', 400)
+        cli_bin = codex_bin if prov == 'codex' else agy_bin
+        if not cli_bin:
+            raise BridgeError(f'{prov} CLI is not installed', 400)
+
+        style_line = 'Style: polished commercial illustration or graphic design, clean composition, no text, watermark, or logos.'
+        if style_mode == 'photo':
+            style_line = 'Style: photorealistic stock photograph, natural lighting, no text, no watermark, no logos.'
+        elif style_mode == 'vector':
+            style_line = 'Style: clean commercial flat vector illustration with crisp simple shapes and controlled colors.'
+        elif style_mode == 'pattern':
+            style_line = 'Style: seamless repeatable surface pattern tile, uniform lighting, no border or watermark.'
+
+        full_prompt = '\n'.join([
+            'Use the imagegen skill (built-in image_gen tool) to create exactly one image.',
+            f'Subject: {clean_prompt}',
+            style_line,
+            f'Save the final PNG file to this exact path: {target}',
+            'Create parent directories if needed. Do not ask questions and do not edit other files.',
+            'Reply with only the saved absolute path.',
+        ])
+
+        with tempfile.TemporaryDirectory(prefix=f'omnidev-{prov}-img-') as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            started_at = time.time()
+            env = os.environ.copy()
+            env.update({'TERM': 'dumb', 'CI': '1'})
+            if prov == 'codex':
+                marker = tmp_path / 'last.txt'
+                args = [cli_bin, 'exec', '--json', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--ephemeral', '--add-dir', str(target.parent), '-o', str(marker)]
+                res = subprocess.run(args, input=full_prompt, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=240)
+                if not target.is_file():
+                    reply = marker.read_text(encoding='utf-8', errors='ignore') if marker.is_file() else ''
+                    m = re.search(r'(?:[A-Za-z]:[\\/]|/)[^\r\n"\'`]+?\.(?:png|jpe?g|webp)', reply, re.I)
+                    if m and Path(m.group(0).strip()).is_file():
+                        shutil.copy2(m.group(0).strip(), target)
+                if not target.is_file():
+                    codex_home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
+                    gen_root = codex_home / 'generated_images'
+                    newest = None
+                    newest_mtime = started_at - 5.0
+                    if gen_root.is_dir():
+                        for p in gen_root.rglob('*'):
+                            if p.is_file() and p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp'):
+                                mt = p.stat().st_mtime
+                                if mt >= newest_mtime:
+                                    newest_mtime = mt
+                                    newest = p
+                    if newest:
+                        shutil.copy2(newest, target)
+            else:
+                args = [cli_bin, '-p', full_prompt, '--dangerously-skip-permissions', '--output-format', 'text']
+                res = subprocess.run(args, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=240)
+                if not target.is_file():
+                    combined = (res.stdout or '') + '\n' + (res.stderr or '')
+                    m = re.search(r'(?:[A-Za-z]:[\\/]|/)[^\r\n"\'`]+?\.(?:png|jpe?g|webp)', combined, re.I)
+                    if m and Path(m.group(0).strip()).is_file():
+                        shutil.copy2(m.group(0).strip(), target)
+
+            if not target.is_file() or target.stat().st_size == 0:
+                detail = REDACTION.sub('[REDACTED]', (res.stderr or res.stdout or 'no output')).strip()[-600:]
+                raise BridgeError(f'{prov} image generation failed (exit {res.returncode}): {detail}', 500)
+
+        return {
+            'ok': True,
+            'provider': prov,
+            'path': rel_out.replace('\\', '/'),
+            'size_bytes': target.stat().st_size,
+        }
+
     @staticmethod
     def _build_web_qa_context() -> str:
-        chromium_bin = shutil.which('chromium-browser') or shutil.which('chromium')
-        if not chromium_bin:
-            return ''
-        os.environ.setdefault('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD', '1')
-        os.environ.setdefault('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', chromium_bin)
-        return (
-            '\n\nWeb QA / Browser Subagent Environment:\n'
-            f"- System Chromium (ARM64) is available at '{chromium_bin}' with Playwright.\n"
-            "- Use `tablet-browser check <url> [--click <css_selector>] [--wait <ms>]` to inspect live web apps: "
-            "it launches headless Chromium (--no-sandbox --disable-dev-shm-usage), captures DOM text, console/page/HTTP errors, and saves a screenshot in `.agents/screenshots/`."
-        )
+        parts = [
+            '\n\nServer Media & Web QA Tools:\n'
+            '- Image Generation CLI (`tablet-image` on PATH): To generate real PNG images/illustrations/heroes for a website or app, '
+            'run `tablet-image generate "<prompt>" --out public/hero.png` (uses Codex `image_gen` or Antigravity `agy` CLI) '
+            'and embed the resulting path in your HTML/JSX and Markdown response (`![alt](public/hero.png)`).'
+        ]
+        chromium_bin = shutil.which('chromium-browser') or shutil.which('chromium') or shutil.which('google-chrome')
+        if chromium_bin:
+            os.environ.setdefault('PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD', '1')
+            os.environ.setdefault('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', chromium_bin)
+            parts.append(
+                f"- System Chromium is available at '{chromium_bin}' with Playwright.\n"
+                "- Use `tablet-browser check <url> [--click <css_selector>] [--wait <ms>]` to inspect live web apps: "
+                "it launches headless Chromium (--no-sandbox --disable-dev-shm-usage), captures DOM text, console/page/HTTP errors, and saves a screenshot in `.agents/screenshots/`."
+            )
+        return '\n'.join(parts)
 
     def _get_coolify_link(self, project: str) -> dict[str, Any] | None:
         if not project:

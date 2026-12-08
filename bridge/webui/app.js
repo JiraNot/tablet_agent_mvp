@@ -1329,11 +1329,15 @@ async function loadServerOps() {
   $('opsRepoStatus').textContent = `Repo: ${res.repo_dir} (${res.branch || '?'} @ ${res.head || '?'}) · Service: ${res.service_state}`;
   const sdkTxt = res.android_sdk ? `${res.android_sdk}${res.android_platform_35 ? ' (API 35 ready)' : ' (missing API 35)'}` : 'Not installed';
   $('opsToolchainStatus').textContent = `Java: ${res.java_version || 'Not installed'} · Android SDK: ${sdkTxt}`;
+  const clis = res.clis || {};
+  $('opsClisStatus').textContent = Object.entries(clis).map(([k, v]) => `${k}: ${v ? '✓' : '✗'}`).join(' · ') || 'Unknown';
   const job = res.toolchain_job || {};
-  if (job.logs && job.logs.length) {
-    $('opsLogBox').textContent = job.logs.join('\n');
+  const cjob = res.cli_job || {};
+  const logs = (cjob.running || (cjob.logs && cjob.logs.length && !job.running)) ? cjob.logs : job.logs;
+  if (logs && logs.length) {
+    $('opsLogBox').textContent = logs.join('\n');
   }
-  if (job.running && $('dlgServerOps').open) {
+  if ((job.running || cjob.running) && $('dlgServerOps').open) {
     opsTimer = setTimeout(() => safeRun(loadServerOps), 2000);
   }
 }
@@ -1342,6 +1346,43 @@ $('btnServerOps').addEventListener('click', () => safeRun(async () => {
   $('dlgServerOps').showModal();
 }));
 $('btnOpsRefresh').addEventListener('click', () => safeRun(loadServerOps));
+document.querySelectorAll('[data-install-cli]').forEach((btn) => {
+  btn.addEventListener('click', () => safeRun(async () => {
+    const target = btn.dataset.installCli;
+    await api('POST', '/v1/server/ops/install-cli', { target });
+    showToast(`Installing ${target}…`);
+    await loadServerOps();
+  }));
+});
+$('btnGenImage').addEventListener('click', () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  $('genImgPreviewBox').textContent = '';
+  $('dlgGenImage').showModal();
+});
+$('genImageForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  safeRun(async () => {
+    const btn = $('btnGenImgSubmit');
+    btn.disabled = true;
+    btn.textContent = 'Generating…';
+    try {
+      const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/images/generate`, {
+        prompt: $('genImgPrompt').value.trim(),
+        out_path: $('genImgOut').value.trim(),
+        provider: $('genImgProvider').value,
+        style_mode: $('genImgStyle').value,
+      });
+      const box = $('genImgPreviewBox');
+      box.textContent = '';
+      const card = createImageCard(res.path, res.path);
+      if (card) box.appendChild(card);
+      showToast(`Saved ${res.path}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Generate';
+    }
+  });
+});
 $('btnOpsPull').addEventListener('click', () => safeRun(async () => {
   $('opsLogBox').textContent = 'Running git pull --ff-only...';
   const res = await api('POST', '/v1/server/ops/pull', {});

@@ -73,6 +73,7 @@
             <button type="button" class="chip-btn" id="btnCoolify">Coolify</button>
             <button type="button" class="chip-btn" id="btnSkills">Skills</button>
             <button type="button" class="chip-btn" id="btnMcp">MCP</button>
+            <button type="button" class="chip-btn" id="btnGenImage">🎨 Image</button>
             <button type="button" class="chip-btn" id="btnExportZip">Export .zip</button>
             <button type="button" class="chip-btn" id="btnServerOps">⚡ Server Ops</button>
             <button type="button" class="chip-btn" id="btnToken">Token</button>
@@ -437,6 +438,18 @@
           <button type="button" class="primary-btn small" id="btnOpsInstallToolchain">Install / Link JDK 17 + Android SDK</button>
         </div>
       </div>
+      <div class="card">
+        <h3>AI CLIs &amp; Router API (No sudo · ~/.npm-global)</h3>
+        <p class="muted" id="opsClisStatus">Checking installed CLIs…</p>
+        <div class="row-actions">
+          <button type="button" class="chip-btn" data-install-cli="codex">Codex CLI</button>
+          <button type="button" class="chip-btn" data-install-cli="agy">Antigravity (agy)</button>
+          <button type="button" class="chip-btn" data-install-cli="claude">Claude Code</button>
+          <button type="button" class="chip-btn" data-install-cli="cline">Cline CLI</button>
+          <button type="button" class="chip-btn" data-install-cli="router">Router API (ccr)</button>
+          <button type="button" class="primary-btn small" data-install-cli="all">Install All</button>
+        </div>
+      </div>
       <pre class="mono-box" id="opsLogBox">Ready.</pre>
     </div>
   </dialog>
@@ -450,6 +463,37 @@
       </div>
       <img class="lightbox-img" id="lightboxImg" alt="Preview">
     </div>
+  </dialog>
+
+  <!-- IMAGE GENERATOR DIALOG -->
+  <dialog id="dlgGenImage" class="wide-dialog" aria-labelledby="dlgGenImageTitle">
+    <form method="dialog" class="modal-box" id="genImageForm">
+      <div class="modal-head">
+        <h1 id="dlgGenImageTitle">Generate Image (Codex / Antigravity)</h1>
+        <button type="button" class="icon-btn" data-close="dlgGenImage" aria-label="Close">✕</button>
+      </div>
+      <label for="genImgPrompt">Prompt</label>
+      <textarea id="genImgPrompt" rows="3" required placeholder="Minimalist hero illustration of a modern developer studio, clean vector style"></textarea>
+      <div class="row-actions">
+        <input id="genImgOut" type="text" placeholder="Save path (e.g. public/hero.png)" style="flex:1">
+        <select id="genImgProvider" aria-label="Provider">
+          <option value="auto">Auto (Codex / agy)</option>
+          <option value="codex">Codex (image_gen)</option>
+          <option value="agy">Antigravity (agy)</option>
+        </select>
+        <select id="genImgStyle" aria-label="Style">
+          <option value="">Illustration</option>
+          <option value="photo">Photo</option>
+          <option value="vector">Flat Vector</option>
+          <option value="pattern">Seamless Pattern</option>
+        </select>
+      </div>
+      <div id="genImgPreviewBox"></div>
+      <div class="modal-actions">
+        <button type="button" class="ghost-btn" data-close="dlgGenImage">Close</button>
+        <button type="submit" class="primary-btn" id="btnGenImgSubmit">Generate</button>
+      </div>
+    </form>
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>

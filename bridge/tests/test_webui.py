@@ -121,6 +121,8 @@ class WebUiTests(unittest.TestCase):
             self.assertIn('java_version', ops)
             self.assertIn('android_sdk', ops)
             self.assertIn('toolchain_job', ops)
+            self.assertIn('clis', ops)
+            self.assertIn('cli_job', ops)
 
     def test_raw_image_endpoint_serves_png_and_blocks_non_image(self):
         self.core.create_project('imgproj')
