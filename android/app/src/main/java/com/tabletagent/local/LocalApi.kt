@@ -272,4 +272,26 @@ class LocalApi(
         request("PUT", "/v1/settings", JSONObject().put("notify_webhook_url", url))
     suspend fun testWebhook(): JSONObject =
         request("POST", "/v1/settings/test-webhook", JSONObject())
+
+    // Server Secrets, Auth Status, GitHub Repos, Server Ops & Image Gen
+    suspend fun serverSecrets(): JSONObject =
+        request("GET", "/v1/settings/secrets")
+    suspend fun updateServerSecrets(patch: JSONObject): JSONObject =
+        request("PUT", "/v1/settings/secrets", patch)
+    suspend fun serverAuthStatus(): JSONObject =
+        request("GET", "/v1/server/auth-status")
+    suspend fun serverGithubRepos(): JSONObject =
+        request("GET", "/v1/github/repos")
+    suspend fun serverOps(): JSONObject =
+        request("GET", "/v1/server/ops")
+    suspend fun serverOpsPull(): JSONObject =
+        request("POST", "/v1/server/ops/pull", JSONObject())
+    suspend fun serverOpsRestart(): JSONObject =
+        request("POST", "/v1/server/ops/restart", JSONObject())
+    suspend fun serverOpsInstallToolchain(): JSONObject =
+        request("POST", "/v1/server/ops/install-android-toolchain", JSONObject())
+    suspend fun serverOpsInstallCli(cli: String): JSONObject =
+        request("POST", "/v1/server/ops/install-cli", JSONObject().put("cli", cli))
+    suspend fun generateImage(project: String, prompt: String, engine: String = "auto"): JSONObject =
+        request("POST", "/v1/projects/${encode(project)}/images/generate", JSONObject().put("prompt", prompt).put("engine", engine))
 }

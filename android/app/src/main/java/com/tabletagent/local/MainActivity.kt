@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.tabletagent.local.runtime.AllCliAuthStatus
+import com.tabletagent.local.runtime.CliAuthState
 import com.tabletagent.local.runtime.CliVersions
 import com.tabletagent.local.runtime.ProviderKeySummary
 import com.tabletagent.local.runtime.SecureSecrets
@@ -194,6 +195,68 @@ fun TabletAgentApp() {
     var detectedApks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var hermesMemoryData by remember { mutableStateOf<JSONObject?>(null) }
     var showHermesMemoryDialog by remember { mutableStateOf(false) }
+    var showGitHubSignInDialog by remember { mutableStateOf(false) }
+    var cliSignInDialogTarget by remember { mutableStateOf<String?>(null) }
+    var autoOpenedPreviewProject by remember { mutableStateOf("") }
+
+    val refreshServerAuthAndSecrets: suspend () -> Unit = {
+        runCatching {
+            val auth = api.serverAuthStatus()
+            val codexObj = auth.optJSONObject("codex") ?: JSONObject()
+            val claudeObj = auth.optJSONObject("claude") ?: JSONObject()
+            val agyObj = auth.optJSONObject("agy") ?: JSONObject()
+            val ghObj = auth.optJSONObject("github") ?: JSONObject()
+            cliAuthStatus = AllCliAuthStatus(
+                codex = CliAuthState(
+                    signedIn = codexObj.optBoolean("signed_in", false),
+                    label = codexObj.optString("label", "Codex CLI"),
+                    detail = codexObj.optString("detail", "")
+                ),
+                agy = CliAuthState(
+                    signedIn = agyObj.optBoolean("signed_in", false),
+                    label = agyObj.optString("label", "AGY CLI"),
+                    detail = agyObj.optString("detail", "")
+                ),
+                claude = CliAuthState(
+                    signedIn = claudeObj.optBoolean("signed_in", false),
+                    label = claudeObj.optString("label", "Claude CLI"),
+                    detail = claudeObj.optString("detail", "")
+                ),
+                github = CliAuthState(
+                    signedIn = ghObj.optBoolean("signed_in", false),
+                    label = ghObj.optString("label", "GitHub"),
+                    detail = ghObj.optString("detail", "")
+                ),
+                loaded = true
+            )
+        }
+        runCatching {
+            val sec = api.serverSecrets()
+            val keysObj = sec.optJSONObject("keys") ?: JSONObject()
+            val localSum = SecureSecrets.getSummary(context)
+            keySummary = localSum.copy(
+                openAiConfigured = localSum.openAiConfigured || (keysObj.optJSONObject("OPENAI_API_KEY")?.optBoolean("configured") == true),
+                openAiHint = localSum.openAiHint.ifBlank { keysObj.optJSONObject("OPENAI_API_KEY")?.optString("hint", "") ?: "" },
+                anthropicConfigured = localSum.anthropicConfigured || (keysObj.optJSONObject("ANTHROPIC_API_KEY")?.optBoolean("configured") == true),
+                anthropicHint = localSum.anthropicHint.ifBlank { keysObj.optJSONObject("ANTHROPIC_API_KEY")?.optString("hint", "") ?: "" },
+                geminiConfigured = localSum.geminiConfigured || (keysObj.optJSONObject("GEMINI_API_KEY")?.optBoolean("configured") == true),
+                geminiHint = localSum.geminiHint.ifBlank { keysObj.optJSONObject("GEMINI_API_KEY")?.optString("hint", "") ?: "" },
+                githubConfigured = localSum.githubConfigured || (keysObj.optJSONObject("GITHUB_TOKEN")?.optBoolean("configured") == true),
+                githubHint = localSum.githubHint.ifBlank { keysObj.optJSONObject("GITHUB_TOKEN")?.optString("hint", "") ?: "" },
+                githubUser = sec.optString("github_user", "").ifBlank { localSum.githubUser },
+                githubEmail = sec.optString("github_email", "").ifBlank { localSum.githubEmail },
+                coolifyConfigured = localSum.coolifyConfigured || (keysObj.optJSONObject("COOLIFY_TOKEN")?.optBoolean("configured") == true),
+                coolifyUrl = sec.optString("coolify_url", "").ifBlank { localSum.coolifyUrl },
+                coolifyTokenHint = localSum.coolifyTokenHint.ifBlank { keysObj.optJSONObject("COOLIFY_TOKEN")?.optString("hint", "") ?: "" }
+            )
+        }
+    }
+
+    LaunchedEffect(online, activeToken, remoteConfig.remoteUrl) {
+        if (online && activeToken.isNotBlank()) {
+            refreshServerAuthAndSecrets()
+        }
+    }
 
     val launchInstallApk: (String) -> Unit = { apkPath ->
         try {
@@ -456,8 +519,13 @@ fun TabletAgentApp() {
                             val pUrl = if (pState == "running" && rawUrl.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
                                 "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(selectedProject, "UTF-8")}/"
                             } else rawUrl
+                            val becameRunning = previewState != "running" && pState == "running"
                             if (previewState != pState) previewState = pState
                             if (previewUrl != pUrl) previewUrl = pUrl
+                            if (becameRunning && tab == 0 && autoOpenedPreviewProject != selectedProject) {
+                                autoOpenedPreviewProject = selectedProject
+                                tab = 1
+                            }
                         }
                         if (selectedTask.isNotBlank()) {
                             var keepPaging = true
@@ -665,7 +733,19 @@ fun TabletAgentApp() {
                                     selectedProject = name; selectedTask = ""; events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                                 },
                                 onCreateOrCloneProject = createOrCloneHandler,
-                                onSignInGitHub = { tab = 4 },
+                                onSignInGitHub = { showGitHubSignInDialog = true },
+                                onLoadGithubRepos = {
+                                    val arr = api.serverGithubRepos().optJSONArray("repos") ?: org.json.JSONArray()
+                                    (0 until arr.length()).map { idx ->
+                                        val o = arr.getJSONObject(idx)
+                                        com.tabletagent.local.runtime.GitHubRepoItem(
+                                            fullName = o.optString("full_name"),
+                                            cloneUrl = o.optString("clone_url"),
+                                            isPrivate = o.optBoolean("private", false),
+                                            description = o.optString("description", "")
+                                        )
+                                    }
+                                },
                                 cloningProject = cloningProject,
                                 onOpenSettings = { tab = 4 },
                                 tasks = tasks, selectedTask = selectedTask,
@@ -741,7 +821,19 @@ fun TabletAgentApp() {
                                                 selectedProject = name; selectedTask = ""; events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                                             },
                                             onCreateOrCloneProject = createOrCloneHandler,
-                                            onSignInGitHub = { tab = 4 },
+                                            onSignInGitHub = { showGitHubSignInDialog = true },
+                                            onLoadGithubRepos = {
+                                                val arr = api.serverGithubRepos().optJSONArray("repos") ?: org.json.JSONArray()
+                                                (0 until arr.length()).map { idx ->
+                                                    val o = arr.getJSONObject(idx)
+                                                    com.tabletagent.local.runtime.GitHubRepoItem(
+                                                        fullName = o.optString("full_name"),
+                                                        cloneUrl = o.optString("clone_url"),
+                                                        isPrivate = o.optBoolean("private", false),
+                                                        description = o.optString("description", "")
+                                                    )
+                                                }
+                                            },
                                             cloningProject = cloningProject,
                                             onOpenSettings = { tab = 4 },
                                             tasks = tasks, selectedTask = selectedTask,
@@ -929,18 +1021,50 @@ fun TabletAgentApp() {
                     api = api,
                     cliVersions = cliVersions,
                     installingCli = installingCli,
-                    onInstallCli = { error = "Install CLIs directly on your Linux/WSL2 server" },
+                    onInstallCli = { cliName ->
+                        scope.launch {
+                            installingCli = cliName
+                            runCatching { api.serverOpsInstallCli(cliName.lowercase()) }
+                                .onSuccess { error = "Installing $cliName CLI on server…" }
+                                .onFailure { notify(it) }
+                            installingCli = null
+                        }
+                    },
                     cliAuthStatus = cliAuthStatus,
                     keySummary = keySummary,
                     authBusy = authBusy,
-                    onSignInCli = { error = "Authenticate CLIs directly on your Linux/WSL2 server" },
-                    onSignOutCli = {},
+                    onSignInCli = { cliName ->
+                        if (cliName == "GitHub") {
+                            showGitHubSignInDialog = true
+                        } else {
+                            cliSignInDialogTarget = cliName
+                        }
+                    },
+                    onSignOutCli = { cliName ->
+                        if (cliName == "GitHub") {
+                            scope.launch {
+                                SecureSecrets.saveKey(context, SecureSecrets.KEY_GITHUB, "")
+                                runCatching { api.updateServerSecrets(JSONObject().put("GITHUB_TOKEN", "")) }
+                                refreshServerAuthAndSecrets()
+                                error = "Disconnected GitHub token"
+                            }
+                        }
+                    },
                     onSaveProviderKey = { envName, value ->
                         SecureSecrets.saveKey(context, envName, value)
                         keySummary = SecureSecrets.getSummary(context)
+                        scope.launch {
+                            val mappedKey = if (envName == SecureSecrets.KEY_COOLIFY_TOKEN) "COOLIFY_TOKEN" else envName
+                            runCatching { api.updateServerSecrets(JSONObject().put(mappedKey, value)) }
+                                .onSuccess { refreshServerAuthAndSecrets() }
+                                .onFailure { notify(it) }
+                        }
                         error = "Saved $envName"
                     },
-                    onRefreshKeySummary = { keySummary = SecureSecrets.getSummary(context) },
+                    onRefreshKeySummary = {
+                        keySummary = SecureSecrets.getSummary(context)
+                        scope.launch { refreshServerAuthAndSecrets() }
+                    },
                     remoteConfig = remoteConfig,
                     onSaveRemoteConfig = { updated ->
                         SecureRemoteBridge.save(context, updated)
@@ -974,7 +1098,26 @@ fun TabletAgentApp() {
         val ghSignedIn = cliAuthStatus.github.signedIn
 
         LaunchedEffect(dialogTab, ghSignedIn) {
-            loadingRepos = false
+            if (dialogTab == 0 && ghSignedIn) {
+                loadingRepos = true
+                cloneError = ""
+                runCatching {
+                    val arr = api.serverGithubRepos().optJSONArray("repos") ?: org.json.JSONArray()
+                    (0 until arr.length()).map { idx ->
+                        val o = arr.getJSONObject(idx)
+                        com.tabletagent.local.runtime.GitHubRepoItem(
+                            fullName = o.optString("full_name"),
+                            cloneUrl = o.optString("clone_url"),
+                            isPrivate = o.optBoolean("private", false),
+                            description = o.optString("description", "")
+                        )
+                    }
+                }.onSuccess { userRepos = it }
+                    .onFailure { cloneError = it.message ?: "Failed to load GitHub repositories" }
+                loadingRepos = false
+            } else {
+                loadingRepos = false
+            }
         }
 
         AlertDialog(
@@ -1007,7 +1150,10 @@ fun TabletAgentApp() {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text("Sign in to GitHub to browse & clone your repositories", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                                     Text("Authorize once via GitHub Device OAuth to see both your public and private repositories.", style = MaterialTheme.typography.bodySmall)
-                                    Button(onClick = { createDialog = false }) {
+                                    Button(onClick = {
+                                        createDialog = false
+                                        showGitHubSignInDialog = true
+                                    }) {
                                         Icon(Icons.Default.Login, null, Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text("Sign in to GitHub")
@@ -1146,6 +1292,131 @@ fun TabletAgentApp() {
             dismissButton = { TextButton(onClick = { createDialog = false }, enabled = !isCloning) { Text("Cancel") } }
         )
     }
+    if (showGitHubSignInDialog) {
+        var patInput by remember { mutableStateOf("") }
+        var userInput by remember { mutableStateOf(keySummary.githubUser) }
+        var emailInput by remember { mutableStateOf(keySummary.githubEmail) }
+        var savingGh by remember { mutableStateOf(false) }
+        var ghErr by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { if (!savingGh) showGitHubSignInDialog = false },
+            title = { Text("Sign in to GitHub") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "Create or paste a GitHub Personal Access Token (repo + workflow scopes). It is synced securely to your bridge server so both APK & Web UI can browse, clone, push, and create PRs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW,
+                                        android.net.Uri.parse("https://github.com/settings/tokens/new?description=OmniDev+Bridge&scopes=repo,workflow")
+                                    )
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.OpenInBrowser, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Open GitHub Token Generator")
+                    }
+                    OutlinedTextField(
+                        value = patInput,
+                        onValueChange = { patInput = it; ghErr = "" },
+                        label = { Text("GitHub Token (ghp_... / github_pat_...)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = userInput,
+                        onValueChange = { userInput = it },
+                        label = { Text("Git Author Name (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = emailInput,
+                        onValueChange = { emailInput = it },
+                        label = { Text("Git Author Email (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (ghErr.isNotBlank()) {
+                        Text(ghErr, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !savingGh && patInput.isNotBlank(),
+                    onClick = {
+                        savingGh = true
+                        ghErr = ""
+                        scope.launch {
+                            val tok = patInput.trim()
+                            SecureSecrets.saveKey(context, SecureSecrets.KEY_GITHUB, tok)
+                            if (userInput.isNotBlank()) SecureSecrets.saveKey(context, SecureSecrets.KEY_GITHUB_USER, userInput.trim())
+                            if (emailInput.isNotBlank()) SecureSecrets.saveKey(context, SecureSecrets.KEY_GITHUB_EMAIL, emailInput.trim())
+                            val patch = JSONObject().put("GITHUB_TOKEN", tok)
+                            if (userInput.isNotBlank()) patch.put("GITHUB_USER", userInput.trim())
+                            if (emailInput.isNotBlank()) patch.put("GITHUB_EMAIL", emailInput.trim())
+                            runCatching { api.updateServerSecrets(patch) }
+                                .onSuccess {
+                                    refreshServerAuthAndSecrets()
+                                    showGitHubSignInDialog = false
+                                    error = "GitHub connected & synced to bridge server"
+                                }
+                                .onFailure { e -> ghErr = e.message ?: "Failed to sync GitHub token" }
+                            savingGh = false
+                        }
+                    }
+                ) {
+                    Text(if (savingGh) "Connecting…" else "Connect & Sync")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGitHubSignInDialog = false }, enabled = !savingGh) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (cliSignInDialogTarget != null) {
+        val target = cliSignInDialogTarget ?: ""
+        val authCmd = when (target.lowercase()) {
+            "codex" -> "codex login"
+            "claude" -> "claude"
+            "agy" -> "agy auth login"
+            else -> target.lowercase()
+        }
+        AlertDialog(
+            onDismissRequest = { cliSignInDialogTarget = null },
+            title = { Text("Authenticate $target CLI") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "$target runs on your Linux/WSL2 bridge server. Open the Linux Terminal tab and run `$authCmd` (or save your provider API key in Settings → Agents & Git).",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    cliSignInDialogTarget = null
+                    tab = 5
+                }) { Text("Open Linux Terminal") }
+            },
+            dismissButton = {
+                TextButton(onClick = { cliSignInDialogTarget = null }) { Text("Close") }
+            }
+        )
+    }
+
     if (showTemplatesDialog) {
         StarterTemplatesDialog(
             onDismiss = { showTemplatesDialog = false },
@@ -2817,7 +3088,21 @@ private fun SettingsScreen(
                                             coolifyTokenInput = ""
                                         }
                                         onRefreshKeySummary()
-                                        coolifyTestResult = "Saved to Android KeyStore"
+                                        coolifyTestResult = "Saved locally; syncing to server..."
+                                        if (api != null && online) {
+                                            scope.launch {
+                                                val patch = JSONObject().put("COOLIFY_URL", u)
+                                                if (t.isNotBlank()) patch.put("COOLIFY_TOKEN", t)
+                                                runCatching { api.updateServerSecrets(patch) }
+                                                    .onSuccess {
+                                                        onRefreshKeySummary()
+                                                        coolifyTestResult = "Saved & synced to bridge server"
+                                                    }
+                                                    .onFailure { e -> coolifyTestResult = "Saved locally (server sync: ${e.message})" }
+                                            }
+                                        } else {
+                                            coolifyTestResult = "Saved to Android KeyStore"
+                                        }
                                     }
                                 ) {
                                     Text("Save Coolify")
@@ -2858,6 +3143,112 @@ private fun SettingsScreen(
                                     color = if (coolifyTestResult.startsWith("Connected") || coolifyTestResult.startsWith("Saved"))
                                         MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
                                 )
+                            }
+                        }
+                    }
+
+                    // Server Ops & Self-Deploy Card
+                    if (api != null) {
+                        var opsData by remember { mutableStateOf<JSONObject?>(null) }
+                        var opsBusy by remember { mutableStateOf(false) }
+                        var opsMsg by remember { mutableStateOf("") }
+                        LaunchedEffect(online, section) {
+                            if (online && section == 1) {
+                                runCatching { api.serverOps() }.onSuccess { opsData = it }
+                            }
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Bolt, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Server Ops & Self-Deploy", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                }
+                                if (opsData != null) {
+                                    val repoDir = opsData?.optString("repo_dir", "") ?: ""
+                                    val branch = opsData?.optString("git_branch", "") ?: ""
+                                    val sha = opsData?.optString("git_sha", "") ?: ""
+                                    val svc = opsData?.optString("service_status", "") ?: ""
+                                    Text(
+                                        "Repo: $repoDir ($branch @ $sha) · Service: $svc",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        enabled = !opsBusy && online,
+                                        onClick = {
+                                            opsBusy = true
+                                            opsMsg = "Pulling updates..."
+                                            scope.launch {
+                                                runCatching { api.serverOpsPull() }
+                                                    .onSuccess { res ->
+                                                        opsMsg = res.optString("output", "Pulled")
+                                                        runCatching { api.serverOps() }.onSuccess { opsData = it }
+                                                    }
+                                                    .onFailure { opsMsg = it.message ?: "Pull failed" }
+                                                opsBusy = false
+                                            }
+                                        }
+                                    ) { Text("Git Pull") }
+                                    FilledTonalButton(
+                                        enabled = !opsBusy && online,
+                                        onClick = {
+                                            opsBusy = true
+                                            opsMsg = "Restarting bridge service..."
+                                            scope.launch {
+                                                runCatching { api.serverOpsRestart() }
+                                                    .onSuccess { opsMsg = "Restart scheduled (reconnect in ~3s)" }
+                                                    .onFailure { opsMsg = it.message ?: "Restart failed" }
+                                                opsBusy = false
+                                            }
+                                        }
+                                    ) { Text("Restart Bridge") }
+                                    OutlinedButton(
+                                        enabled = !opsBusy && online,
+                                        onClick = {
+                                            opsBusy = true
+                                            opsMsg = "Starting JDK 17 + Android SDK setup..."
+                                            scope.launch {
+                                                runCatching { api.serverOpsInstallToolchain() }
+                                                    .onSuccess { opsMsg = "Toolchain setup started on server" }
+                                                    .onFailure { opsMsg = it.message ?: "Setup failed" }
+                                                opsBusy = false
+                                            }
+                                        }
+                                    ) { Text("Install JDK+SDK") }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("codex", "claude", "agy", "cline", "router").forEach { cliId ->
+                                        OutlinedButton(
+                                            enabled = !opsBusy && online,
+                                            onClick = {
+                                                opsBusy = true
+                                                opsMsg = "Installing $cliId CLI..."
+                                                scope.launch {
+                                                    runCatching { api.serverOpsInstallCli(cliId) }
+                                                        .onSuccess { opsMsg = "Install job started for $cliId" }
+                                                        .onFailure { opsMsg = it.message ?: "Install failed" }
+                                                    opsBusy = false
+                                                }
+                                            }
+                                        ) { Text("+ $cliId") }
+                                    }
+                                }
+                                if (opsMsg.isNotBlank()) {
+                                    Text(opsMsg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                }
                             }
                         }
                     }

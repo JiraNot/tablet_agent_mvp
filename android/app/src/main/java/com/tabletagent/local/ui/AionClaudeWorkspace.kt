@@ -1271,6 +1271,7 @@ fun AionClaudeAgentPane(
     onSelectProject: (String) -> Unit,
     onCreateOrCloneProject: (name: String, gitUrl: String) -> Unit = { _, _ -> },
     onSignInGitHub: () -> Unit = {},
+    onLoadGithubRepos: (suspend () -> List<GitHubRepoItem>)? = null,
     cloningProject: Boolean = false,
     onOpenSettings: () -> Unit,
     tasks: List<JSONObject>,
@@ -1661,7 +1662,14 @@ fun AionClaudeAgentPane(
                 var cloneFolderEntry by rememberSaveable { mutableStateOf("") }
 
                 LaunchedEffect(workspacePickerTab, cliAuthStatus.github.signedIn) {
-                    if (workspacePickerTab == 1) {
+                    if (workspacePickerTab == 1 && cliAuthStatus.github.signedIn && onLoadGithubRepos != null) {
+                        loadingRepos = true
+                        repoError = ""
+                        runCatching { onLoadGithubRepos() }
+                            .onSuccess { userRepos = it }
+                            .onFailure { repoError = it.message ?: "Failed to load GitHub repositories" }
+                        loadingRepos = false
+                    } else if (workspacePickerTab == 1) {
                         loadingRepos = false
                         repoError = ""
                     }
