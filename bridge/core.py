@@ -1347,8 +1347,7 @@ class LocalCore:
             }
         }
         info = models_map.get(model_key, models_map['qwen2.5-coder-1.5b'])
-        target_dir = Path('/root/models')
-        target_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = self._slm_models_dir()
         dest = target_dir / info['filename']
         if dest.is_file() and dest.stat().st_size > 100_000_000:
             return {'status': 'completed', 'model': model_key, 'path': str(dest), 'size_mb': round(dest.stat().st_size / (1024*1024), 1)}
@@ -1385,11 +1384,19 @@ class LocalCore:
         self._slm_download_thread.start()
         return {'status': 'started', 'model': model_key, 'total_mb': info['size_mb']}
 
+    def _slm_models_dir(self) -> Path:
+        root_dir = Path('/root/models')
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            root_dir.mkdir(parents=True, exist_ok=True)
+            return root_dir
+        user_dir = Path.home() / 'models'
+        user_dir.mkdir(parents=True, exist_ok=True)
+        return user_dir
+
     def slm_setup(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = payload.get('action', 'check')
         model_name = payload.get('model', 'qwen2.5-coder-1.5b')
-        models_dir = Path('/root/models')
-        models_dir.mkdir(parents=True, exist_ok=True)
+        models_dir = self._slm_models_dir()
         return {
             'ok': True,
             'action': action,

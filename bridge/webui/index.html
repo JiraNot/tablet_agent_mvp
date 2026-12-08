@@ -463,6 +463,16 @@
         <div class="card">
           <h3>Offline SLM (llama.cpp)</h3>
           <div class="diag-cards-grid" id="settingsSlmCard"><p class="muted">Loading…</p></div>
+          <div class="row-actions" style="margin-top:6px;">
+            <select id="slmModelSelect" aria-label="Local AI model" style="flex:1;">
+              <option value="qwen2.5-coder-0.5b">Qwen 2.5 Coder 0.5B (390 MB · Ultra-Light)</option>
+              <option value="qwen2.5-coder-1.5b" selected>Qwen 2.5 Coder 1.5B (1.1 GB · Recommended)</option>
+              <option value="qwen2.5-coder-3b">Qwen 2.5 Coder 3B (1.9 GB · Deep Reasoning)</option>
+            </select>
+            <button type="button" class="primary-btn small" id="btnSlmDownload">⬇ Download Model</button>
+          </div>
+          <progress id="slmProgressBar" max="100" value="0" hidden style="width:100%;margin-top:6px;"></progress>
+          <p class="muted" id="slmDownloadStatus"></p>
         </div>
       </div>
 

@@ -2003,10 +2003,12 @@ function renderSettingsDiagnostics(agentsList, slm, auth) {
   const slmBox = $('settingsSlmCard');
   if (slmBox && slm) {
     slmBox.textContent = '';
-    const running = Boolean(slm.running || slm.available);
-    const model = slm.model || slm.model_name || 'Not loaded';
-    const sub = slm.url ? `${slm.url} · ${model}` : model;
-    slmBox.appendChild(makeDiagCard('llama.cpp Server', running ? 'Online' : 'Offline', running, sub));
+    const installed = Boolean(slm.installed || slm.running || slm.available);
+    const models = Array.isArray(slm.models) ? slm.models : [];
+    const modelSub = models.length ? `Models: ${models.join(', ')}` : 'No GGUF models downloaded yet';
+    slmBox.appendChild(makeDiagCard('llama.cpp Binary', installed ? 'Installed' : 'Not Installed', installed, slm.binary || 'llama-cli'));
+    slmBox.appendChild(makeDiagCard('Local Models', models.length ? `${models.length} Ready` : 'None', models.length > 0, modelSub));
+    updateSlmProgressUi(slm.download_progress);
   }
   const authBox = $('settingsAuthCards');
   if (authBox && auth) {
@@ -2019,6 +2021,53 @@ function renderSettingsDiagnostics(agentsList, slm, auth) {
     }
   }
 }
+
+let slmPollTimer = null;
+function updateSlmProgressUi(prog) {
+  const bar = $('slmProgressBar');
+  const txt = $('slmDownloadStatus');
+  if (!bar || !txt) return;
+  if (!prog || !prog.status) {
+    bar.hidden = true;
+    txt.textContent = '';
+    return;
+  }
+  const pct = Number(prog.percent || 0);
+  if (prog.status === 'downloading') {
+    bar.hidden = false;
+    bar.value = pct;
+    txt.textContent = `Downloading ${prog.model}: ${pct}% (${prog.downloaded_mb || 0} / ${prog.total_mb || '?'} MB)`;
+    clearTimeout(slmPollTimer);
+    slmPollTimer = setTimeout(() => {
+      if ($('dlgSettings').open) {
+        api('GET', '/v1/slm/status').then((s) => renderSettingsDiagnostics(null, s, null)).catch(() => {});
+      }
+    }, 1500);
+  } else if (prog.status === 'completed') {
+    bar.hidden = true;
+    txt.textContent = `✓ Downloaded ${prog.model} (100%)`;
+  } else {
+    bar.hidden = true;
+    txt.textContent = `Download status: ${prog.status}`;
+  }
+}
+
+$('btnSlmDownload').addEventListener('click', () => safeRun(async () => {
+  const model = $('slmModelSelect').value;
+  $('btnSlmDownload').disabled = true;
+  try {
+    const res = await api('POST', '/v1/slm/download', { model });
+    if (res.status === 'completed') {
+      showToast(`Model already downloaded: ${model}`);
+    } else {
+      showToast(`Started downloading ${model}…`);
+    }
+    const slm = await api('GET', '/v1/slm/status');
+    renderSettingsDiagnostics(null, slm, null);
+  } finally {
+    $('btnSlmDownload').disabled = false;
+  }
+}));
 
 async function refreshAuthStatus() {
   const res = await api('GET', '/v1/server/auth-status');
