@@ -2,13 +2,14 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   token: localStorage.getItem('omnidev_token') || '',
-  theme: localStorage.getItem('omnidev_theme') || 'dark',
+  theme: localStorage.getItem('omnidev_theme') || 'light',
   projects: [],
   tasks: [],
   agents: [],
   skills: [],
   selectedProject: localStorage.getItem('omnidev_project') || '',
   selectedTask: localStorage.getItem('omnidev_task') || '',
+  activeTaskObj: null,
   events: [],
   afterSeq: 0,
   fileDir: '.',
@@ -276,9 +277,11 @@ async function loadSelectedTask(reset = false) {
     state.eventSource = null;
   }
   if (!state.selectedTask) {
+    state.activeTaskObj = null;
     $('activeTaskTitle').textContent = 'New Session';
     $('activeTaskSub').textContent = state.selectedProject || 'No project selected';
     $('taskStatusBanner').hidden = true;
+    $('planReadyBar').hidden = true;
     renderChat();
     return;
   }
@@ -287,12 +290,23 @@ async function loadSelectedTask(reset = false) {
     state.afterSeq = 0;
   }
   const task = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}`);
+  state.activeTaskObj = task;
   $('activeTaskTitle').textContent = (task.prompt || task.id).slice(0, 64);
   $('activeTaskSub').textContent = `${task.project} · ${task.agent || 'codex'} · ${task.id.slice(0, 8)}`;
 
-  const active = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING', 'WAITING_APPROVAL'].includes(task.status);
+  const st = task.status || '';
+  const active = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING', 'WAITING_APPROVAL'].includes(st);
   $('taskStatusBanner').hidden = false;
-  $('taskStatusText').textContent = `Status: ${task.status}${task.verify_summary ? ' — ' + task.verify_summary : ''}`;
+  $('taskStatusText').textContent = st === 'NEEDS_VERIFICATION'
+    ? 'Done · Manual verification needed'
+    : (task.verify_summary || (active ? `Running (${st.toLowerCase()})…` : `Status: ${st}`));
+  const badge = $('taskStatusBadge');
+  badge.textContent = st;
+  badge.className = 'status-badge ' + (
+    st === 'COMPLETED' || st === 'PLANNED' ? 'ok' :
+    st === 'NEEDS_VERIFICATION' || st === 'WAITING_APPROVAL' ? 'warn' :
+    st === 'FAILED' || st === 'CANCELLED' || st === 'INTERRUPTED' ? 'err' : 'run'
+  );
   $('btnCancelTask').hidden = !active;
 
   const page = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/events?after=${state.afterSeq}`);
@@ -300,6 +314,16 @@ async function loadSelectedTask(reset = false) {
     state.events.push(ev);
     state.afterSeq = Math.max(state.afterSeq, Number(ev.seq || 0));
   }
+
+  // Show Plan Ready bar when PLANNED or plan artifact exists
+  const planEv = [...state.events].reverse().find((e) => (e.kind || '').toLowerCase() === 'plan' || (e.message || '').includes('.agents/plans/'));
+  const planPathMatch = planEv ? /(\.agents\/plans\/[^\s)]+\.md)/.exec(planEv.message || '') : null;
+  const planPath = planPathMatch ? planPathMatch[1] : '';
+  const showPlanBar = !active && (st === 'PLANNED' || Boolean(planPath));
+  $('planReadyBar').hidden = !showPlanBar;
+  $('planArtifactPath').textContent = planPath || 'Review plan and proceed to Build';
+  $('btnViewPlanArtifact').hidden = !planPath;
+  $('btnViewPlanArtifact').dataset.path = planPath;
 
   const appr = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/approvals`);
   renderApprovals(appr.approvals || []);
@@ -387,8 +411,49 @@ $('btnCancelTask').addEventListener('click', async () => {
   await loadSelectedTask(false);
 });
 
+function resolveWorkspaceRel(target) {
+  let rel = String(target || '').trim();
+  if (state.selectedProject) {
+    const marker = `/workspaces/${state.selectedProject}/`;
+    const idx = rel.indexOf(marker);
+    if (idx !== -1) rel = rel.slice(idx + marker.length);
+  }
+  return rel.replace(/^\.\//, '');
+}
+
+function isImagePath(p) {
+  return /\.(png|jpe?g|webp|gif|svg)(\?.*)?$/i.test(String(p || '').trim());
+}
+
+function buildImageUrl(target) {
+  if (/^https?:\/\//i.test(target) || target.startsWith('data:image/')) return target;
+  if (!state.selectedProject) return '';
+  return `/v1/projects/${encodeURIComponent(state.selectedProject)}/raw?path=${encodeURIComponent(resolveWorkspaceRel(target))}`;
+}
+
+function createImageCard(alt, target) {
+  const src = buildImageUrl(target);
+  if (!src) return null;
+  const card = document.createElement('div');
+  card.className = 'chat-img-card';
+  const img = document.createElement('img');
+  img.src = src;
+  img.alt = alt || 'Attachment';
+  img.loading = 'lazy';
+  img.addEventListener('click', () => {
+    $('lightboxImg').src = src;
+    $('dlgImageTitle').textContent = alt || resolveWorkspaceRel(target);
+    $('dlgImage').showModal();
+  });
+  const cap = document.createElement('div');
+  cap.className = 'chat-img-caption';
+  cap.textContent = alt || resolveWorkspaceRel(target);
+  card.append(img, cap);
+  return card;
+}
+
 function appendInlineMarkdown(parent, line) {
-  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g;
+  const re = /(\[Attached:\s*[^\]]+\]|!\[[^\]]*\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)]+)/g;
   let last = 0;
   let m;
   while ((m = re.exec(line)) !== null) {
@@ -396,7 +461,26 @@ function appendInlineMarkdown(parent, line) {
       parent.appendChild(document.createTextNode(line.slice(last, m.index)));
     }
     const tok = m[0];
-    if (tok.startsWith('**') && tok.endsWith('**')) {
+    if (tok.startsWith('[Attached:')) {
+      const path = tok.slice(10, -1).trim();
+      if (isImagePath(path)) {
+        const card = createImageCard(path.split('/').pop(), path);
+        if (card) parent.appendChild(card);
+      } else {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'file-link';
+        btn.textContent = `📎 ${path.split('/').pop()}`;
+        btn.addEventListener('click', () => safeRun(async () => { await switchView('files'); await openFile(resolveWorkspaceRel(path)); }));
+        parent.appendChild(btn);
+      }
+    } else if (tok.startsWith('![')) {
+      const im = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(tok);
+      if (im) {
+        const card = createImageCard(im[1], im[2]);
+        if (card) parent.appendChild(card);
+      }
+    } else if (tok.startsWith('**') && tok.endsWith('**')) {
       const strong = document.createElement('strong');
       strong.textContent = tok.slice(2, -2);
       parent.appendChild(strong);
@@ -405,6 +489,14 @@ function appendInlineMarkdown(parent, line) {
       code.className = 'inline-code';
       code.textContent = tok.slice(1, -1);
       parent.appendChild(code);
+    } else if (/^https?:\/\//i.test(tok)) {
+      const a = document.createElement('a');
+      a.href = tok;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.className = 'md-link';
+      a.textContent = tok;
+      parent.appendChild(a);
     } else if (tok.startsWith('[')) {
       const lm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
       if (lm) {
@@ -418,6 +510,9 @@ function appendInlineMarkdown(parent, line) {
           a.className = 'md-link';
           a.textContent = label;
           parent.appendChild(a);
+        } else if (isImagePath(target)) {
+          const card = createImageCard(label, target);
+          if (card) parent.appendChild(card);
         } else {
           const btn = document.createElement('button');
           btn.type = 'button';
@@ -426,13 +521,8 @@ function appendInlineMarkdown(parent, line) {
           btn.textContent = label;
           btn.addEventListener('click', () => safeRun(async () => {
             if (!state.selectedProject) return;
-            const marker = `/workspaces/${state.selectedProject}/`;
-            let rel = target;
-            const idx = target.indexOf(marker);
-            if (idx !== -1) rel = target.slice(idx + marker.length);
-            rel = rel.replace(/^\.\//, '');
             await switchView('files');
-            await openFile(rel);
+            await openFile(resolveWorkspaceRel(target));
           }));
           parent.appendChild(btn);
         }
@@ -486,6 +576,60 @@ function renderMarkdownInto(container, markdown) {
       i++;
       continue;
     }
+    if (trimmed.startsWith('>')) {
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      const alertBox = document.createElement('div');
+      const first = quoteLines[0] || '';
+      const isWarn = /\[!(WARNING|CAUTION)\]/i.test(first);
+      alertBox.className = `md-alert${isWarn ? ' warn' : ''}`;
+      for (const ql of quoteLines) {
+        const p = document.createElement('p');
+        p.className = 'md-p';
+        appendInlineMarkdown(p, ql.replace(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, '$1: '));
+        alertBox.appendChild(p);
+      }
+      container.appendChild(alertBox);
+      continue;
+    }
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && i + 1 < lines.length && lines[i + 1].trim().startsWith('|')) {
+      const tableLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+        tableLines.push(lines[i].trim());
+        i++;
+      }
+      if (tableLines.length >= 2) {
+        const wrap = document.createElement('div');
+        wrap.className = 'md-table-wrap';
+        const tbl = document.createElement('table');
+        tbl.className = 'md-table';
+        const thead = document.createElement('thead');
+        const hr = document.createElement('tr');
+        for (const h of tableLines[0].split('|').map((x) => x.trim()).filter(Boolean)) {
+          const th = document.createElement('th');
+          appendInlineMarkdown(th, h);
+          hr.appendChild(th);
+        }
+        thead.appendChild(hr);
+        const tbody = document.createElement('tbody');
+        for (let r = 2; r < tableLines.length; r++) {
+          const tr = document.createElement('tr');
+          for (const c of tableLines[r].split('|').map((x) => x.trim()).filter(Boolean)) {
+            const td = document.createElement('td');
+            appendInlineMarkdown(td, c);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        tbl.append(thead, tbody);
+        wrap.appendChild(tbl);
+        container.appendChild(wrap);
+        continue;
+      }
+    }
     const hm = /^(#{1,3})\s+(.*)$/.exec(trimmed);
     if (hm) {
       const h = document.createElement(`h${hm[1].length + 1}`);
@@ -524,9 +668,9 @@ function renderChat() {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     const h2 = document.createElement('h2');
-    h2.textContent = state.selectedProject ? `Workspace: ${state.selectedProject}` : 'Ready on your Dev Server';
+    h2.textContent = state.selectedProject ? `Hi, what's your plan for ${state.selectedProject}?` : "Hi, what's your plan for today?";
     const p = document.createElement('p');
-    p.textContent = 'Send a prompt in Plan or Build mode. Use / for Skills, or switch tabs for Files, Terminal, Git, and Preview.';
+    p.textContent = 'Send a prompt in Plan or Build mode. Use / for Skills, or switch tabs for Files, Terminal, Git, Preview, and Docker.';
     empty.append(h2, p);
     feed.appendChild(empty);
     return;
@@ -535,10 +679,13 @@ function renderChat() {
   let traceGroup = [];
   const flushTrace = () => {
     if (!traceGroup.length) return;
+    const toolCount = traceGroup.filter((e) => (e.kind || '').toLowerCase() === 'tool').length;
     const det = document.createElement('details');
     det.className = 'trace-details';
     const sum = document.createElement('summary');
-    sum.textContent = `Session trace (${traceGroup.length} steps)`;
+    sum.textContent = toolCount > 0
+      ? `Used ${toolCount} tool${toolCount > 1 ? 's' : ''} (${traceGroup.length} steps)`
+      : `Session trace (${traceGroup.length} steps)`;
     const pre = document.createElement('pre');
     pre.textContent = traceGroup.map((e) => `[${e.kind}] ${e.message}`).join('\n');
     det.append(sum, pre);
@@ -546,27 +693,47 @@ function renderChat() {
     traceGroup = [];
   };
 
+  const agentName = state.activeTaskObj?.agent || $('agentSelect').value || 'codex';
+  const agentTitle = agentName.charAt(0).toUpperCase() + agentName.slice(1);
+  const agentInitial = agentTitle.charAt(0);
+  const modeLabel = (state.activeTaskObj?.mode || $('modeSelect').value || 'build').toUpperCase();
+
   for (const ev of state.events) {
     const kind = (ev.kind || '').toLowerCase();
     const text = (ev.message || '').trim();
     if (!text) continue;
     if (kind === 'user' || kind === 'user_prompt') {
       flushTrace();
-      const box = document.createElement('div');
-      box.className = 'msg user';
+      const row = document.createElement('div');
+      row.className = 'msg-row-user';
+      const bubble = document.createElement('div');
+      bubble.className = 'msg-user-bubble';
       const body = document.createElement('div');
       body.className = 'md-body';
       renderMarkdownInto(body, text);
-      box.appendChild(body);
-      feed.appendChild(box);
+      const meta = document.createElement('div');
+      meta.className = 'msg-user-meta';
+      meta.textContent = `${modeLabel} · ${agentName}`;
+      bubble.append(body, meta);
+      const av = document.createElement('div');
+      av.className = 'avatar-badge avatar-user';
+      av.textContent = 'U';
+      row.append(bubble, av);
+      feed.appendChild(row);
     } else if (kind === 'message' || kind === 'assistant_message' || kind === 'agent_message' || kind === 'result' || kind === 'error' || kind === 'verification') {
       flushTrace();
-      const box = document.createElement('div');
-      box.className = `msg assistant${kind === 'error' ? ' msg-error' : ''}${kind === 'verification' ? ' msg-verify' : ''}`;
-      const meta = document.createElement('div');
-      meta.className = 'msg-meta';
+      const card = document.createElement('div');
+      card.className = 'msg-assistant-card';
+      const head = document.createElement('div');
+      head.className = 'msg-assistant-head';
+      const author = document.createElement('div');
+      author.className = 'msg-author';
+      const av = document.createElement('div');
+      av.className = 'avatar-badge avatar-agent';
+      av.textContent = kind === 'error' ? '!' : (kind === 'verification' ? '✓' : agentInitial);
       const lbl = document.createElement('span');
-      lbl.textContent = kind === 'error' ? 'Error' : (kind === 'verification' ? 'Verification' : 'Assistant');
+      lbl.textContent = kind === 'error' ? 'Error' : (kind === 'verification' ? 'Verification' : agentTitle);
+      author.append(av, lbl);
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'ghost-btn small';
@@ -575,13 +742,12 @@ function renderChat() {
         await navigator.clipboard?.writeText(text);
         showToast('Copied');
       });
-      meta.append(lbl, copyBtn);
-      box.appendChild(meta);
+      head.append(author, copyBtn);
       const body = document.createElement('div');
-      body.className = 'md-body';
+      body.className = `msg-assistant-body md-body${kind === 'error' ? ' msg-error' : ''}${kind === 'verification' ? ' msg-verify' : ''}`;
       renderMarkdownInto(body, text);
-      box.appendChild(body);
-      feed.appendChild(box);
+      card.append(head, body);
+      feed.appendChild(card);
     } else if (kind === 'thought' || kind === 'reasoning') {
       flushTrace();
       const det = document.createElement('details');
@@ -664,11 +830,42 @@ function renderAttachments() {
   row.hidden = state.pendingAttachments.length === 0;
   for (const p of state.pendingAttachments) {
     const chip = document.createElement('span');
-    chip.className = 'count-pill';
-    chip.textContent = p;
+    chip.className = 'attach-thumb';
+    if (isImagePath(p)) {
+      const img = document.createElement('img');
+      img.src = buildImageUrl(p);
+      img.alt = p;
+      chip.appendChild(img);
+    }
+    const lbl = document.createElement('span');
+    lbl.textContent = p.split('/').pop();
+    chip.appendChild(lbl);
     row.appendChild(chip);
   }
 }
+
+$('promptInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    $('composerForm').requestSubmit();
+  }
+});
+
+$('btnProceedBuild').addEventListener('click', () => {
+  $('modeSelect').value = 'build';
+  $('promptInput').value = 'Proceed with the approved plan and implement all steps.';
+  $('composerForm').requestSubmit();
+});
+$('btnRevisePlan').addEventListener('click', () => {
+  $('modeSelect').value = 'plan';
+  $('promptInput').focus();
+});
+$('btnViewPlanArtifact').addEventListener('click', () => safeRun(async () => {
+  const p = $('btnViewPlanArtifact').dataset.path;
+  if (!p) return;
+  await switchView('files');
+  await openFile(p);
+}));
 
 $('promptInput').addEventListener('input', () => {
   const val = $('promptInput').value;

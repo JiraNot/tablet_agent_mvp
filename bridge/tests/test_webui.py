@@ -122,6 +122,23 @@ class WebUiTests(unittest.TestCase):
             self.assertIn('android_sdk', ops)
             self.assertIn('toolchain_job', ops)
 
+    def test_raw_image_endpoint_serves_png_and_blocks_non_image(self):
+        self.core.create_project('imgproj')
+        proj_dir = self.core.workspaces / 'imgproj'
+        (proj_dir / 'shot.png').write_bytes(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
+        (proj_dir / 'secret.txt').write_text('not-an-image', encoding='utf-8')
+
+        req_png = Request(self.base + '/v1/projects/imgproj/raw?path=shot.png', headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(req_png, timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get('Content-Type'), 'image/png')
+            self.assertTrue(resp.read().startswith(b'\x89PNG'))
+
+        req_txt = Request(self.base + '/v1/projects/imgproj/raw?path=secret.txt', headers={'Authorization': 'Bearer ' + self.core.token})
+        with self.assertRaises(HTTPError) as e:
+            urlopen(req_txt, timeout=4)
+        self.assertEqual(e.exception.code, 415)
+
 
 if __name__ == '__main__':
     unittest.main()

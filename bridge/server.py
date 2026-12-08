@@ -227,6 +227,28 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if len(seg)>=4 and seg[:2]==['v1','projects'] and seg[3]=='raw' and method=='GET':
+            if not self._has_valid_auth():
+                return self.reply(401,{'error':'Invalid device token'})
+            rel=q.get('path',[''])[0]
+            target=self.core._file(seg[2], rel)
+            if not target.is_file():
+                return self.reply(404,{'error':'File not found'})
+            ext=target.suffix.lower()
+            img_mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.svg':'image/svg+xml'}.get(ext)
+            if not img_mime:
+                return self.reply(415,{'error':'Unsupported raw media type'})
+            data=target.read_bytes()
+            if len(data)>15*1024*1024:
+                return self.reply(413,{'error':'Media file too large'})
+            self.send_response(200)
+            self.send_header('Content-Type',img_mime)
+            self.send_header('X-Content-Type-Options','nosniff')
+            self.send_header('Cache-Control','private, max-age=60')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         bearer=self.headers.get('Authorization','')
         if not secrets.compare_digest(bearer,'Bearer '+self.core.token):
             return self.reply(401,{'error':'Invalid device token'})

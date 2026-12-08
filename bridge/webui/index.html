@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -22,7 +22,7 @@
         </div>
       </div>
 
-      <button type="button" class="primary-btn full-width" id="btnNewSession">+ New Session</button>
+      <button type="button" class="new-session-btn" id="btnNewSession">+ New Session</button>
 
       <div class="sidebar-section">
         <div class="section-label">
@@ -54,7 +54,7 @@
           <button type="button" class="icon-btn" id="btnToggleSidebar" aria-label="Toggle sidebar" aria-expanded="true">☰</button>
           <div class="session-meta">
             <h1 class="session-title" id="activeTaskTitle">Select or start a session</h1>
-            <div class="session-sub" id="activeTaskSub">No project selected</div>
+            <div class="session-sub"><span class="status-dot" id="onlineDot"></span><span id="activeTaskSub">No project selected</span></div>
           </div>
         </div>
 
@@ -85,47 +85,64 @@
         <section class="view-panel active" id="view-chat" aria-label="Agent Chat">
           <div class="status-banner" id="taskStatusBanner" hidden>
             <span id="taskStatusText"></span>
-            <button type="button" class="danger-btn small" id="btnCancelTask" hidden>Cancel</button>
+            <div class="row-actions">
+              <span class="status-badge" id="taskStatusBadge"></span>
+              <button type="button" class="danger-btn small" id="btnCancelTask" hidden>Cancel</button>
+            </div>
           </div>
 
           <div class="chat-feed" id="chatFeed" aria-live="polite">
             <div class="empty-state">
-              <h2>Ready on your Dev Server</h2>
+              <h2>Hi, what's your plan for today?</h2>
               <p>Select a project on the left or create one, then send a prompt in <strong>Plan</strong> or <strong>Build</strong> mode.</p>
+            </div>
+          </div>
+
+          <div class="plan-ready-bar" id="planReadyBar" hidden>
+            <div>
+              <strong>Plan Ready to Implement</strong>
+              <div class="muted" id="planArtifactPath"></div>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="chip-btn" id="btnViewPlanArtifact">Artifact</button>
+              <button type="button" class="chip-btn" id="btnRevisePlan">Revise</button>
+              <button type="button" class="primary-btn small" id="btnProceedBuild">▶ Proceed &amp; Build</button>
             </div>
           </div>
 
           <div class="approvals-bar" id="approvalsBar" hidden></div>
 
-          <form class="composer" id="composerForm">
-            <div class="slash-popover" id="slashPopover" hidden></div>
-            <div class="attachments-row" id="attachmentsRow" hidden></div>
-            <textarea id="promptInput" rows="2" placeholder="Ask Codex or Claude CLI… (type / for skills)" aria-label="Prompt"></textarea>
-            <div class="composer-controls">
-              <div class="composer-left">
-                <label class="icon-btn file-label" title="Attach file">
-                  📎
-                  <input type="file" id="fileAttachInput" hidden multiple>
-                </label>
-                <select id="modeSelect" aria-label="Execution mode">
-                  <option value="plan">Plan</option>
-                  <option value="build" selected>Build</option>
-                </select>
-                <select id="agentSelect" aria-label="Agent">
-                  <option value="codex">Codex</option>
-                  <option value="claude">Claude</option>
-                </select>
-                <select id="modelSelect" aria-label="Model">
-                  <option value="">default</option>
-                </select>
-                <label class="checkbox-pill" title="Isolate write task in a Git worktree">
-                  <input type="checkbox" id="worktreeCheck">
-                  <span>Worktree</span>
-                </label>
+          <div class="composer-wrap">
+            <form class="composer" id="composerForm">
+              <div class="slash-popover" id="slashPopover" hidden></div>
+              <div class="attachments-row" id="attachmentsRow" hidden></div>
+              <textarea id="promptInput" rows="2" placeholder="Ask Codex or Claude CLI… (type / for skills)" aria-label="Prompt"></textarea>
+              <div class="composer-controls">
+                <div class="composer-left">
+                  <label class="icon-btn file-label" title="Attach file or image">
+                    +
+                    <input type="file" id="fileAttachInput" hidden multiple>
+                  </label>
+                  <select id="modeSelect" aria-label="Execution mode">
+                    <option value="plan">Plan</option>
+                    <option value="build" selected>Build</option>
+                  </select>
+                  <select id="agentSelect" aria-label="Agent">
+                    <option value="codex">Codex</option>
+                    <option value="claude">Claude</option>
+                  </select>
+                  <select id="modelSelect" aria-label="Model">
+                    <option value="">default</option>
+                  </select>
+                  <label class="checkbox-pill" title="Isolate write task in a Git worktree">
+                    <input type="checkbox" id="worktreeCheck">
+                    <span>Worktree</span>
+                  </label>
+                </div>
+                <button type="submit" class="send-circle-btn" id="btnSend" aria-label="Send" title="Send">↑</button>
               </div>
-              <button type="submit" class="primary-btn" id="btnSend">Send</button>
-            </div>
-          </form>
+            </form>
+          </div>
         </section>
 
         <!-- FILES VIEW -->
@@ -421,6 +438,17 @@
         </div>
       </div>
       <pre class="mono-box" id="opsLogBox">Ready.</pre>
+    </div>
+  </dialog>
+
+  <!-- IMAGE LIGHTBOX DIALOG -->
+  <dialog id="dlgImage" class="wide-dialog" aria-labelledby="dlgImageTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgImageTitle">Image Preview</h1>
+        <button type="button" class="icon-btn" data-close="dlgImage" aria-label="Close">✕</button>
+      </div>
+      <img class="lightbox-img" id="lightboxImg" alt="Preview">
     </div>
   </dialog>
 
