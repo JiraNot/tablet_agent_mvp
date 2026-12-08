@@ -387,6 +387,136 @@ $('btnCancelTask').addEventListener('click', async () => {
   await loadSelectedTask(false);
 });
 
+function appendInlineMarkdown(parent, line) {
+  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(line)) !== null) {
+    if (m.index > last) {
+      parent.appendChild(document.createTextNode(line.slice(last, m.index)));
+    }
+    const tok = m[0];
+    if (tok.startsWith('**') && tok.endsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = tok.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (tok.startsWith('`') && tok.endsWith('`')) {
+      const code = document.createElement('code');
+      code.className = 'inline-code';
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else if (tok.startsWith('[')) {
+      const lm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
+      if (lm) {
+        const label = lm[1];
+        const target = lm[2].trim();
+        if (/^https?:\/\//i.test(target)) {
+          const a = document.createElement('a');
+          a.href = target;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.className = 'md-link';
+          a.textContent = label;
+          parent.appendChild(a);
+        } else {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'file-link';
+          btn.title = target;
+          btn.textContent = label;
+          btn.addEventListener('click', () => safeRun(async () => {
+            if (!state.selectedProject) return;
+            const marker = `/workspaces/${state.selectedProject}/`;
+            let rel = target;
+            const idx = target.indexOf(marker);
+            if (idx !== -1) rel = target.slice(idx + marker.length);
+            rel = rel.replace(/^\.\//, '');
+            await switchView('files');
+            await openFile(rel);
+          }));
+          parent.appendChild(btn);
+        }
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
+    }
+    last = re.lastIndex;
+  }
+  if (last < line.length) {
+    parent.appendChild(document.createTextNode(line.slice(last)));
+  }
+}
+
+function renderMarkdownInto(container, markdown) {
+  const lines = String(markdown || '').split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      const lang = trimmed.slice(3).trim();
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      const wrap = document.createElement('div');
+      wrap.className = 'code-block';
+      const head = document.createElement('div');
+      head.className = 'code-head';
+      const lbl = document.createElement('span');
+      lbl.textContent = lang || 'code';
+      const cp = document.createElement('button');
+      cp.type = 'button';
+      cp.className = 'ghost-btn small';
+      cp.textContent = 'Copy';
+      const codeStr = codeLines.join('\n');
+      cp.addEventListener('click', async () => {
+        await navigator.clipboard?.writeText(codeStr);
+        showToast('Copied code');
+      });
+      head.append(lbl, cp);
+      const pre = document.createElement('pre');
+      const codeEl = document.createElement('code');
+      codeEl.textContent = codeStr;
+      pre.appendChild(codeEl);
+      wrap.append(head, pre);
+      container.appendChild(wrap);
+      i++;
+      continue;
+    }
+    const hm = /^(#{1,3})\s+(.*)$/.exec(trimmed);
+    if (hm) {
+      const h = document.createElement(`h${hm[1].length + 1}`);
+      h.className = 'md-heading';
+      appendInlineMarkdown(h, hm[2]);
+      container.appendChild(h);
+      i++;
+      continue;
+    }
+    if (/^[-*]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
+      const ul = document.createElement(/^\d+\./.test(trimmed) ? 'ol' : 'ul');
+      ul.className = 'md-list';
+      while (i < lines.length && (/^[-*]\s+/.test(lines[i].trim()) || /^\d+\.\s+/.test(lines[i].trim()))) {
+        const li = document.createElement('li');
+        appendInlineMarkdown(li, lines[i].trim().replace(/^([-*]|\d+\.)\s+/, ''));
+        ul.appendChild(li);
+        i++;
+      }
+      container.appendChild(ul);
+      continue;
+    }
+    if (trimmed) {
+      const p = document.createElement('p');
+      p.className = 'md-p';
+      appendInlineMarkdown(p, trimmed);
+      container.appendChild(p);
+    }
+    i++;
+  }
+}
+
 function renderChat() {
   const feed = $('chatFeed');
   feed.textContent = '';
@@ -425,7 +555,8 @@ function renderChat() {
       const box = document.createElement('div');
       box.className = 'msg user';
       const body = document.createElement('div');
-      body.textContent = text;
+      body.className = 'md-body';
+      renderMarkdownInto(body, text);
       box.appendChild(body);
       feed.appendChild(box);
     } else if (kind === 'message' || kind === 'assistant_message' || kind === 'agent_message' || kind === 'result' || kind === 'error' || kind === 'verification') {
@@ -447,7 +578,8 @@ function renderChat() {
       meta.append(lbl, copyBtn);
       box.appendChild(meta);
       const body = document.createElement('div');
-      body.textContent = text;
+      body.className = 'md-body';
+      renderMarkdownInto(body, text);
       box.appendChild(body);
       feed.appendChild(box);
     } else if (kind === 'thought' || kind === 'reasoning') {

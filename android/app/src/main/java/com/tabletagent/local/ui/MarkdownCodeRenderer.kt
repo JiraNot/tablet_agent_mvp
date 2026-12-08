@@ -25,6 +25,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -131,6 +132,54 @@ fun parseMarkdownNodes(markdown: String): List<MarkdownNode> {
         i++
     }
     return nodes
+}
+
+fun formatInlineMarkdown(
+    text: String,
+    linkColor: Color,
+    codeBg: Color
+): AnnotatedString {
+    val tokenRegex = Regex("""(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))""")
+    return buildAnnotatedString {
+        var last = 0
+        for (m in tokenRegex.findAll(text)) {
+            if (m.range.first > last) append(text.substring(last, m.range.first))
+            val tok = m.value
+            when {
+                tok.startsWith("**") && tok.endsWith("**") && tok.length > 4 -> {
+                    val start = length
+                    append(tok.substring(2, tok.length - 2))
+                    addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, length)
+                }
+                tok.startsWith("`") && tok.endsWith("`") && tok.length > 2 -> {
+                    val start = length
+                    append(tok.substring(1, tok.length - 1))
+                    addStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg), start, length)
+                }
+                tok.startsWith("[") -> {
+                    val lm = Regex("""^\[([^\]]+)\]\(([^)]+)\)$""").find(tok)
+                    if (lm != null) {
+                        val start = length
+                        append(lm.groupValues[1])
+                        addStyle(
+                            SpanStyle(
+                                color = linkColor,
+                                fontWeight = FontWeight.Medium,
+                                textDecoration = TextDecoration.Underline
+                            ),
+                            start,
+                            length
+                        )
+                    } else {
+                        append(tok)
+                    }
+                }
+                else -> append(tok)
+            }
+            last = m.range.last + 1
+        }
+        if (last < text.length) append(text.substring(last))
+    }
 }
 
 fun highlightSyntax(code: String, language: String): AnnotatedString {
@@ -250,7 +299,7 @@ fun MarkdownAssistantContent(
                             Icon(icon, contentDescription = node.type, tint = badgeColor, modifier = Modifier.size(18.dp))
                             Column {
                                 Text(node.type, fontWeight = FontWeight.Bold, fontSize = 11.sp, color = badgeColor)
-                                Text(node.text, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
+                                Text(formatInlineMarkdown(node.text, MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceVariant), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
                             }
                         }
                     }
@@ -263,13 +312,13 @@ fun MarkdownAssistantContent(
                             tint = if (node.checked) Color(0xFF10B981) else MaterialTheme.colorScheme.outline,
                             modifier = Modifier.size(16.dp)
                         )
-                        Text(node.text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+                        Text(formatInlineMarkdown(node.text, MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceVariant), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
                     }
                 }
                 is MarkdownNode.ListItem -> {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(start = 6.dp)) {
                         Text(node.bullet, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                        Text(node.text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+                        Text(formatInlineMarkdown(node.text, MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceVariant), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
                     }
                 }
                 is MarkdownNode.Table -> {
@@ -398,7 +447,11 @@ fun MarkdownAssistantContent(
                 }
                 is MarkdownNode.Paragraph -> {
                     Text(
-                        text = node.text,
+                        text = formatInlineMarkdown(
+                            node.text,
+                            MaterialTheme.colorScheme.primary,
+                            MaterialTheme.colorScheme.surfaceVariant
+                        ),
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurface,
                         lineHeight = 18.sp

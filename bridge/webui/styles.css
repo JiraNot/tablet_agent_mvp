@@ -287,6 +287,54 @@ body {
   font-size: 0.82rem;
 }
 
+.md-body { white-space: normal; }
+.md-p { margin: 0 0 8px; }
+.md-p:last-child { margin-bottom: 0; }
+.md-heading { margin: 8px 0 6px; font-size: 0.98rem; }
+.md-list { margin: 4px 0 8px; padding-inline-start: 20px; }
+.md-list li { margin-bottom: 3px; }
+.inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.84em;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.md-link, .file-link {
+  color: var(--primary);
+  text-decoration: underline;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  min-block-size: auto;
+  font: inherit;
+  cursor: pointer;
+}
+.code-block {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0b0e14;
+}
+.code-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 10px;
+  background: var(--surface-2);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.code-block pre {
+  margin: 0;
+  padding: 10px;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  color: #e2e8f0;
+}
+
 .msg-meta {
   font-size: 0.72rem;
   color: var(--muted);
