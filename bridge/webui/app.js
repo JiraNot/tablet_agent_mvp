@@ -547,21 +547,35 @@ $('promptInput').addEventListener('input', () => {
 $('btnNewProject').addEventListener('click', () => $('dlgProject').showModal());
 $('newProjectForm').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const submitBtn = $('newProjectForm').querySelector('button[type="submit"]');
   const name = $('newProjName').value.trim();
   const gitUrl = $('newProjGit').value.trim();
   const tpl = $('newProjTemplate').value;
+  if (!name) return;
+  if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Creating…'; }
+  let created = false;
   try {
     await api('POST', '/v1/projects', { name, git_url: gitUrl });
+    created = true;
     if (!gitUrl && tpl) {
       await api('POST', '/v1/templates/init', { project: name, template_id: tpl });
     }
     state.selectedProject = name;
     localStorage.setItem('omnidev_project', name);
+    $('newProjectForm').reset();
     $('dlgProject').close();
     await bootstrap();
     showToast(`Created ${name}`);
   } catch (err) {
+    if (created) {
+      state.selectedProject = name;
+      localStorage.setItem('omnidev_project', name);
+      $('dlgProject').close();
+      await bootstrap().catch(() => {});
+    }
     showToast(err.message);
+  } finally {
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Create'; }
   }
 });
 
@@ -954,3 +968,29 @@ $('btnExportZip').addEventListener('click', () => {
 });
 
 bootstrap();
+
+// Background sync so projects & tasks created from mobile/APK appear automatically in Web UI
+async function syncWorkspaceLists() {
+  if (!state.token || document.hidden) return;
+  try {
+    const projRes = await api('GET', '/v1/projects');
+    const nextProjects = projRes.projects || [];
+    if (JSON.stringify(nextProjects) !== JSON.stringify(state.projects)) {
+      state.projects = nextProjects;
+      if (!state.selectedProject && state.projects.length) {
+        state.selectedProject = state.projects[0].name;
+      }
+      renderProjects();
+    }
+    if (state.selectedProject) {
+      const tasksRes = await api('GET', `/v1/tasks?project=${encodeURIComponent(state.selectedProject)}`);
+      const nextTasks = tasksRes.tasks || [];
+      if (JSON.stringify(nextTasks) !== JSON.stringify(state.tasks)) {
+        state.tasks = nextTasks;
+        renderTasks();
+      }
+    }
+  } catch { /* ignore transient offline ticks */ }
+}
+setInterval(syncWorkspaceLists, 8000);
+window.addEventListener('focus', syncWorkspaceLists);
