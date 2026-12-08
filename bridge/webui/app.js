@@ -411,32 +411,49 @@ function renderChat() {
   };
 
   for (const ev of state.events) {
-    const kind = ev.kind || '';
-    if (kind === 'user_prompt' || kind === 'assistant_message' || kind === 'agent_message' || kind === 'result' || kind === 'error') {
+    const kind = (ev.kind || '').toLowerCase();
+    const text = (ev.message || '').trim();
+    if (!text) continue;
+    if (kind === 'user' || kind === 'user_prompt') {
       flushTrace();
       const box = document.createElement('div');
-      const isUser = kind === 'user_prompt';
-      box.className = `msg ${isUser ? 'user' : 'assistant'}`;
-      if (!isUser) {
-        const meta = document.createElement('div');
-        meta.className = 'msg-meta';
-        const lbl = document.createElement('span');
-        lbl.textContent = kind === 'error' ? 'Error' : 'Assistant';
-        const copyBtn = document.createElement('button');
-        copyBtn.type = 'button';
-        copyBtn.className = 'ghost-btn small';
-        copyBtn.textContent = 'Copy';
-        copyBtn.addEventListener('click', async () => {
-          await navigator.clipboard?.writeText(ev.message || '');
-          showToast('Copied');
-        });
-        meta.append(lbl, copyBtn);
-        box.appendChild(meta);
-      }
+      box.className = 'msg user';
       const body = document.createElement('div');
-      body.textContent = ev.message || '';
+      body.textContent = text;
       box.appendChild(body);
       feed.appendChild(box);
+    } else if (kind === 'message' || kind === 'assistant_message' || kind === 'agent_message' || kind === 'result' || kind === 'error' || kind === 'verification') {
+      flushTrace();
+      const box = document.createElement('div');
+      box.className = `msg assistant${kind === 'error' ? ' msg-error' : ''}${kind === 'verification' ? ' msg-verify' : ''}`;
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      const lbl = document.createElement('span');
+      lbl.textContent = kind === 'error' ? 'Error' : (kind === 'verification' ? 'Verification' : 'Assistant');
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'ghost-btn small';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', async () => {
+        await navigator.clipboard?.writeText(text);
+        showToast('Copied');
+      });
+      meta.append(lbl, copyBtn);
+      box.appendChild(meta);
+      const body = document.createElement('div');
+      body.textContent = text;
+      box.appendChild(body);
+      feed.appendChild(box);
+    } else if (kind === 'thought' || kind === 'reasoning') {
+      flushTrace();
+      const det = document.createElement('details');
+      det.className = 'trace-details';
+      const sum = document.createElement('summary');
+      sum.textContent = 'Reasoning / Thought';
+      const pre = document.createElement('pre');
+      pre.textContent = text;
+      det.append(sum, pre);
+      feed.appendChild(det);
     } else {
       traceGroup.push(ev);
     }

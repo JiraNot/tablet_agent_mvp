@@ -276,6 +276,17 @@ body {
   border: 1px solid var(--border);
 }
 
+.msg.msg-error {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+}
+
+.msg.msg-verify {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 10%, var(--surface));
+  font-size: 0.82rem;
+}
+
 .msg-meta {
   font-size: 0.72rem;
   color: var(--muted);
