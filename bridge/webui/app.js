@@ -2219,6 +2219,7 @@ async function loadServerOps() {
   $('opsToolchainStatus').textContent = `Java: ${res.java_version || 'Not installed'} · Android SDK: ${sdkTxt}`;
   const clis = res.clis || {};
   $('opsClisStatus').textContent = Object.entries(clis).map(([k, v]) => `${k}: ${v ? '✓' : '✗'}`).join(' · ') || 'Unknown';
+  renderAdbDevices(res);
   const job = res.toolchain_job || {};
   const cjob = res.cli_job || {};
   const logs = (cjob.running || (cjob.logs && cjob.logs.length && !job.running)) ? cjob.logs : job.logs;
@@ -2234,6 +2235,88 @@ $('btnServerOps').addEventListener('click', () => safeRun(async () => {
   $('dlgServerOps').showModal();
 }));
 $('btnOpsRefresh').addEventListener('click', () => safeRun(loadServerOps));
+
+function renderAdbDevices(res) {
+  const box = $('opsAdbCards');
+  if (!box) return;
+  box.textContent = '';
+  if (!res.adb_available) {
+    box.appendChild(makeDiagCard('ADB Binary', 'Not Found', false, 'Install Android SDK platform-tools above to enable ADB.'));
+    return;
+  }
+  const devs = res.adb_devices || res.devices || [];
+  if (!devs.length) {
+    box.appendChild(makeDiagCard('No Devices Connected', '0 Devices', false, 'Plug in USB (USB Debugging ON) or enter Wireless ADB IP:Port below.'));
+  } else {
+    for (const d of devs) {
+      const ok = d.state === 'device';
+      const title = d.model ? `${d.model.replace(/_/g, ' ')}` : d.serial;
+      const sub = `${d.serial}${d.device ? ` · ${d.device}` : ''}`;
+      box.appendChild(makeDiagCard(title, d.state || 'unknown', ok, sub));
+    }
+  }
+  loadProjectApksForAdb(devs).catch(() => {});
+}
+
+async function loadProjectApksForAdb(devs) {
+  const box = $('opsApkList');
+  if (!box) return;
+  box.textContent = '';
+  if (!state.selectedProject) return;
+  const onlineDevs = (devs || []).filter((d) => d.state === 'device');
+  const apkRes = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/apks`).catch(() => null);
+  const apks = apkRes?.apks || [];
+  if (!apks.length) return;
+  for (const a of apks.slice(0, 4)) {
+    const apkPath = a.path || a.name || '';
+    if (!apkPath) continue;
+    const row = document.createElement('div');
+    row.className = 'repo-item';
+    const meta = document.createElement('div');
+    meta.className = 'repo-item-meta';
+    const t = document.createElement('strong');
+    t.textContent = `📦 ${apkPath}`;
+    const s = document.createElement('small');
+    s.textContent = a.size_mb ? `${a.size_mb} MB` : 'Built APK';
+    meta.append(t, s);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'primary-btn small';
+    btn.textContent = onlineDevs.length ? `📲 Install (${onlineDevs[0].model || onlineDevs[0].serial})` : '📲 Install (no device)';
+    btn.disabled = !onlineDevs.length;
+    btn.addEventListener('click', () => safeRun(async () => {
+      btn.disabled = true;
+      btn.textContent = 'Installing…';
+      try {
+        const ir = await api('POST', '/v1/server/ops/adb/install', {
+          project: state.selectedProject,
+          apk_path: apkPath,
+          serial: onlineDevs[0]?.serial || '',
+        });
+        $('opsLogBox').textContent = ir.output || 'Installed APK';
+        showToast('APK installed to device!');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = `📲 Install (${onlineDevs[0].model || onlineDevs[0].serial})`;
+      }
+    }));
+    row.append(meta, btn);
+    box.appendChild(row);
+  }
+}
+
+$('btnAdbRefresh').addEventListener('click', () => safeRun(async () => {
+  const res = await api('GET', '/v1/server/ops/adb');
+  renderAdbDevices(res);
+}));
+$('btnAdbConnect').addEventListener('click', () => safeRun(async () => {
+  const target = $('adbConnectInput').value.trim();
+  if (!target) return showToast('Enter IP:Port (e.g. 192.168.1.106:5555)');
+  const res = await api('POST', '/v1/server/ops/adb/connect', { target });
+  $('opsLogBox').textContent = res.output || 'ADB connect attempted';
+  renderAdbDevices(res);
+  showToast(res.ok ? `Connected ${target}` : 'ADB connect finished (check log)');
+}));
 document.querySelectorAll('[data-install-cli]').forEach((btn) => {
   btn.addEventListener('click', () => safeRun(async () => {
     const target = btn.dataset.installCli;

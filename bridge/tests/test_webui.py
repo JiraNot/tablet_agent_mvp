@@ -123,6 +123,15 @@ class WebUiTests(unittest.TestCase):
             self.assertIn('toolchain_job', ops)
             self.assertIn('clis', ops)
             self.assertIn('cli_job', ops)
+            self.assertIn('adb_available', ops)
+            self.assertIn('adb_devices', ops)
+
+        req_adb = Request(self.base + '/v1/server/ops/adb', headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(req_adb, timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            adb = json.loads(resp.read())
+            self.assertIn('adb_available', adb)
+            self.assertIsInstance(adb.get('devices'), list)
 
     def test_raw_image_endpoint_serves_png_and_blocks_non_image(self):
         self.core.create_project('imgproj')

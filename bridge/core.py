@@ -1427,6 +1427,80 @@ class LocalCore:
                 name=f'task-{next_tid[:8]}'
             ).start()
 
+    def _find_adb_binary(self) -> str:
+        found = shutil.which('adb')
+        if found:
+            return found
+        exe = 'adb.exe' if os.name == 'nt' else 'adb'
+        for base in [
+            os.environ.get('ANDROID_HOME', '').strip(),
+            os.environ.get('ANDROID_SDK_ROOT', '').strip(),
+            str(Path.home() / 'Android' / 'Sdk'),
+            str(Path.home() / 'AppData' / 'Local' / 'Android' / 'Sdk'),
+        ]:
+            if base:
+                cand = Path(base) / 'platform-tools' / exe
+                if cand.is_file():
+                    return str(cand)
+        return ''
+
+    def server_ops_adb_devices(self) -> dict[str, Any]:
+        adb = self._find_adb_binary()
+        if not adb:
+            return {'adb_available': False, 'adb_path': '', 'devices': []}
+        devices: list[dict[str, str]] = []
+        try:
+            res = subprocess.run([adb, 'devices', '-l'], capture_output=True, text=True, timeout=6)
+            for raw in (res.stdout or '').splitlines():
+                line = raw.strip()
+                if not line or line.startswith('List of devices') or line.startswith('*'):
+                    continue
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                serial, st = parts[0], parts[1]
+                meta: dict[str, str] = {'serial': serial, 'state': st, 'model': '', 'device': '', 'product': ''}
+                for kv in parts[2:]:
+                    if ':' in kv:
+                        k, v = kv.split(':', 1)
+                        if k in meta:
+                            meta[k] = v
+                devices.append(meta)
+        except Exception as e:
+            return {'adb_available': True, 'adb_path': adb, 'devices': [], 'error': str(e)}
+        return {'adb_available': True, 'adb_path': adb, 'devices': devices}
+
+    def server_ops_adb_connect(self, target: str) -> dict[str, Any]:
+        adb = self._find_adb_binary()
+        if not adb:
+            raise BridgeError('adb binary not found on server (install Android SDK first)', 400)
+        t = (target or '').strip()
+        if not t or not re.fullmatch(r'[a-zA-Z0-9._:\-]+', t):
+            raise BridgeError('Invalid ADB target (expected host:port)')
+        res = subprocess.run([adb, 'connect', t], capture_output=True, text=True, timeout=12)
+        out = REDACTION.sub('[REDACTED]', ((res.stdout or '') + '\n' + (res.stderr or '')).strip())
+        info = self.server_ops_adb_devices()
+        info['ok'] = res.returncode == 0 and 'cannot' not in out.lower() and 'failed' not in out.lower()
+        info['output'] = out
+        return info
+
+    def server_ops_adb_install(self, project: str, apk_path: str, serial: str = '') -> dict[str, Any]:
+        adb = self._find_adb_binary()
+        if not adb:
+            raise BridgeError('adb binary not found on server (install Android SDK first)', 400)
+        apk = self._file(project, apk_path)
+        if not apk.is_file() or apk.suffix.lower() != '.apk':
+            raise BridgeError('Valid .apk file not found in project', 404)
+        s = (serial or '').strip()
+        if s and not re.fullmatch(r'[a-zA-Z0-9._:\-]+', s):
+            raise BridgeError('Invalid device serial')
+        cmd = [adb] + (['-s', s] if s else []) + ['install', '-r', str(apk)]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        out = REDACTION.sub('[REDACTED]', ((res.stdout or '') + '\n' + (res.stderr or '')).strip())
+        if res.returncode != 0:
+            raise BridgeError(f'ADB install failed: {out}', 500)
+        return {'ok': True, 'output': out, 'apk_path': apk_path, 'serial': s}
+
     def _find_agy_binary(self) -> str:
         found = shutil.which('agy')
         if found:
@@ -1502,6 +1576,7 @@ class LocalCore:
             git_ver = subprocess.run([git_cmd, '--version'], capture_output=True, text=True, timeout=4).stdout.strip()
         except Exception:
             pass
+        adb_info = self.server_ops_adb_devices()
         return {
             'repo_dir': str(repo_dir),
             'branch': branch,
@@ -1514,6 +1589,8 @@ class LocalCore:
             'toolchain_job': job,
             'clis': clis,
             'cli_job': cjob,
+            'adb_available': adb_info['adb_available'],
+            'adb_devices': adb_info['devices'],
         }
 
     def server_ops_pull(self) -> dict[str, Any]:

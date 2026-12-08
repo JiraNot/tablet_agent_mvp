@@ -294,6 +294,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,self.core.server_auth_status())
         if seg==['v1','server','ops'] and method=='GET':
             return self.reply(200,self.core.server_ops_status())
+        if seg==['v1','server','ops','adb'] and method=='GET':
+            return self.reply(200,self.core.server_ops_adb_devices())
+        if seg==['v1','server','ops','adb','connect'] and method=='POST':
+            obj=self._body()
+            return self.reply(200,self.core.server_ops_adb_connect(str(obj.get('target',''))))
+        if seg==['v1','server','ops','adb','install'] and method=='POST':
+            obj=self._body()
+            return self.reply(200,self.core.server_ops_adb_install(str(obj.get('project','')),str(obj.get('apk_path','')),str(obj.get('serial',''))))
         if len(seg)==4 and seg[:3]==['v1','server','ops'] and method=='POST':
             if seg[3]=='pull':
                 return self.reply(200,self.core.server_ops_pull())

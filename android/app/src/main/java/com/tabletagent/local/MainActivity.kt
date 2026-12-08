@@ -3280,6 +3280,14 @@ private fun SettingsScreen(
                                         listOf("codex", "claude", "agy", "cline", "router")
                                             .joinToString(" · ") { k -> "$k ${if (clisObj.optBoolean(k)) "✓" else "✗"}" }
                                     } else ""
+                                    val adbArr = opsData?.optJSONArray("adb_devices")
+                                    val adbSummary = if (adbArr != null && adbArr.length() > 0) {
+                                        (0 until adbArr.length()).joinToString(", ") { i ->
+                                            val d = adbArr.getJSONObject(i)
+                                            val lbl = d.optString("model").ifBlank { d.optString("serial") }
+                                            "$lbl (${d.optString("state")})"
+                                        }
+                                    } else if (opsData?.optBoolean("adb_available") == true) "0 devices" else "adb not found"
                                     Text(
                                         "Repo: $repoDir ($branch @ $sha) · Service: $svc",
                                         style = MaterialTheme.typography.labelSmall,
@@ -3292,6 +3300,11 @@ private fun SettingsScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
+                                    Text(
+                                        "ADB Devices: $adbSummary",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

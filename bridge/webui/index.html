@@ -621,6 +621,18 @@
         </div>
       </div>
       <div class="card">
+        <div class="pane-head" style="padding:0;border:0;">
+          <h3>Connected Android Devices (ADB)</h3>
+          <button type="button" class="chip-btn" id="btnAdbRefresh">↻ Scan Devices</button>
+        </div>
+        <div class="diag-cards-grid" id="opsAdbCards"><p class="muted">Checking ADB…</p></div>
+        <div class="row-actions" style="margin-top:4px;">
+          <input type="text" id="adbConnectInput" placeholder="Wireless ADB IP:Port (e.g. 192.168.1.106:5555)" style="flex:1;">
+          <button type="button" class="chip-btn" id="btnAdbConnect">Connect Wi-Fi ADB</button>
+        </div>
+        <div id="opsApkList" class="stack-list" style="margin-top:4px;"></div>
+      </div>
+      <div class="card">
         <h3>AI CLIs &amp; Router API (No sudo · ~/.npm-global)</h3>
         <p class="muted" id="opsClisStatus">Checking installed CLIs…</p>
         <div class="row-actions">
