@@ -110,14 +110,15 @@ fun TabletAgentApp() {
     val scope = rememberCoroutineScope()
     var token by remember { mutableStateOf(SecureDeviceToken.get(context)) }
     var remoteConfig by remember { mutableStateOf(SecureRemoteBridge.load(context)) }
+    val activeToken = remember(token, remoteConfig) { remoteConfig.remoteToken.ifBlank { token } }
     val bridgePort = 8765
-    val api = remember(token, remoteConfig) {
+    val api = remember(activeToken, remoteConfig) {
         val headers = buildMap {
             if (remoteConfig.cfClientId.isNotBlank()) put("CF-Access-Client-Id", remoteConfig.cfClientId)
             if (remoteConfig.cfClientSecret.isNotBlank()) put("CF-Access-Client-Secret", remoteConfig.cfClientSecret)
         }
         LocalApi(
-            deviceToken = remoteConfig.remoteToken.ifBlank { token },
+            deviceToken = activeToken,
             port = bridgePort,
             baseUrl = remoteConfig.remoteUrl.takeIf { it.isNotBlank() },
             extraHeaders = headers
@@ -278,7 +279,7 @@ fun TabletAgentApp() {
 
     val sendPromptHandler: (String) -> Unit = { textToSend ->
         val cleanText = textToSend.trim()
-        if (cleanText.isNotBlank() && online && token.isNotBlank() && selectedProject.isNotBlank()) {
+        if (cleanText.isNotBlank() && online && activeToken.isNotBlank() && selectedProject.isNotBlank()) {
             scope.launch {
                 try {
                     val continueTid = if (isNewChatMode) "" else selectedTask
@@ -302,7 +303,7 @@ fun TabletAgentApp() {
     }
 
     val proceedPlanHandler: () -> Unit = {
-        if (online && token.isNotBlank() && selectedProject.isNotBlank() && selectedTask.isNotBlank()) {
+        if (online && activeToken.isNotBlank() && selectedProject.isNotBlank() && selectedTask.isNotBlank()) {
             mode = "build"
             val execPrompt = "Proceed with the approved plan and implement all steps."
             scope.launch {
@@ -333,7 +334,7 @@ fun TabletAgentApp() {
             ?.ifBlank { null }
             ?: tasks.firstOrNull { it.optString("id") == selectedTask }?.optString("prompt", "")
             ?: ""
-        if (lastPrompt.isNotBlank() && online && token.isNotBlank() && selectedProject.isNotBlank()) {
+        if (lastPrompt.isNotBlank() && online && activeToken.isNotBlank() && selectedProject.isNotBlank()) {
             scope.launch {
                 try {
                     val continueTid = if (isNewChatMode) "" else selectedTask
@@ -376,7 +377,7 @@ fun TabletAgentApp() {
     val activeRunningTasks = remember { mutableSetOf<String>() }
     val notifiedCompletedTasks = remember { mutableSetOf<String>() }
     val notifiedApprovalIds = remember { mutableSetOf<String>() }
-    LaunchedEffect(token, bridgePort, selectedProject, selectedTask) {
+    LaunchedEffect(activeToken, remoteConfig, selectedProject, selectedTask) {
         pollTick = 0
         lastTasksRaw = ""
         lastApprovalsRaw = ""
@@ -386,7 +387,7 @@ fun TabletAgentApp() {
             if (online != isOnline) online = isOnline
             val rt = healthObj?.optString("runtime", "") ?: ""
             if (bridgeRuntime != rt) bridgeRuntime = rt
-            if (isOnline && token.isNotBlank()) {
+            if (isOnline && activeToken.isNotBlank()) {
                 try {
                     if (availableAgents.isEmpty() || pollTick % 10 == 0) {
                         runCatching {
@@ -521,14 +522,14 @@ fun TabletAgentApp() {
         }
     }
     LaunchedEffect(tab, selectedProject, fileDir) {
-        if (tab == 3 && token.isNotBlank() && selectedProject.isNotBlank()) {
+        if (tab == 3 && activeToken.isNotBlank() && selectedProject.isNotBlank()) {
             runCatching { api.files(selectedProject, fileDir).objects() }
                 .onSuccess { files = it }
                 .onFailure { notify(it) }
         }
     }
     LaunchedEffect(online, token, bridgePort, keySummary.coolifyConfigured) {
-        if (online && token.isNotBlank() && keySummary.coolifyConfigured) {
+        if (online && activeToken.isNotBlank() && keySummary.coolifyConfigured) {
             val cUrl = SecureSecrets.getKey(context, SecureSecrets.KEY_COOLIFY_URL)
             val cTok = SecureSecrets.getKey(context, SecureSecrets.KEY_COOLIFY_TOKEN)
             if (cUrl.isNotBlank() && cTok.isNotBlank()) {
@@ -672,7 +673,7 @@ fun TabletAgentApp() {
                                 onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
                                 events = events, approvals = approvals,
                                 liveStream = liveStream,
-                                canRun = online && token.isNotBlank() && selectedProject.isNotBlank(),
+                                canRun = online && activeToken.isNotBlank() && selectedProject.isNotBlank(),
                                 onSend = {
                                     scope.launch {
                                         try {
@@ -748,7 +749,7 @@ fun TabletAgentApp() {
                                             onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
                                             events = events, approvals = approvals,
                                             liveStream = liveStream,
-                                            canRun = online && token.isNotBlank() && selectedProject.isNotBlank(),
+                                            canRun = online && activeToken.isNotBlank() && selectedProject.isNotBlank(),
                                             onSend = {
                                                 scope.launch {
                                                     try {
@@ -943,8 +944,12 @@ fun TabletAgentApp() {
                     remoteConfig = remoteConfig,
                     onSaveRemoteConfig = { updated ->
                         SecureRemoteBridge.save(context, updated)
+                        if (updated.remoteToken.isNotBlank()) {
+                            SecureDeviceToken.save(context, updated.remoteToken)
+                            token = updated.remoteToken
+                        }
                         remoteConfig = updated
-                        error = if (updated.enabled) "Switched to Remote Server: ${updated.remoteUrl}" else "Switched back to Local Embedded PRoot"
+                        error = if (updated.remoteUrl.isNotBlank()) "Connected config saved: ${updated.remoteUrl}" else "Cleared Remote Server URL"
                     },
                     notify = notify
                 )
