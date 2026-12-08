@@ -450,19 +450,19 @@
         <div class="card">
           <h3>Webhook Notifications (ntfy / Discord / Telegram)</h3>
           <p class="muted" id="webhookStatusText">Not configured</p>
-          <input id="webhookUrlInput" type="url" placeholder="https://ntfy.sh/my-omnidev-topic or Discord/Telegram webhook">
           <div class="row-actions">
-            <button type="button" class="primary-btn small" id="btnSaveWebhook">Save Webhook</button>
-            <button type="button" class="chip-btn" id="btnTestWebhook">Test Notification</button>
+            <input id="webhookUrlInput" type="url" placeholder="https://ntfy.sh/my-omnidev-topic or Discord/Telegram webhook" style="flex:1;">
+            <button type="button" class="primary-btn small" id="btnSaveWebhook">Save</button>
+            <button type="button" class="chip-btn" id="btnTestWebhook">Test</button>
           </div>
         </div>
         <div class="card">
           <h3>Available CLI Agents</h3>
-          <pre class="mono-box" id="settingsAgentsBox">Loading…</pre>
+          <div class="diag-cards-grid" id="settingsAgentsCards"><p class="muted">Loading…</p></div>
         </div>
         <div class="card">
           <h3>Offline SLM (llama.cpp)</h3>
-          <pre class="mono-box" id="settingsSlmBox">Loading…</pre>
+          <div class="diag-cards-grid" id="settingsSlmCard"><p class="muted">Loading…</p></div>
         </div>
       </div>
 
@@ -471,13 +471,14 @@
         <div class="card">
           <div class="pane-head" style="padding:0;border:0;">
             <h3>CLI &amp; GitHub Auth Status</h3>
-            <button type="button" class="chip-btn" id="btnRefreshAuthStatus">Refresh</button>
+            <button type="button" class="chip-btn" id="btnRefreshAuthStatus">↻ Refresh</button>
           </div>
-          <pre class="mono-box" id="settingsAuthStatusBox">Loading…</pre>
+          <div class="diag-cards-grid" id="settingsAuthCards"><p class="muted">Loading…</p></div>
         </div>
         <form id="secretsForm" class="card stack-form">
           <h3>Server-Side API Keys &amp; Integrations</h3>
           <p class="muted">Stored on the bridge server (0600 permissions) and masked on read. Leave a secret field blank to keep its existing value.</p>
+          <div class="secrets-section-label">AI Provider Keys</div>
           <div class="secrets-grid">
             <label>OpenAI API Key <span class="badge-pill" id="badgeOpenaiKey">Not set</span>
               <input type="password" id="secretOpenaiKey" placeholder="sk-... (leave blank to keep)" autocomplete="off">
@@ -488,7 +489,10 @@
             <label>Gemini API Key <span class="badge-pill" id="badgeGeminiKey">Not set</span>
               <input type="password" id="secretGeminiKey" placeholder="AIza... (leave blank to keep)" autocomplete="off">
             </label>
-            <label>GitHub Personal Access Token <span class="badge-pill" id="badgeGithubToken">Not set</span>
+          </div>
+          <div class="secrets-section-label">GitHub &amp; Git Identity</div>
+          <div class="secrets-grid">
+            <label>GitHub Token <span class="badge-pill" id="badgeGithubToken">Not set</span>
               <input type="password" id="secretGithubToken" placeholder="ghp_... / github_pat_..." autocomplete="off">
             </label>
             <label>Git Author Name
@@ -497,6 +501,9 @@
             <label>Git Author Email
               <input type="email" id="secretGithubEmail" placeholder="you@example.com">
             </label>
+          </div>
+          <div class="secrets-section-label">Coolify Deployment</div>
+          <div class="secrets-grid">
             <label>Coolify Base URL
               <input type="url" id="secretCoolifyUrl" placeholder="https://coolify.example.com">
             </label>
@@ -504,8 +511,8 @@
               <input type="password" id="secretCoolifyToken" placeholder="Coolify Bearer Token" autocomplete="off">
             </label>
           </div>
-          <div class="row-actions">
-            <button type="submit" class="primary-btn small" id="btnSaveSecrets">Save Credentials</button>
+          <div class="row-actions" style="justify-content:flex-end;">
+            <button type="submit" class="primary-btn small" id="btnSaveSecrets">Save All Credentials</button>
           </div>
         </form>
       </div>

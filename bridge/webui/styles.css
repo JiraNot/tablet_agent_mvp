@@ -1311,3 +1311,53 @@ dialog::backdrop {
   font-size: 0.82rem;
   padding: 12px;
 }
+
+/* Guarantee [hidden] always hides even on flex/grid containers */
+[hidden] {
+  display: none !important;
+}
+
+dialog.wide-dialog {
+  inline-size: min(800px, 94dvw);
+}
+
+.toast {
+  cursor: pointer;
+  max-inline-size: min(460px, 90dvw);
+}
+
+.diag-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+.diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 0.8rem;
+}
+.diag-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-weight: 600;
+}
+.diag-card-sub {
+  color: var(--muted);
+  font-size: 0.75rem;
+  word-break: break-word;
+}
+.secrets-section-label {
+  font-size: 0.76rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-top: 6px;
+}

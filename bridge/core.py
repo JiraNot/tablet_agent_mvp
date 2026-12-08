@@ -1676,6 +1676,24 @@ class LocalCore:
                         bf.write('\nexport PATH="$HOME/.npm-global/bin:$PATH"\n')
 
                 for key in targets:
+                    if key == 'agy':
+                        found = shutil.which('agy')
+                        if not found:
+                            candidates = [
+                                Path.home() / '.local' / 'bin' / 'agy',
+                                Path('/usr/local/bin/agy'),
+                            ]
+                            candidates.extend(Path('/mnt/c/Users').glob('*/AppData/Local/Programs/Antigravity/bin/agy'))
+                            for c in candidates:
+                                if c.is_file():
+                                    found = str(c)
+                                    break
+                        if found:
+                            _append(f'==> agy CLI found at: {found}')
+                        else:
+                            _append('==> agy CLI is bundled with Antigravity IDE (https://antigravity.google) — not an npm package.')
+                            _append('    Install Antigravity IDE or symlink its bin/agy into ~/.local/bin/agy.')
+                        continue
                     pkg = pkg_map[key]
                     _append(f'==> npm install -g {pkg}')
                     proc = subprocess.Popen(

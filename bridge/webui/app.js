@@ -25,10 +25,12 @@ document.documentElement.dataset.theme = state.theme;
 
 function showToast(msg) {
   const el = $('toast');
-  el.textContent = msg;
+  if (!el) return;
+  el.textContent = `${msg}  ✕`;
   el.hidden = false;
+  el.onclick = () => { el.hidden = true; clearTimeout(showToast._t); };
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => { el.hidden = true; }, 3200);
+  showToast._t = setTimeout(() => { el.hidden = true; }, 3500);
 }
 
 async function safeRun(fn) {
@@ -1965,9 +1967,62 @@ function applySecretsSummary(sec) {
   $('secretCoolifyUrl').value = sec?.coolify_url || '';
 }
 
+function makeDiagCard(title, badgeText, isOk, subtitle) {
+  const card = document.createElement('div');
+  card.className = 'diag-card';
+  const head = document.createElement('div');
+  head.className = 'diag-card-head';
+  const t = document.createElement('span');
+  t.textContent = title;
+  const b = document.createElement('span');
+  b.className = `badge-pill${isOk ? ' is-set' : ''}`;
+  b.textContent = badgeText;
+  head.append(t, b);
+  const sub = document.createElement('div');
+  sub.className = 'diag-card-sub';
+  sub.textContent = subtitle || '—';
+  card.append(head, sub);
+  return card;
+}
+
+function renderSettingsDiagnostics(agentsList, slm, auth) {
+  const agBox = $('settingsAgentsCards');
+  if (agBox) {
+    agBox.textContent = '';
+    if (!agentsList || !agentsList.length) {
+      agBox.innerHTML = '<p class="muted">No agents reported.</p>';
+    } else {
+      for (const a of agentsList) {
+        const name = a.label || a.name || a.id || 'agent';
+        const ok = Boolean(a.available);
+        const sub = ok ? `Binary: ${a.binary || a.name || 'ready'}` : 'Not installed on server (install via ⚡ Server Ops)';
+        agBox.appendChild(makeDiagCard(name, ok ? 'Ready' : 'Missing', ok, sub));
+      }
+    }
+  }
+  const slmBox = $('settingsSlmCard');
+  if (slmBox && slm) {
+    slmBox.textContent = '';
+    const running = Boolean(slm.running || slm.available);
+    const model = slm.model || slm.model_name || 'Not loaded';
+    const sub = slm.url ? `${slm.url} · ${model}` : model;
+    slmBox.appendChild(makeDiagCard('llama.cpp Server', running ? 'Online' : 'Offline', running, sub));
+  }
+  const authBox = $('settingsAuthCards');
+  if (authBox && auth) {
+    authBox.textContent = '';
+    for (const key of ['codex', 'claude', 'agy', 'github']) {
+      const info = auth[key] || {};
+      const ok = Boolean(info.signed_in);
+      const label = info.label || key.toUpperCase();
+      authBox.appendChild(makeDiagCard(label, ok ? 'Signed In' : 'Not Signed In', ok, info.detail || ''));
+    }
+  }
+}
+
 async function refreshAuthStatus() {
   const res = await api('GET', '/v1/server/auth-status');
-  $('settingsAuthStatusBox').textContent = JSON.stringify(res, null, 2);
+  renderSettingsDiagnostics(null, null, res);
 }
 
 $('btnSettings').addEventListener('click', () => safeRun(async () => {
@@ -1983,10 +2038,8 @@ $('btnSettings').addEventListener('click', () => safeRun(async () => {
   $('webhookStatusText').textContent = st.notify_webhook_configured
     ? `Configured (${st.notify_webhook_hint || 'active'})`
     : 'Not configured';
-  $('settingsAgentsBox').textContent = JSON.stringify(ag.agents || [], null, 2);
-  $('settingsSlmBox').textContent = JSON.stringify(slm, null, 2);
+  renderSettingsDiagnostics(ag.agents || [], slm, auth);
   if (sec) applySecretsSummary(sec);
-  if (auth) $('settingsAuthStatusBox').textContent = JSON.stringify(auth, null, 2);
   if (state.selectedProject) {
     const instr = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/instructions`).catch(() => null);
     $('settingsInstructionsEditor').value = instr?.content || '';

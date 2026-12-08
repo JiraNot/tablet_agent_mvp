@@ -693,6 +693,10 @@ fun TabletAgentApp() {
                     )
                     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
                         if (error.isNotBlank()) {
+                            LaunchedEffect(error) {
+                                kotlinx.coroutines.delay(4500)
+                                error = ""
+                            }
                             Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small) {
                                 Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Text(error, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
