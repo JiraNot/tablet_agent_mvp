@@ -801,27 +801,42 @@ $('composerForm').addEventListener('submit', async (e) => {
   }
 });
 
-$('fileAttachInput').addEventListener('change', async (e) => {
+async function uploadAttachmentFile(file) {
   if (!state.selectedProject) return showToast('Select a project first');
+  const b64 = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+  const ext = (file.type && file.type.split('/')[1]) ? file.type.split('/')[1].replace(/[^a-z0-9]/gi, '') : 'png';
+  const fname = file.name && file.name !== 'image.png' ? file.name : `paste_${Date.now()}.${ext || 'png'}`;
+  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/attachments`, {
+    filename: fname,
+    data_b64: b64,
+  });
+  state.pendingAttachments.push(res.path);
+  renderAttachments();
+}
+
+$('fileAttachInput').addEventListener('change', async (e) => {
   for (const file of e.target.files || []) {
-    const b64 = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-    try {
-      const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/attachments`, {
-        filename: file.name,
-        data_b64: b64,
-      });
-      state.pendingAttachments.push(res.path);
-      renderAttachments();
-    } catch (err) {
-      showToast(err.message);
-    }
+    await safeRun(() => uploadAttachmentFile(file));
   }
   e.target.value = '';
+});
+
+$('promptInput').addEventListener('paste', (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const files = items.filter((it) => it.kind === 'file').map((it) => it.getAsFile()).filter(Boolean);
+  if (!files.length) return;
+  e.preventDefault();
+  safeRun(async () => {
+    for (const f of files) {
+      await uploadAttachmentFile(f);
+    }
+    showToast(`Attached ${files.length} pasted file(s)`);
+  });
 });
 
 function renderAttachments() {
@@ -941,16 +956,17 @@ async function loadFiles(dir = '.') {
   const ul = $('fileList');
   ul.textContent = '';
   for (const f of res.files || []) {
+    const isDir = Boolean(f.directory ?? f.is_dir);
     const li = document.createElement('li');
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'nav-item';
-    btn.textContent = f.is_dir ? `📁 ${f.name}/` : `📄 ${f.name}`;
-    btn.addEventListener('click', async () => {
+    btn.textContent = isDir ? `📁 ${f.name}/` : `📄 ${f.name}`;
+    btn.addEventListener('click', () => safeRun(async () => {
       const next = dir === '.' ? f.name : `${dir}/${f.name}`;
-      if (f.is_dir) await loadFiles(next);
+      if (isDir) await loadFiles(next);
       else await openFile(next);
-    });
+    }));
     li.appendChild(btn);
     ul.appendChild(li);
   }
