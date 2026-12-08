@@ -1332,9 +1332,10 @@ class LocalCore:
             except Exception:
                 pass
         java_ver = ''
-        if shutil.which('java'):
+        java_bin = shutil.which('java') or (str(Path.home() / 'Android' / 'jdk-17' / 'bin' / 'java') if (Path.home() / 'Android' / 'jdk-17' / 'bin' / 'java').is_file() else '')
+        if java_bin:
             try:
-                jr = subprocess.run(['java', '-version'], capture_output=True, text=True, timeout=5)
+                jr = subprocess.run([java_bin, '-version'], capture_output=True, text=True, timeout=5)
                 java_ver = ((jr.stderr or '') + (jr.stdout or '')).strip().splitlines()[0]
             except Exception:
                 pass
@@ -1397,37 +1398,99 @@ class LocalCore:
         def _worker():
             ok = False
             try:
-                sdk_root = Path.home() / 'Android' / 'Sdk'
+                import platform
+                import tarfile
+                import urllib.request
+                import zipfile
+
+                android_dir = Path.home() / 'Android'
+                jdk_dir = android_dir / 'jdk-17'
+                sdk_root = android_dir / 'Sdk'
+                android_dir.mkdir(parents=True, exist_ok=True)
                 sdk_root.mkdir(parents=True, exist_ok=True)
+
+                # 1. Ensure JDK 17 (use system java 17 or download portable Eclipse Temurin 17 without sudo)
+                has_sys_java17 = False
+                if shutil.which('java'):
+                    jr = subprocess.run(['java', '-version'], capture_output=True, text=True, timeout=5)
+                    if '17.' in ((jr.stderr or '') + (jr.stdout or '')):
+                        has_sys_java17 = True
+
+                if not has_sys_java17 and not (jdk_dir / 'bin' / 'java').is_file():
+                    arch = 'aarch64' if platform.machine().lower() in ('aarch64', 'arm64') else 'x64'
+                    jdk_url = f'https://api.adoptium.net/v3/binary/latest/17/ga/linux/{arch}/jdk/hotspot/normal/eclipse'
+                    _append_log(f'Downloading Eclipse Temurin JDK 17 ({arch}) without sudo...')
+                    jdk_tgz = android_dir / 'temurin17.tar.gz'
+                    req = urllib.request.Request(jdk_url, headers={'User-Agent': 'OmniDev-Bridge/1.0'})
+                    with urllib.request.urlopen(req, timeout=180) as resp, open(jdk_tgz, 'wb') as out_f:
+                        shutil.copyfileobj(resp, out_f)
+                    _append_log('Extracting JDK 17 into ~/Android/jdk-17...')
+                    tmp_jdk = android_dir / '_jdk_tmp'
+                    shutil.rmtree(tmp_jdk, ignore_errors=True)
+                    with tarfile.open(jdk_tgz, 'r:gz') as tf:
+                        tf.extractall(tmp_jdk)
+                    extracted = next((p for p in tmp_jdk.iterdir() if p.is_dir()), None)
+                    if not extracted:
+                        raise RuntimeError('Failed to extract JDK 17 archive')
+                    shutil.rmtree(jdk_dir, ignore_errors=True)
+                    extracted.rename(jdk_dir)
+                    shutil.rmtree(tmp_jdk, ignore_errors=True)
+                    jdk_tgz.unlink(missing_ok=True)
+
+                if (jdk_dir / 'bin' / 'java').is_file():
+                    os.environ['JAVA_HOME'] = str(jdk_dir)
+                    os.environ['PATH'] = f"{jdk_dir / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"
+
+                # 2. Ensure Android Command-line Tools (using Python zipfile, no unzip/wget needed)
+                sdkmgr = sdk_root / 'cmdline-tools' / 'latest' / 'bin' / 'sdkmanager'
+                if not sdkmgr.is_file():
+                    clt_url = 'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip'
+                    _append_log('Downloading Android Command-line Tools...')
+                    clt_zip = android_dir / 'clt.zip'
+                    with urllib.request.urlopen(clt_url, timeout=180) as resp, open(clt_zip, 'wb') as out_f:
+                        shutil.copyfileobj(resp, out_f)
+                    tmp_clt = android_dir / '_clt_tmp'
+                    shutil.rmtree(tmp_clt, ignore_errors=True)
+                    with zipfile.ZipFile(clt_zip, 'r') as zf:
+                        zf.extractall(tmp_clt)
+                    latest_dir = sdk_root / 'cmdline-tools' / 'latest'
+                    shutil.rmtree(latest_dir, ignore_errors=True)
+                    latest_dir.parent.mkdir(parents=True, exist_ok=True)
+                    (tmp_clt / 'cmdline-tools').rename(latest_dir)
+                    for bin_file in (latest_dir / 'bin').glob('*'):
+                        bin_file.chmod(0o755)
+                    shutil.rmtree(tmp_clt, ignore_errors=True)
+                    clt_zip.unlink(missing_ok=True)
+
                 os.environ['ANDROID_HOME'] = str(sdk_root)
                 os.environ['ANDROID_SDK_ROOT'] = str(sdk_root)
-                setup_cmd = (
-                    'set -e; '
-                    'if ! command -v java >/dev/null 2>&1 || ! java -version 2>&1 | grep -q "17"; then '
-                    '  if sudo -n true 2>/dev/null; then '
-                    '    sudo apt-get update -y && sudo apt-get install -y openjdk-17-jdk unzip wget; '
-                    '  else echo "ERROR: openjdk-17-jdk missing and sudo requires password. Run: sudo apt-get install -y openjdk-17-jdk unzip wget" >&2; exit 1; fi; '
-                    'fi; '
-                    'SDK="$HOME/Android/Sdk"; '
-                    'if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then '
-                    '  mkdir -p "$SDK/cmdline-tools" /tmp/android-sdk-dl; '
-                    '  wget -qO /tmp/android-sdk-dl/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip; '
-                    '  unzip -qo /tmp/android-sdk-dl/clt.zip -d /tmp/android-sdk-dl; '
-                    '  rm -rf "$SDK/cmdline-tools/latest" && mv /tmp/android-sdk-dl/cmdline-tools "$SDK/cmdline-tools/latest"; '
-                    '  rm -rf /tmp/android-sdk-dl; '
-                    'fi; '
-                    'export ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK" PATH="$SDK/cmdline-tools/latest/bin:$SDK/platform-tools:$PATH"; '
-                    'yes | sdkmanager --licenses >/dev/null 2>&1 || true; '
-                    'sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"; '
-                    'grep -q "ANDROID_HOME" "$HOME/.bashrc" 2>/dev/null || printf "\\nexport ANDROID_HOME=\\"$HOME/Android/Sdk\\"\\nexport ANDROID_SDK_ROOT=\\"$HOME/Android/Sdk\\"\\nexport PATH=\\"\\$ANDROID_HOME/cmdline-tools/latest/bin:\\$ANDROID_HOME/platform-tools:\\$PATH\\"\\n" >> "$HOME/.bashrc"'
+                env = os.environ.copy()
+                env['PATH'] = f"{sdk_root / 'cmdline-tools' / 'latest' / 'bin'}{os.pathsep}{sdk_root / 'platform-tools'}{os.pathsep}{env.get('PATH', '')}"
+
+                _append_log('Accepting Android SDK licenses & installing platform-tools + API 35...')
+                lic_proc = subprocess.run([str(sdkmgr), '--licenses'], input=('y\n' * 20), env=env, capture_output=True, text=True, timeout=60)
+                if lic_proc.returncode != 0 and lic_proc.stderr:
+                    _append_log(lic_proc.stderr.strip()[:300])
+                proc = subprocess.Popen(
+                    [str(sdkmgr), 'platform-tools', 'platforms;android-35', 'build-tools;35.0.0'],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
                 )
-                proc = subprocess.Popen(['/bin/bash', '-lc', setup_cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 assert proc.stdout is not None
                 for raw_line in proc.stdout:
                     line = raw_line.rstrip()
                     if line:
                         _append_log(line)
                 rc = proc.wait(timeout=600)
+
+                # Persist env vars in ~/.bashrc
+                bashrc = Path.home() / '.bashrc'
+                rc_txt = bashrc.read_text(encoding='utf-8') if bashrc.is_file() else ''
+                if 'ANDROID_HOME' not in rc_txt:
+                    with open(bashrc, 'a', encoding='utf-8') as bf:
+                        if (jdk_dir / 'bin' / 'java').is_file():
+                            bf.write('\nexport JAVA_HOME="$HOME/Android/jdk-17"\nexport PATH="$JAVA_HOME/bin:$PATH"\n')
+                        bf.write('\nexport ANDROID_HOME="$HOME/Android/Sdk"\nexport ANDROID_SDK_ROOT="$HOME/Android/Sdk"\nexport PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"\n')
+
                 ok = (rc == 0)
                 _append_log('Toolchain setup completed successfully!' if ok else f'Toolchain setup exited with code {rc}')
             except Exception as e:

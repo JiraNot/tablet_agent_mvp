@@ -139,17 +139,23 @@ async function bootstrap() {
 function renderAgents() {
   const sel = $('agentSelect');
   sel.textContent = '';
+  let firstAvail = '';
   for (const a of state.agents) {
+    const id = a.name || a.id || '';
+    const label = a.display_name || a.label || id;
+    const avail = Boolean(a.available ?? a.installed);
+    if (!firstAvail && avail) firstAvail = id;
     const opt = document.createElement('option');
-    opt.value = a.id;
-    opt.textContent = a.installed ? a.label : `${a.label} (not installed)`;
+    opt.value = id;
+    opt.textContent = avail ? label : `${label} (not installed)`;
     sel.appendChild(opt);
   }
+  if (firstAvail) sel.value = firstAvail;
   updateModelsForAgent();
 }
 
 function updateModelsForAgent() {
-  const agent = state.agents.find((a) => a.id === $('agentSelect').value);
+  const agent = state.agents.find((a) => (a.name || a.id) === $('agentSelect').value);
   const sel = $('modelSelect');
   sel.textContent = '';
   const def = document.createElement('option');
