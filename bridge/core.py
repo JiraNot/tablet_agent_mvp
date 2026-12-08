@@ -528,6 +528,8 @@ class LocalCore:
         self.task_queues: dict[str, list[dict[str, Any]]] = {}
         self.active_worktrees: dict[str, Path] = {}
         self.live_streams: dict[str, dict[str, Any]] = {}
+        self.toolchain_lock = threading.Lock()
+        self.toolchain_job: dict[str, Any] = {'running': False, 'ok': None, 'logs': []}
         self.coolify_context_cache: dict[str, str] = {}
         self._coolify_runtime_url: str = ''
         self._coolify_runtime_token: str = ''
@@ -1311,6 +1313,133 @@ class LocalCore:
                 daemon=True,
                 name=f'task-{next_tid[:8]}'
             ).start()
+
+    def server_ops_status(self) -> dict[str, Any]:
+        repo_dir = Path(__file__).resolve().parent.parent
+        git_cmd = shutil.which('git') or 'git'
+        branch, head = '', ''
+        if (repo_dir / '.git').exists():
+            try:
+                branch = subprocess.run([git_cmd, 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=repo_dir, capture_output=True, text=True, timeout=5).stdout.strip()
+                head = subprocess.run([git_cmd, 'rev-parse', '--short', 'HEAD'], cwd=repo_dir, capture_output=True, text=True, timeout=5).stdout.strip()
+            except Exception:
+                pass
+        service_state = 'unknown'
+        if shutil.which('systemctl'):
+            try:
+                r = subprocess.run(['systemctl', '--user', 'is-active', 'omnidev-bridge.service'], capture_output=True, text=True, timeout=5)
+                service_state = (r.stdout or r.stderr or 'inactive').strip()
+            except Exception:
+                pass
+        java_ver = ''
+        if shutil.which('java'):
+            try:
+                jr = subprocess.run(['java', '-version'], capture_output=True, text=True, timeout=5)
+                java_ver = ((jr.stderr or '') + (jr.stdout or '')).strip().splitlines()[0]
+            except Exception:
+                pass
+        sdk_candidates = [
+            os.environ.get('ANDROID_HOME', '').strip(),
+            os.environ.get('ANDROID_SDK_ROOT', '').strip(),
+            str(Path.home() / 'Android' / 'Sdk'),
+        ]
+        sdk_dir = next((p for p in sdk_candidates if p and Path(p).is_dir()), '')
+        has_platform_35 = bool(sdk_dir and (Path(sdk_dir) / 'platforms' / 'android-35').is_dir())
+        with self.toolchain_lock:
+            job = dict(self.toolchain_job)
+            job['logs'] = list(self.toolchain_job.get('logs', []))
+        return {
+            'repo_dir': str(repo_dir),
+            'branch': branch,
+            'head': head,
+            'service_state': service_state,
+            'java_version': java_ver,
+            'android_sdk': sdk_dir,
+            'android_platform_35': has_platform_35,
+            'toolchain_job': job,
+        }
+
+    def server_ops_pull(self) -> dict[str, Any]:
+        repo_dir = Path(__file__).resolve().parent.parent
+        git_cmd = shutil.which('git') or 'git'
+        res = subprocess.run([git_cmd, 'pull', '--ff-only'], cwd=repo_dir, capture_output=True, text=True, timeout=45)
+        out = REDACTION.sub('[REDACTED]', (res.stdout or '') + '\n' + (res.stderr or '')).strip()[-3000:]
+        if res.returncode != 0:
+            raise BridgeError(out or 'git pull failed', 400)
+        return {'ok': True, 'output': out}
+
+    def server_ops_restart(self) -> dict[str, Any]:
+        if not shutil.which('systemctl'):
+            raise BridgeError('systemctl not found on this host', 400)
+        def _do_restart():
+            try:
+                subprocess.run(['systemctl', '--user', 'restart', 'omnidev-bridge.service'], timeout=15)
+            except Exception:
+                pass
+        threading.Timer(1.0, _do_restart).start()
+        return {'ok': True, 'message': 'Restarting omnidev-bridge.service in 1s...'}
+
+    def server_ops_install_android_toolchain(self) -> dict[str, Any]:
+        if os.name != 'posix':
+            raise BridgeError('Android toolchain installer is supported on Linux/WSL2 only', 400)
+        with self.toolchain_lock:
+            if self.toolchain_job.get('running'):
+                return {'ok': True, 'already_running': True}
+            self.toolchain_job = {'running': True, 'ok': None, 'logs': ['Starting JDK 17 + Android SDK setup...']}
+
+        def _append_log(line: str):
+            with self.toolchain_lock:
+                logs = self.toolchain_job.setdefault('logs', [])
+                logs.append(REDACTION.sub('[REDACTED]', line))
+                if len(logs) > 120:
+                    del logs[:len(logs) - 120]
+
+        def _worker():
+            ok = False
+            try:
+                sdk_root = Path.home() / 'Android' / 'Sdk'
+                sdk_root.mkdir(parents=True, exist_ok=True)
+                os.environ['ANDROID_HOME'] = str(sdk_root)
+                os.environ['ANDROID_SDK_ROOT'] = str(sdk_root)
+                setup_cmd = (
+                    'set -e; '
+                    'if ! command -v java >/dev/null 2>&1 || ! java -version 2>&1 | grep -q "17"; then '
+                    '  if sudo -n true 2>/dev/null; then '
+                    '    sudo apt-get update -y && sudo apt-get install -y openjdk-17-jdk unzip wget; '
+                    '  else echo "ERROR: openjdk-17-jdk missing and sudo requires password. Run: sudo apt-get install -y openjdk-17-jdk unzip wget" >&2; exit 1; fi; '
+                    'fi; '
+                    'SDK="$HOME/Android/Sdk"; '
+                    'if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then '
+                    '  mkdir -p "$SDK/cmdline-tools" /tmp/android-sdk-dl; '
+                    '  wget -qO /tmp/android-sdk-dl/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip; '
+                    '  unzip -qo /tmp/android-sdk-dl/clt.zip -d /tmp/android-sdk-dl; '
+                    '  rm -rf "$SDK/cmdline-tools/latest" && mv /tmp/android-sdk-dl/cmdline-tools "$SDK/cmdline-tools/latest"; '
+                    '  rm -rf /tmp/android-sdk-dl; '
+                    'fi; '
+                    'export ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK" PATH="$SDK/cmdline-tools/latest/bin:$SDK/platform-tools:$PATH"; '
+                    'yes | sdkmanager --licenses >/dev/null 2>&1 || true; '
+                    'sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"; '
+                    'grep -q "ANDROID_HOME" "$HOME/.bashrc" 2>/dev/null || printf "\\nexport ANDROID_HOME=\\"$HOME/Android/Sdk\\"\\nexport ANDROID_SDK_ROOT=\\"$HOME/Android/Sdk\\"\\nexport PATH=\\"\\$ANDROID_HOME/cmdline-tools/latest/bin:\\$ANDROID_HOME/platform-tools:\\$PATH\\"\\n" >> "$HOME/.bashrc"'
+                )
+                proc = subprocess.Popen(['/bin/bash', '-lc', setup_cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip()
+                    if line:
+                        _append_log(line)
+                rc = proc.wait(timeout=600)
+                ok = (rc == 0)
+                _append_log('Toolchain setup completed successfully!' if ok else f'Toolchain setup exited with code {rc}')
+            except Exception as e:
+                _append_log(f'Error: {e}')
+                ok = False
+            finally:
+                with self.toolchain_lock:
+                    self.toolchain_job['running'] = False
+                    self.toolchain_job['ok'] = ok
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {'ok': True, 'started': True}
 
     def docker_status(self, project: str) -> dict[str, Any]:
         base = self._project(project)

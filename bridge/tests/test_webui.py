@@ -107,6 +107,21 @@ class WebUiTests(unittest.TestCase):
             self.assertEqual(resp.headers.get('Content-Type'), 'application/zip')
             self.assertTrue(resp.read().startswith(b'PK'))
 
+    def test_server_ops_requires_auth_and_reports_status(self):
+        import json
+        with self.assertRaises(HTTPError) as e:
+            urlopen(self.base + '/v1/server/ops', timeout=4)
+        self.assertEqual(e.exception.code, 401)
+
+        req = Request(self.base + '/v1/server/ops', headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(req, timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            ops = json.loads(resp.read())
+            self.assertIn('repo_dir', ops)
+            self.assertIn('java_version', ops)
+            self.assertIn('android_sdk', ops)
+            self.assertIn('toolchain_job', ops)
+
 
 if __name__ == '__main__':
     unittest.main()

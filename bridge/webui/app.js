@@ -986,6 +986,47 @@ $('btnExportZip').addEventListener('click', () => {
   window.open(`/v1/projects/${encodeURIComponent(state.selectedProject)}/export/download`, '_blank', 'noopener');
 });
 
+// Server Ops (Git Pull, Restart Service, JDK 17 + Android SDK)
+let opsTimer = null;
+async function loadServerOps() {
+  clearTimeout(opsTimer);
+  const res = await api('GET', '/v1/server/ops');
+  $('opsRepoStatus').textContent = `Repo: ${res.repo_dir} (${res.branch || '?'} @ ${res.head || '?'}) · Service: ${res.service_state}`;
+  const sdkTxt = res.android_sdk ? `${res.android_sdk}${res.android_platform_35 ? ' (API 35 ready)' : ' (missing API 35)'}` : 'Not installed';
+  $('opsToolchainStatus').textContent = `Java: ${res.java_version || 'Not installed'} · Android SDK: ${sdkTxt}`;
+  const job = res.toolchain_job || {};
+  if (job.logs && job.logs.length) {
+    $('opsLogBox').textContent = job.logs.join('\n');
+  }
+  if (job.running && $('dlgServerOps').open) {
+    opsTimer = setTimeout(() => safeRun(loadServerOps), 2000);
+  }
+}
+$('btnServerOps').addEventListener('click', () => safeRun(async () => {
+  await loadServerOps();
+  $('dlgServerOps').showModal();
+}));
+$('btnOpsRefresh').addEventListener('click', () => safeRun(loadServerOps));
+$('btnOpsPull').addEventListener('click', () => safeRun(async () => {
+  $('opsLogBox').textContent = 'Running git pull --ff-only...';
+  const res = await api('POST', '/v1/server/ops/pull', {});
+  $('opsLogBox').textContent = res.output || 'Already up to date.';
+  await loadServerOps();
+  showToast('Server pulled');
+}));
+$('btnOpsRestart').addEventListener('click', () => safeRun(async () => {
+  if (!confirm('Restart omnidev-bridge.service now?')) return;
+  const res = await api('POST', '/v1/server/ops/restart', {});
+  $('opsLogBox').textContent = res.message || 'Restarting...';
+  showToast('Restarting service…');
+  setTimeout(() => location.reload(), 3500);
+}));
+$('btnOpsInstallToolchain').addEventListener('click', () => safeRun(async () => {
+  await api('POST', '/v1/server/ops/install-android-toolchain', {});
+  showToast('Installing JDK 17 + Android SDK…');
+  await loadServerOps();
+}));
+
 bootstrap();
 
 // Background sync so projects & tasks created from mobile/APK appear automatically in Web UI

@@ -263,6 +263,15 @@ class Handler(BaseHTTPRequestHandler):
             if method=='PUT':return self.reply(200,self.core.update_settings(self._body()))
         if seg==['v1','settings','test-webhook'] and method=='POST':
             return self.reply(200,self.core.test_webhook())
+        if seg==['v1','server','ops'] and method=='GET':
+            return self.reply(200,self.core.server_ops_status())
+        if len(seg)==4 and seg[:3]==['v1','server','ops'] and method=='POST':
+            if seg[3]=='pull':
+                return self.reply(200,self.core.server_ops_pull())
+            if seg[3]=='restart':
+                return self.reply(200,self.core.server_ops_restart())
+            if seg[3]=='install-android-toolchain':
+                return self.reply(200,self.core.server_ops_install_android_toolchain())
         if seg==['v1','tasks']:
             if method=='GET':return self.reply(200,{'tasks':self.core.tasks(q.get('project',[None])[0])})
             if method=='POST':

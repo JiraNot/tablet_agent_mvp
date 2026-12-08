@@ -74,6 +74,7 @@
             <button type="button" class="chip-btn" id="btnSkills">Skills</button>
             <button type="button" class="chip-btn" id="btnMcp">MCP</button>
             <button type="button" class="chip-btn" id="btnExportZip">Export .zip</button>
+            <button type="button" class="chip-btn" id="btnServerOps">⚡ Server Ops</button>
             <button type="button" class="chip-btn" id="btnToken">Token</button>
           </div>
         </nav>
@@ -393,6 +394,33 @@
         <button type="button" class="icon-btn" data-close="dlgMemory" aria-label="Close">✕</button>
       </div>
       <pre class="mono-box" id="memoryBox">Loading…</pre>
+    </div>
+  </dialog>
+
+  <!-- SERVER OPS DIALOG -->
+  <dialog id="dlgServerOps" class="wide-dialog" aria-labelledby="dlgServerOpsTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgServerOpsTitle">Server Ops &amp; Self-Deploy</h1>
+        <button type="button" class="icon-btn" data-close="dlgServerOps" aria-label="Close">✕</button>
+      </div>
+      <div class="card">
+        <h3>Running Bridge Repo &amp; Systemd Service</h3>
+        <p class="muted" id="opsRepoStatus">Loading…</p>
+        <div class="row-actions">
+          <button type="button" class="primary-btn small" id="btnOpsPull">Git Pull Server</button>
+          <button type="button" class="danger-btn small" id="btnOpsRestart">Restart Bridge Service</button>
+          <button type="button" class="chip-btn" id="btnOpsRefresh">Refresh</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Android APK Build Toolchain (JDK 17 + Android SDK 35)</h3>
+        <p class="muted" id="opsToolchainStatus">Loading…</p>
+        <div class="row-actions">
+          <button type="button" class="primary-btn small" id="btnOpsInstallToolchain">Install / Link JDK 17 + Android SDK</button>
+        </div>
+      </div>
+      <pre class="mono-box" id="opsLogBox">Ready.</pre>
     </div>
   </dialog>
 
