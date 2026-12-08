@@ -1427,6 +1427,22 @@ class LocalCore:
                 name=f'task-{next_tid[:8]}'
             ).start()
 
+    def _find_agy_binary(self) -> str:
+        found = shutil.which('agy')
+        if found:
+            return found
+        candidates = [
+            Path.home() / '.local' / 'bin' / 'agy',
+            Path.home() / '.npm-global' / 'bin' / 'agy',
+            Path('/usr/local/bin/agy'),
+        ]
+        if Path('/mnt/c/Users').is_dir():
+            candidates.extend(Path('/mnt/c/Users').glob('*/AppData/Local/Programs/Antigravity/bin/agy'))
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+        return ''
+
     def server_ops_status(self) -> dict[str, Any]:
         repo_dir = Path(__file__).resolve().parent.parent
         git_cmd = shutil.which('git') or 'git'
@@ -1467,6 +1483,8 @@ class LocalCore:
             cjob['logs'] = list(self.cli_job.get('logs', []))
         npm_bin = Path.home() / '.npm-global' / 'bin'
         def _find_cli(cmd_name: str) -> str:
+            if cmd_name == 'agy':
+                return self._find_agy_binary()
             found = shutil.which(cmd_name)
             if found:
                 return found
@@ -1479,12 +1497,18 @@ class LocalCore:
             'cline': bool(_find_cli('cline')),
             'router': bool(_find_cli('ccr')),
         }
+        git_ver = ''
+        try:
+            git_ver = subprocess.run([git_cmd, '--version'], capture_output=True, text=True, timeout=4).stdout.strip()
+        except Exception:
+            pass
         return {
             'repo_dir': str(repo_dir),
             'branch': branch,
             'head': head,
             'service_state': service_state,
             'java_version': java_ver,
+            'git_version': git_ver,
             'android_sdk': sdk_dir,
             'android_platform_35': has_platform_35,
             'toolchain_job': job,
@@ -1684,17 +1708,7 @@ class LocalCore:
 
                 for key in targets:
                     if key == 'agy':
-                        found = shutil.which('agy')
-                        if not found:
-                            candidates = [
-                                Path.home() / '.local' / 'bin' / 'agy',
-                                Path('/usr/local/bin/agy'),
-                            ]
-                            candidates.extend(Path('/mnt/c/Users').glob('*/AppData/Local/Programs/Antigravity/bin/agy'))
-                            for c in candidates:
-                                if c.is_file():
-                                    found = str(c)
-                                    break
+                        found = self._find_agy_binary()
                         if found:
                             _append(f'==> agy CLI found at: {found}')
                         else:

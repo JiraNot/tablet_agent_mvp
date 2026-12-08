@@ -675,6 +675,7 @@ fun ClaudeCodeTopBar(
     onOpenSkills: () -> Unit = {},
     onOpenMcp: () -> Unit = {},
     onOpenSlm: () -> Unit = {},
+    onOpenImageGen: () -> Unit = {},
     apks: List<JSONObject> = emptyList(),
     onInstallApk: (String) -> Unit = {},
     onExportProject: () -> Unit = {},
@@ -953,6 +954,23 @@ fun ClaudeCodeTopBar(
                                 contentDescription = "Offline SLM",
                                 modifier = Modifier.size(14.dp),
                                 tint = Color(0xFF10B981)
+                            )
+                        }
+
+                        // Compact Icon Button for AI Image Generation
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .clickable { onOpenImageGen() }
+                        ) {
+                            Icon(
+                                Icons.Default.Image,
+                                contentDescription = "Generate Image",
+                                modifier = Modifier.size(14.dp),
+                                tint = Color(0xFFEC4899)
                             )
                         }
 

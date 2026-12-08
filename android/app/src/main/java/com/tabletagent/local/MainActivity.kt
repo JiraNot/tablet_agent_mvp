@@ -196,6 +196,7 @@ fun TabletAgentApp() {
     var hermesMemoryData by remember { mutableStateOf<JSONObject?>(null) }
     var showHermesMemoryDialog by remember { mutableStateOf(false) }
     var showGitHubSignInDialog by remember { mutableStateOf(false) }
+    var showImageGenDialog by remember { mutableStateOf(false) }
     var cliSignInDialogTarget by remember { mutableStateOf<String?>(null) }
     var autoOpenedPreviewProject by remember { mutableStateOf("") }
 
@@ -250,8 +251,21 @@ fun TabletAgentApp() {
                 coolifyTokenHint = localSum.coolifyTokenHint.ifBlank { keysObj.optJSONObject("COOLIFY_TOKEN")?.optString("hint", "") ?: "" }
             )
         }
+        runCatching {
+            val ops = api.serverOps()
+            val clis = ops.optJSONObject("clis") ?: JSONObject()
+            val codexReady = clis.optBoolean("codex", false) || availableAgents.any { it.optString("name") == "codex" && it.optBoolean("available") }
+            val agyReady = clis.optBoolean("agy", false) || availableAgents.any { it.optString("name") in listOf("agy", "antigravity") && it.optBoolean("available") }
+            val claudeReady = clis.optBoolean("claude", false) || availableAgents.any { it.optString("name") == "claude" && it.optBoolean("available") }
+            val gitVer = ops.optString("git_version", "").ifBlank { "git" }
+            cliVersions = CliVersions(
+                git = gitVer,
+                codex = if (codexReady) "Installed on server" else null,
+                agy = if (agyReady) "Installed on server" else null,
+                claude = if (claudeReady) "Installed on server" else null
+            )
+        }
     }
-
     LaunchedEffect(online, activeToken, remoteConfig.remoteUrl) {
         if (online && activeToken.isNotBlank()) {
             refreshServerAuthAndSecrets()
@@ -686,6 +700,7 @@ fun TabletAgentApp() {
                         onOpenSkills = { showSkillsDialog = true },
                         onOpenMcp = { showMcpDialog = true },
                         onOpenSlm = { showSlmManagerDialog = true },
+                        onOpenImageGen = { showImageGenDialog = true },
                         apks = detectedApks,
                         onInstallApk = launchInstallApk,
                         onExportProject = doExportProject,
@@ -1029,7 +1044,23 @@ fun TabletAgentApp() {
                         scope.launch {
                             installingCli = cliName
                             runCatching { api.serverOpsInstallCli(cliName.lowercase()) }
-                                .onSuccess { error = "Installing $cliName CLI on server…" }
+                                .onSuccess {
+                                    error = "Installing $cliName CLI on server…"
+                                    var finishedLogs = ""
+                                    for (i in 0 until 40) {
+                                        kotlinx.coroutines.delay(1500)
+                                        val ops = runCatching { api.serverOps() }.getOrNull() ?: continue
+                                        val cjob = ops.optJSONObject("cli_job")
+                                        val running = cjob?.optBoolean("running", false) ?: false
+                                        val logsArr = cjob?.optJSONArray("logs")
+                                        if (logsArr != null && logsArr.length() > 0) {
+                                            finishedLogs = logsArr.optString(logsArr.length() - 1, "")
+                                        }
+                                        if (!running) break
+                                    }
+                                    refreshServerAuthAndSecrets()
+                                    if (finishedLogs.isNotBlank()) error = finishedLogs
+                                }
                                 .onFailure { notify(it) }
                             installingCli = null
                         }
@@ -1296,6 +1327,73 @@ fun TabletAgentApp() {
             dismissButton = { TextButton(onClick = { createDialog = false }, enabled = !isCloning) { Text("Cancel") } }
         )
     }
+    if (showImageGenDialog) {
+        var imgPrompt by remember { mutableStateOf("") }
+        var imgEngine by remember { mutableStateOf("auto") }
+        var genBusy by remember { mutableStateOf(false) }
+        var genStatus by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { if (!genBusy) showImageGenDialog = false },
+            title = { Text("Generate Project Image") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "Generate a PNG asset inside $selectedProject using Codex image_gen or Antigravity agy.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = imgPrompt,
+                        onValueChange = { imgPrompt = it },
+                        label = { Text("Image prompt (e.g. modern SaaS hero illustration)") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("auto", "codex", "agy").forEach { eng ->
+                            FilterChip(
+                                selected = imgEngine == eng,
+                                onClick = { imgEngine = eng },
+                                label = { Text(eng) }
+                            )
+                        }
+                    }
+                    if (genStatus.isNotBlank()) {
+                        Text(genStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !genBusy && selectedProject.isNotBlank() && imgPrompt.isNotBlank(),
+                    onClick = {
+                        genBusy = true
+                        genStatus = "Generating image on server..."
+                        scope.launch {
+                            runCatching { api.generateImage(selectedProject, imgPrompt.trim(), imgEngine) }
+                                .onSuccess { res ->
+                                    val path = res.optString("path", "")
+                                    if (path.isNotBlank()) {
+                                        prompt = if (prompt.isBlank()) "Use generated image [$path]($path)" else "$prompt\nGenerated image: [$path]($path)"
+                                    }
+                                    showImageGenDialog = false
+                                    error = if (path.isNotBlank()) "Image generated: $path" else "Image generated"
+                                }
+                                .onFailure { e -> genStatus = "Error: ${e.message ?: "Failed"}" }
+                            genBusy = false
+                        }
+                    }
+                ) {
+                    Text(if (genBusy) "Generating…" else "Generate")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImageGenDialog = false }, enabled = !genBusy) { Text("Close") }
+            }
+        )
+    }
+
     if (showGitHubSignInDialog) {
         var patInput by remember { mutableStateOf("") }
         var userInput by remember { mutableStateOf(keySummary.githubUser) }
@@ -3174,14 +3272,26 @@ private fun SettingsScreen(
                                 }
                                 if (opsData != null) {
                                     val repoDir = opsData?.optString("repo_dir", "") ?: ""
-                                    val branch = opsData?.optString("git_branch", "") ?: ""
-                                    val sha = opsData?.optString("git_sha", "") ?: ""
-                                    val svc = opsData?.optString("service_status", "") ?: ""
+                                    val branch = opsData?.optString("branch", "") ?: ""
+                                    val sha = opsData?.optString("head", "") ?: ""
+                                    val svc = opsData?.optString("service_state", "") ?: ""
+                                    val clisObj = opsData?.optJSONObject("clis")
+                                    val cliSummary = if (clisObj != null) {
+                                        listOf("codex", "claude", "agy", "cline", "router")
+                                            .joinToString(" · ") { k -> "$k ${if (clisObj.optBoolean(k)) "✓" else "✗"}" }
+                                    } else ""
                                     Text(
                                         "Repo: $repoDir ($branch @ $sha) · Service: $svc",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (cliSummary.isNotBlank()) {
+                                        Text(
+                                            "CLIs: $cliSummary",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
