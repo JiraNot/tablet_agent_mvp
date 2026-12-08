@@ -329,6 +329,7 @@ function startTaskStream(tid) {
     es.close();
     if (state.eventSource === es) state.eventSource = null;
     loadSelectedTask(false).catch(() => {});
+    syncWorkspaceLists().catch(() => {});
   });
   es.onerror = () => {
     es.close();
@@ -765,7 +766,8 @@ async function loadPreview() {
 }
 $('btnPreviewStart').addEventListener('click', () => safeRun(async () => {
   await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/start`, {});
-  setTimeout(() => safeRun(loadPreview), 1200);
+  setTimeout(() => safeRun(loadPreview), 1500);
+  setTimeout(() => safeRun(loadPreview), 3500);
 }));
 $('btnPreviewStop').addEventListener('click', () => safeRun(async () => {
   await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/stop`, {});
