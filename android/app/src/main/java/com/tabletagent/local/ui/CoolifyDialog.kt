@@ -43,7 +43,8 @@ fun CoolifyDialog(
     val scope = rememberCoroutineScope()
     val coolifyUrl = remember { SecureSecrets.getKey(context, SecureSecrets.KEY_COOLIFY_URL) }
     val coolifyToken = remember { SecureSecrets.getKey(context, SecureSecrets.KEY_COOLIFY_TOKEN) }
-    val isConfigured = coolifyUrl.isNotBlank() && coolifyToken.isNotBlank()
+    var serverCoolifyConfigured by remember { mutableStateOf(false) }
+    val isConfigured = (coolifyUrl.isNotBlank() && coolifyToken.isNotBlank()) || serverCoolifyConfigured
 
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
@@ -112,6 +113,19 @@ fun CoolifyDialog(
                 }
                 .onFailure { errorMsg = it.message ?: "Failed to load deployments" }
             loadingLogs = false
+        }
+    }
+
+    LaunchedEffect(selectedProject) {
+        if (!isConfigured) {
+            runCatching { api.serverSecrets() }.onSuccess { sec ->
+                val keys = sec.optJSONObject("keys")
+                val hasTok = keys?.optJSONObject("COOLIFY_TOKEN")?.optBoolean("configured") == true
+                val hasUrl = sec.optString("coolify_url", "").isNotBlank()
+                if (hasTok && hasUrl) {
+                    serverCoolifyConfigured = true
+                }
+            }
         }
     }
 
