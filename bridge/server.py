@@ -283,8 +283,15 @@ class Handler(BaseHTTPRequestHandler):
         if seg==['v1','settings']:
             if method=='GET':return self.reply(200,self.core.get_settings())
             if method=='PUT':return self.reply(200,self.core.update_settings(self._body()))
+        if seg==['v1','settings','secrets']:
+            if method=='GET':return self.reply(200,self.core.get_server_secrets_summary())
+            if method=='PUT':return self.reply(200,self.core.update_server_secrets(self._body()))
         if seg==['v1','settings','test-webhook'] and method=='POST':
             return self.reply(200,self.core.test_webhook())
+        if seg==['v1','github','repos'] and method=='GET':
+            return self.reply(200,self.core.github_user_repos())
+        if seg==['v1','server','auth-status'] and method=='GET':
+            return self.reply(200,self.core.server_auth_status())
         if seg==['v1','server','ops'] and method=='GET':
             return self.reply(200,self.core.server_ops_status())
         if len(seg)==4 and seg[:3]==['v1','server','ops'] and method=='POST':
@@ -465,7 +472,8 @@ class Handler(BaseHTTPRequestHandler):
                 ))
         if len(seg)==3 and seg[0]=='v1' and seg[1]=='coolify' and method=='POST':
             obj=self._body()
-            u, t = str(obj.get('url','')), str(obj.get('token',''))
+            u = str(obj.get('url','')).strip() or self.core._coolify_runtime_url or os.environ.get('COOLIFY_URL','')
+            t = str(obj.get('token','')).strip() or self.core._coolify_runtime_token or os.environ.get('COOLIFY_TOKEN','')
             if seg[2]=='test':
                 return self.reply(200,self.core.coolify_test(u, t))
             if seg[2]=='overview':

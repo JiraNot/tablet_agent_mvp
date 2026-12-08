@@ -66,6 +66,7 @@
             <button type="button" class="tab-btn" data-view="git" role="tab" aria-selected="false">Git</button>
             <button type="button" class="tab-btn" data-view="preview" role="tab" aria-selected="false">Preview</button>
             <button type="button" class="tab-btn" data-view="docker" role="tab" aria-selected="false">Docker</button>
+            <button type="button" class="chip-btn" id="btnSplitView" title="Side-by-side Chat + Preview" aria-pressed="false">◫ Split</button>
           </div>
           <div class="tool-buttons">
             <button type="button" class="chip-btn" id="btnInstructions">AGENTS.md</button>
@@ -140,7 +141,10 @@
                     <span>Worktree</span>
                   </label>
                 </div>
-                <button type="submit" class="send-circle-btn" id="btnSend" aria-label="Send" title="Send">↑</button>
+                <div class="row-actions">
+                  <button type="button" class="icon-btn" id="btnVoicePrompt" title="Voice prompt (Speech-to-Text)" aria-label="Voice prompt">🎤</button>
+                  <button type="submit" class="send-circle-btn" id="btnSend" aria-label="Send" title="Send">↑</button>
+                </div>
               </div>
             </form>
           </div>
@@ -152,7 +156,13 @@
             <div class="pane-side">
               <div class="pane-head">
                 <span id="filesPathLabel">.</span>
-                <button type="button" class="chip-btn" id="btnFilesUp">↑ Up</button>
+                <div class="row-actions">
+                  <button type="button" class="chip-btn" id="btnNewFile" title="Create new file">+ New</button>
+                  <button type="button" class="chip-btn" id="btnFilesUp">↑ Up</button>
+                </div>
+              </div>
+              <div class="file-search-bar">
+                <input type="search" id="fileSearchInput" placeholder="Search files or text…" aria-label="Search files">
               </div>
               <ul class="file-list" id="fileList"></ul>
             </div>
@@ -198,6 +208,9 @@
               <button type="button" class="chip-btn" id="btnGitPull">Pull</button>
               <button type="button" class="chip-btn" id="btnGitPush">Push</button>
               <button type="button" class="chip-btn" id="btnGitAiCommit">AI Commit</button>
+              <button type="button" class="chip-btn" id="btnGitCreatePr">Create PR</button>
+              <button type="button" class="chip-btn" id="btnGitResolveConflicts">Resolve Conflicts</button>
+              <button type="button" class="danger-btn small" id="btnGitDiscardAll">Discard All</button>
               <button type="button" class="danger-btn small" id="btnGitRollback">Rollback</button>
             </div>
           </div>
@@ -207,12 +220,20 @@
           </div>
           <div class="git-grid">
             <div class="card">
-              <h3>Status</h3>
+              <h3>Changed Files &amp; Status</h3>
+              <div id="gitChangedFiles" class="git-changed-list"></div>
               <pre class="mono-box" id="gitStatusBox"></pre>
             </div>
             <div class="card">
-              <h3>Diff</h3>
+              <div class="pane-head" style="padding:0;border:0;">
+                <h3 id="gitDiffTitle">Diff</h3>
+                <button type="button" class="chip-btn" id="btnGitFullDiff" hidden>Full Diff</button>
+              </div>
               <pre class="mono-box" id="gitDiffBox"></pre>
+            </div>
+            <div class="card git-log-card">
+              <h3>Recent Commits</h3>
+              <pre class="mono-box" id="gitLogBox">Loading…</pre>
             </div>
           </div>
         </section>
@@ -222,13 +243,20 @@
           <div class="pane-head">
             <span id="previewUrlLabel">Preview stopped</span>
             <div class="row-actions">
+              <div class="viewport-group" role="group" aria-label="Preview viewport">
+                <button type="button" class="chip-btn active" data-viewport="full">Full</button>
+                <button type="button" class="chip-btn" data-viewport="tablet">Tablet</button>
+                <button type="button" class="chip-btn" data-viewport="mobile">Mobile</button>
+              </div>
               <button type="button" class="primary-btn small" id="btnPreviewStart">Start Dev Server</button>
               <button type="button" class="danger-btn small" id="btnPreviewStop">Stop</button>
               <a class="chip-btn" id="btnPreviewOpen" href="#" target="_blank" rel="noopener" hidden>Open Tab ↗</a>
             </div>
           </div>
           <div class="preview-split">
-            <iframe class="preview-frame" id="previewFrame" title="Live application preview"></iframe>
+            <div class="preview-frame-wrap" id="previewFrameWrap" data-viewport="full">
+              <iframe class="preview-frame" id="previewFrame" title="Live application preview"></iframe>
+            </div>
             <pre class="mono-box preview-logs" id="previewLogs"></pre>
           </div>
         </section>
@@ -275,26 +303,43 @@
   </dialog>
 
   <!-- NEW PROJECT DIALOG -->
-  <dialog id="dlgProject" aria-labelledby="dlgProjectTitle">
-    <form method="dialog" class="modal-box" id="newProjectForm">
-      <h1 id="dlgProjectTitle">New Project</h1>
-      <label for="newProjName">Project Name</label>
-      <input id="newProjName" type="text" required autofocus placeholder="my-app">
-      <label for="newProjGit">Git Clone URL (optional)</label>
-      <input id="newProjGit" type="url" placeholder="https://github.com/user/repo.git">
-      <label for="newProjTemplate">Starter Template (if no Git URL)</label>
-      <select id="newProjTemplate">
-        <option value="">Empty Workspace</option>
-        <option value="react_vite">React + Vite + Tailwind</option>
-        <option value="pwa_notes">Mobile PWA Notes</option>
-        <option value="data_dashboard">Data Dashboard (Chart.js)</option>
-        <option value="fastapi_sqlite">FastAPI + SQLite (Python)</option>
-      </select>
-      <div class="modal-actions">
-        <button type="button" class="ghost-btn" data-close="dlgProject">Cancel</button>
-        <button type="submit" class="primary-btn">Create</button>
+  <dialog id="dlgProject" class="wide-dialog" aria-labelledby="dlgProjectTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgProjectTitle">New Project</h1>
+        <button type="button" class="icon-btn" data-close="dlgProject" aria-label="Close">✕</button>
       </div>
-    </form>
+      <div class="modal-tabs" role="tablist" aria-label="New project source">
+        <button type="button" class="tab-btn active" data-proj-tab="custom" role="tab" aria-selected="true">Template / Clone URL</button>
+        <button type="button" class="tab-btn" data-proj-tab="github" role="tab" aria-selected="false">Your GitHub Repos</button>
+      </div>
+      <form method="dialog" class="stack-form" id="newProjectForm">
+        <label for="newProjName">Project Name</label>
+        <input id="newProjName" type="text" required autofocus placeholder="my-app">
+        <label for="newProjGit">Git Clone URL (optional)</label>
+        <input id="newProjGit" type="url" placeholder="https://github.com/user/repo.git">
+        <label for="newProjTemplate">Starter Template (if no Git URL)</label>
+        <select id="newProjTemplate">
+          <option value="">Empty Workspace</option>
+          <option value="react_vite">React + Vite + Tailwind</option>
+          <option value="pwa_notes">Mobile PWA Notes</option>
+          <option value="data_dashboard">Data Dashboard (Chart.js)</option>
+          <option value="fastapi_sqlite">FastAPI + SQLite (Python)</option>
+        </select>
+        <div class="modal-actions">
+          <button type="button" class="ghost-btn" data-close="dlgProject">Cancel</button>
+          <button type="submit" class="primary-btn">Create</button>
+        </div>
+      </form>
+      <div id="projTabGithub" class="stack-list" hidden>
+        <div class="row-actions">
+          <input type="search" id="githubRepoFilter" placeholder="Filter repositories…" aria-label="Filter GitHub repositories" style="flex:1;">
+          <button type="button" class="primary-btn small" id="btnLoadGithubRepos">Load Repos</button>
+        </div>
+        <p class="muted" id="githubReposStatus">Uses GITHUB_TOKEN saved in Settings → Agents &amp; Git.</p>
+        <div id="githubReposList" class="stack-list"></div>
+      </div>
+    </div>
   </dialog>
 
   <!-- SKILLS DIALOG -->
@@ -344,15 +389,31 @@
         <h1 id="dlgCoolifyTitle">Coolify Deployments</h1>
         <button type="button" class="icon-btn" data-close="dlgCoolify" aria-label="Close">✕</button>
       </div>
+      <p class="muted" id="coolifySavedHint">Leave blank to use Coolify URL &amp; Token saved in Settings → Agents &amp; Git.</p>
       <div class="stack-form">
-        <input id="coolifyUrl" type="url" placeholder="Coolify Base URL (e.g. https://coolify.example.com)">
-        <input id="coolifyToken" type="password" placeholder="Coolify API Bearer Token">
+        <input id="coolifyUrl" type="url" placeholder="Coolify Base URL (optional if saved in Settings)">
+        <input id="coolifyToken" type="password" placeholder="Coolify API Bearer Token (optional if saved in Settings)">
         <div class="row-actions">
           <button type="button" class="chip-btn" id="btnCoolifyTest">Test</button>
           <button type="button" class="primary-btn small" id="btnCoolifyOverview">Load Apps</button>
+          <button type="button" class="chip-btn" id="btnCoolifyDeployments">Recent Deploys</button>
+        </div>
+        <div class="row-actions">
+          <select id="coolifyAppSelect" aria-label="Select Coolify App" style="flex:1;">
+            <option value="">— Select or enter App UUID —</option>
+          </select>
+          <input id="coolifyAppUuid" type="text" placeholder="App UUID" style="width:170px;">
+        </div>
+        <div class="row-actions">
+          <button type="button" class="primary-btn small" id="btnCoolifyDeploy">🚀 Deploy</button>
+          <button type="button" class="chip-btn" id="btnCoolifyLogs">Deployment Logs</button>
+          <button type="button" class="chip-btn" id="btnCoolifyLink">Link Project</button>
+          <button type="button" class="chip-btn" id="btnCoolifyUnlink">Unlink</button>
+          <button type="button" class="chip-btn" id="btnCoolifyStaging">Create Staging</button>
+          <button type="button" class="chip-btn" id="btnCoolifySync">Sync Runtime</button>
         </div>
       </div>
-      <pre class="mono-box" id="coolifyOutput">Configure Coolify URL &amp; Token above.</pre>
+      <pre class="mono-box" id="coolifyOutput">Configure Coolify URL &amp; Token above or save them in Settings.</pre>
     </div>
   </dialog>
 
@@ -360,14 +421,19 @@
   <dialog id="dlgSettings" class="wide-dialog" aria-labelledby="dlgSettingsTitle">
     <div class="modal-box">
       <div class="modal-head">
-        <h1 id="dlgSettingsTitle">Server Settings &amp; Diagnostics</h1>
+        <h1 id="dlgSettingsTitle">Settings &amp; Diagnostics</h1>
         <button type="button" class="icon-btn" data-close="dlgSettings" aria-label="Close">✕</button>
       </div>
-      <div class="stack-list">
-        <label class="toggle-row">
-          <span>Codex PRoot Sandbox Bypass (use only inside isolated PRoot/container)</span>
-          <input type="checkbox" id="chkCodexBypass">
-        </label>
+      <div class="modal-tabs" role="tablist" aria-label="Settings sections">
+        <button type="button" class="tab-btn active" data-settings-tab="runtime" role="tab" aria-selected="true">Runtime</button>
+        <button type="button" class="tab-btn" data-settings-tab="agents" role="tab" aria-selected="false">Agents &amp; Git</button>
+        <button type="button" class="tab-btn" data-settings-tab="instructions" role="tab" aria-selected="false">Instructions</button>
+        <button type="button" class="tab-btn" data-settings-tab="security" role="tab" aria-selected="false">Security</button>
+        <button type="button" class="tab-btn" data-settings-tab="guide" role="tab" aria-selected="false">Guide</button>
+      </div>
+
+      <!-- TAB 1: RUNTIME -->
+      <div class="settings-pane stack-list" id="settingsPaneRuntime">
         <div class="card">
           <h3>Webhook Notifications (ntfy / Discord / Telegram)</h3>
           <p class="muted" id="webhookStatusText">Not configured</p>
@@ -384,6 +450,92 @@
         <div class="card">
           <h3>Offline SLM (llama.cpp)</h3>
           <pre class="mono-box" id="settingsSlmBox">Loading…</pre>
+        </div>
+      </div>
+
+      <!-- TAB 2: AGENTS & GIT -->
+      <div class="settings-pane stack-list" id="settingsPaneAgents" hidden>
+        <div class="card">
+          <div class="pane-head" style="padding:0;border:0;">
+            <h3>CLI &amp; GitHub Auth Status</h3>
+            <button type="button" class="chip-btn" id="btnRefreshAuthStatus">Refresh</button>
+          </div>
+          <pre class="mono-box" id="settingsAuthStatusBox">Loading…</pre>
+        </div>
+        <form id="secretsForm" class="card stack-form">
+          <h3>Server-Side API Keys &amp; Integrations</h3>
+          <p class="muted">Stored on the bridge server (0600 permissions) and masked on read. Leave a secret field blank to keep its existing value.</p>
+          <div class="secrets-grid">
+            <label>OpenAI API Key <span class="badge-pill" id="badgeOpenaiKey">Not set</span>
+              <input type="password" id="secretOpenaiKey" placeholder="sk-... (leave blank to keep)" autocomplete="off">
+            </label>
+            <label>Anthropic API Key <span class="badge-pill" id="badgeAnthropicKey">Not set</span>
+              <input type="password" id="secretAnthropicKey" placeholder="sk-ant-... (leave blank to keep)" autocomplete="off">
+            </label>
+            <label>Gemini API Key <span class="badge-pill" id="badgeGeminiKey">Not set</span>
+              <input type="password" id="secretGeminiKey" placeholder="AIza... (leave blank to keep)" autocomplete="off">
+            </label>
+            <label>GitHub Personal Access Token <span class="badge-pill" id="badgeGithubToken">Not set</span>
+              <input type="password" id="secretGithubToken" placeholder="ghp_... / github_pat_..." autocomplete="off">
+            </label>
+            <label>Git Author Name
+              <input type="text" id="secretGithubUser" placeholder="Your Name">
+            </label>
+            <label>Git Author Email
+              <input type="email" id="secretGithubEmail" placeholder="you@example.com">
+            </label>
+            <label>Coolify Base URL
+              <input type="url" id="secretCoolifyUrl" placeholder="https://coolify.example.com">
+            </label>
+            <label>Coolify API Token <span class="badge-pill" id="badgeCoolifyToken">Not set</span>
+              <input type="password" id="secretCoolifyToken" placeholder="Coolify Bearer Token" autocomplete="off">
+            </label>
+          </div>
+          <div class="row-actions">
+            <button type="submit" class="primary-btn small" id="btnSaveSecrets">Save Credentials</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- TAB 3: INSTRUCTIONS -->
+      <div class="settings-pane stack-list" id="settingsPaneInstructions" hidden>
+        <p class="muted">Edit <code>AGENTS.md</code> for the active project so AI agents follow your project conventions.</p>
+        <textarea class="code-editor" id="settingsInstructionsEditor" rows="12" placeholder="# Project guidelines for AI agents..."></textarea>
+        <div class="row-actions">
+          <button type="button" class="primary-btn small" id="btnSettingsSaveInstructions">Save AGENTS.md</button>
+        </div>
+      </div>
+
+      <!-- TAB 4: SECURITY -->
+      <div class="settings-pane stack-list" id="settingsPaneSecurity" hidden>
+        <div class="card">
+          <h3>Sandbox &amp; Execution Policy</h3>
+          <label class="toggle-row">
+            <span>Codex PRoot Sandbox Bypass (use only inside isolated PRoot/container)</span>
+            <input type="checkbox" id="chkCodexBypass">
+          </label>
+        </div>
+        <div class="card">
+          <div class="pane-head" style="padding:0;border:0;">
+            <h3>Git Security &amp; Hygiene Audit</h3>
+            <button type="button" class="primary-btn small" id="btnRunGitAudit">Run Audit</button>
+          </div>
+          <p class="muted" id="gitAuditStatus">Scans the active project for committed secrets, .env files, large blobs, and unsafe patterns.</p>
+          <pre class="mono-box" id="gitAuditFindings">Select a project and click Run Audit.</pre>
+        </div>
+      </div>
+
+      <!-- TAB 5: GUIDE -->
+      <div class="settings-pane stack-list" id="settingsPaneGuide" hidden>
+        <div class="card">
+          <h3>Quick Workflow Guide</h3>
+          <ul class="guide-list">
+            <li><strong>Plan vs Build:</strong> Use <em>Plan</em> to inspect code and generate a step-by-step plan before clicking <strong>Proceed &amp; Build</strong>.</li>
+            <li><strong>Worktree Isolation:</strong> Toggle <em>Worktree</em> in the composer to isolate risky edits on a temporary branch.</li>
+            <li><strong>Slash Commands:</strong> Type <code>/</code> in the chat box to inject saved Skills into your prompt.</li>
+            <li><strong>Split View &amp; Viewports:</strong> Click <strong>◫ Split</strong> in the top bar to code and watch Live Preview side-by-side, and switch between Full / Tablet / Mobile viewports.</li>
+            <li><strong>Server Ops &amp; Self-Deploy:</strong> Pull updates, restart the systemd bridge, or install CLI tools (`codex`, `claude`, `agy`, `cline`) in <strong>⚡ Server Ops</strong>.</li>
+          </ul>
         </div>
       </div>
     </div>

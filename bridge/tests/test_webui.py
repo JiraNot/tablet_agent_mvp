@@ -141,6 +141,65 @@ class WebUiTests(unittest.TestCase):
             urlopen(req_txt, timeout=4)
         self.assertEqual(e.exception.code, 415)
 
+    def test_settings_secrets_masking_and_identity(self):
+        import json
+        import os
+        tracked = ('OPENAI_API_KEY', 'GITHUB_USER', 'GITHUB_EMAIL', 'COOLIFY_URL')
+        prev_env = {k: os.environ.get(k) for k in tracked}
+        def _restore_env():
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(_restore_env)
+
+        raw_openai = 'sk-test-secret-9876543210abcd'
+        payload = {
+            'OPENAI_API_KEY': raw_openai,
+            'GITHUB_USER': 'alice',
+            'GITHUB_EMAIL': 'alice@example.com',
+            'COOLIFY_URL': 'https://coolify.example.com',
+        }
+        req_put = Request(
+            self.base + '/v1/settings/secrets',
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Authorization': 'Bearer ' + self.core.token, 'Content-Type': 'application/json'},
+            method='PUT',
+        )
+        with urlopen(req_put, timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            body = resp.read().decode('utf-8')
+            self.assertNotIn(raw_openai, body)
+            data = json.loads(body)
+            self.assertTrue(data['keys']['OPENAI_API_KEY']['configured'])
+            self.assertEqual(data['keys']['OPENAI_API_KEY']['hint'], '...abcd')
+            self.assertEqual(data['github_user'], 'alice')
+            self.assertEqual(data['coolify_url'], 'https://coolify.example.com')
+
+        req_get = Request(self.base + '/v1/settings/secrets', headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(req_get, timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            body = resp.read().decode('utf-8')
+            self.assertNotIn(raw_openai, body)
+            data = json.loads(body)
+            self.assertTrue(data['keys']['OPENAI_API_KEY']['configured'])
+            self.assertEqual(data['keys']['OPENAI_API_KEY']['hint'], '...abcd')
+
+    def test_github_repos_unconfigured_and_auth_status(self):
+        import json
+        req_gh = Request(self.base + '/v1/github/repos', headers={'Authorization': 'Bearer ' + self.core.token})
+        with self.assertRaises(HTTPError) as e:
+            urlopen(req_gh, timeout=4)
+        self.assertEqual(e.exception.code, 400)
+
+        req_auth = Request(self.base + '/v1/server/auth-status', headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(req_auth, timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            data = json.loads(resp.read())
+            for k in ('codex', 'claude', 'agy', 'github'):
+                self.assertIn(k, data)
+
 
 if __name__ == '__main__':
     unittest.main()

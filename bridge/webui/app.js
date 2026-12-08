@@ -104,7 +104,13 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 });
 
 async function switchView(view) {
-  document.querySelectorAll('.tab-btn').forEach((b) => {
+  const main = $('mainContent');
+  if (main.classList.contains('split-mode') && view !== 'chat' && view !== 'preview') {
+    main.classList.remove('split-mode');
+    const splitBtn = $('btnSplitView');
+    if (splitBtn) { splitBtn.classList.remove('active'); splitBtn.setAttribute('aria-pressed', 'false'); }
+  }
+  document.querySelectorAll('.tab-btn[data-view]').forEach((b) => {
     const active = b.dataset.view === view;
     b.classList.toggle('active', active);
     b.setAttribute('aria-selected', String(active));
@@ -117,6 +123,19 @@ async function switchView(view) {
   if (view === 'preview') await loadPreview();
   if (view === 'docker') await loadDocker();
 }
+
+$('btnSplitView').addEventListener('click', () => safeRun(async () => {
+  const main = $('mainContent');
+  const next = !main.classList.contains('split-mode');
+  main.classList.toggle('split-mode', next);
+  $('btnSplitView').classList.toggle('active', next);
+  $('btnSplitView').setAttribute('aria-pressed', String(next));
+  if (next) {
+    await switchView('chat');
+    main.classList.add('split-mode');
+    await loadPreview();
+  }
+}));
 
 async function bootstrap() {
   try {
@@ -670,8 +689,36 @@ function renderChat() {
     const h2 = document.createElement('h2');
     h2.textContent = state.selectedProject ? `Hi, what's your plan for ${state.selectedProject}?` : "Hi, what's your plan for today?";
     const p = document.createElement('p');
-    p.textContent = 'Send a prompt in Plan or Build mode. Use / for Skills, or switch tabs for Files, Terminal, Git, Preview, and Docker.';
+    p.textContent = 'Send a prompt in Plan or Build mode, pick a quick preset below, or switch tabs for Files, Terminal, Git, Preview, and Docker.';
     empty.append(h2, p);
+
+    const presets = [
+      { title: '🧭 Architecture Plan', desc: 'Inspect codebase & propose step-by-step plan', mode: 'plan', prompt: 'Inspect this repository and outline a concise architecture and improvement plan.' },
+      { title: '✨ Build Feature / UI', desc: 'Implement a new page, component, or endpoint', mode: 'build', prompt: 'Build a clean, responsive UI feature with verification tests: ' },
+      { title: '🐛 Debug & Fix', desc: 'Find root cause and verify with tests', mode: 'build', prompt: 'Investigate the failing behavior or bug, fix the root cause, and run tests to verify.' },
+      { title: '🧪 Write & Run Tests', desc: 'Add unit/integration tests and check coverage', mode: 'build', prompt: 'Add thorough unit and integration tests for the core modules and run the test suite.' },
+      { title: '🔒 Security & Hygiene', desc: 'Audit secrets, inputs, auth & dependencies', mode: 'plan', prompt: 'Perform a security and code hygiene review of this project (secrets, input validation, auth) and list prioritized fixes.' },
+      { title: '🚀 Docker & Deploy', desc: 'Check Dockerfile, build & Coolify readiness', mode: 'build', prompt: 'Review Dockerfile / compose configuration, verify production build readiness, and fix any issues.' },
+    ];
+    const grid = document.createElement('div');
+    grid.className = 'presets-grid';
+    for (const pr of presets) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'preset-card';
+      const stEl = document.createElement('strong');
+      stEl.textContent = pr.title;
+      const spEl = document.createElement('span');
+      spEl.textContent = pr.desc;
+      btn.append(stEl, spEl);
+      btn.addEventListener('click', () => {
+        $('modeSelect').value = pr.mode;
+        $('promptInput').value = pr.prompt;
+        $('promptInput').focus();
+      });
+      grid.appendChild(btn);
+    }
+    empty.appendChild(grid);
     feed.appendChild(empty);
     return;
   }
@@ -912,7 +959,75 @@ $('promptInput').addEventListener('input', () => {
 });
 
 // New Project
-$('btnNewProject').addEventListener('click', () => $('dlgProject').showModal());
+$('btnNewProject').addEventListener('click', () => {
+  switchProjTab('custom');
+  $('dlgProject').showModal();
+});
+
+function switchProjTab(tab) {
+  document.querySelectorAll('[data-proj-tab]').forEach((b) => {
+    const active = b.dataset.projTab === tab;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', String(active));
+  });
+  $('newProjectForm').hidden = tab !== 'custom';
+  $('projTabGithub').hidden = tab !== 'github';
+}
+document.querySelectorAll('[data-proj-tab]').forEach((b) => {
+  b.addEventListener('click', () => switchProjTab(b.dataset.projTab));
+});
+
+let cachedGithubRepos = [];
+function renderGithubRepos(filter = '') {
+  const list = $('githubReposList');
+  list.textContent = '';
+  const q = filter.trim().toLowerCase();
+  const rows = cachedGithubRepos.filter((r) => !q || `${r.full_name} ${r.description || ''}`.toLowerCase().includes(q));
+  if (!rows.length) {
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.textContent = cachedGithubRepos.length ? 'No matching repositories.' : 'Click "Load Repos" to fetch your GitHub repositories.';
+    list.appendChild(p);
+    return;
+  }
+  for (const r of rows) {
+    const item = document.createElement('div');
+    item.className = 'repo-item';
+    const meta = document.createElement('div');
+    meta.className = 'repo-item-meta';
+    const title = document.createElement('strong');
+    title.textContent = `${r.full_name}${r.private ? ' 🔒' : ''}`;
+    const sub = document.createElement('small');
+    sub.textContent = r.description || r.clone_url;
+    meta.append(title, sub);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'primary-btn small';
+    btn.textContent = 'Use Repo';
+    btn.addEventListener('click', () => {
+      $('newProjName').value = r.name || '';
+      $('newProjGit').value = r.clone_url || '';
+      switchProjTab('custom');
+      $('newProjName').focus();
+    });
+    item.append(meta, btn);
+    list.appendChild(item);
+  }
+}
+
+$('githubRepoFilter').addEventListener('input', () => renderGithubRepos($('githubRepoFilter').value));
+$('btnLoadGithubRepos').addEventListener('click', () => safeRun(async () => {
+  $('githubReposStatus').textContent = 'Fetching repositories from GitHub…';
+  try {
+    const res = await api('GET', '/v1/github/repos');
+    cachedGithubRepos = res.repos || [];
+    $('githubReposStatus').textContent = `Loaded ${cachedGithubRepos.length} repositories.`;
+    renderGithubRepos($('githubRepoFilter').value);
+  } catch (err) {
+    $('githubReposStatus').textContent = err.message;
+    showToast(err.message);
+  }
+}));
 $('newProjectForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const submitBtn = $('newProjectForm').querySelector('button[type="submit"]');
@@ -973,8 +1088,59 @@ async function loadFiles(dir = '.') {
 }
 
 $('btnFilesUp').addEventListener('click', () => {
+  $('fileSearchInput').value = '';
   if (state.fileDir === '.' || !state.fileDir.includes('/')) return loadFiles('.');
   loadFiles(state.fileDir.split('/').slice(0, -1).join('/') || '.');
+});
+
+$('btnNewFile').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  const rel = prompt('New file path (relative to project root, e.g. src/helper.js):');
+  if (!rel || !rel.trim()) return;
+  const clean = rel.trim().replace(/^\/+/, '');
+  await api('PUT', `/v1/projects/${encodeURIComponent(state.selectedProject)}/file?path=${encodeURIComponent(clean)}`, {
+    content: '',
+    create_dirs: true,
+  });
+  await loadFiles(state.fileDir);
+  await openFile(clean);
+  showToast(`Created ${clean}`);
+}));
+
+let fileSearchTimer = null;
+$('fileSearchInput').addEventListener('input', () => {
+  clearTimeout(fileSearchTimer);
+  const q = $('fileSearchInput').value.trim();
+  if (!q) return safeRun(() => loadFiles(state.fileDir));
+  fileSearchTimer = setTimeout(() => safeRun(async () => {
+    if (!state.selectedProject) return;
+    const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/search?q=${encodeURIComponent(q)}`);
+    const ul = $('fileList');
+    ul.textContent = '';
+    const hits = res.results || res.matches || [];
+    if (!hits.length) {
+      const li = document.createElement('li');
+      li.className = 'muted';
+      li.style.padding = '8px 12px';
+      li.textContent = 'No matches.';
+      ul.appendChild(li);
+      return;
+    }
+    const seen = new Set();
+    for (const h of hits) {
+      const path = typeof h === 'string' ? h : (h.path || h.file || '');
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'nav-item';
+      btn.textContent = h.line ? `🔍 ${path}:${h.line}` : `🔍 ${path}`;
+      btn.addEventListener('click', () => safeRun(() => openFile(path)));
+      li.appendChild(btn);
+      ul.appendChild(li);
+    }
+  }), 260);
 });
 
 async function openFile(rel) {
@@ -1040,10 +1206,12 @@ async function pollTerminal() {
 // Git View
 async function loadGit() {
   if (!state.selectedProject) return;
-  const [st, diff, br] = await Promise.all([
-    api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/status`),
-    api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/diff`),
-    api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/branches`).catch(() => ({ branches: [], current: '' })),
+  const enc = encodeURIComponent(state.selectedProject);
+  const [st, diff, br, logRes] = await Promise.all([
+    api('GET', `/v1/projects/${enc}/git/status`),
+    api('GET', `/v1/projects/${enc}/git/diff`),
+    api('GET', `/v1/projects/${enc}/git/branches`).catch(() => ({ branches: [], current: '' })),
+    api('GET', `/v1/projects/${enc}/git/log?limit=20`).catch(() => ({ commits: [] })),
   ]);
   const cur = br.current || st.branch || 'main';
   $('gitBranchLabel').textContent = `Branch: ${cur}`;
@@ -1056,9 +1224,74 @@ async function loadGit() {
     opt.selected = b === cur;
     sel.appendChild(opt);
   }
+  const changed = $('gitChangedFiles');
+  changed.textContent = '';
+  const files = st.files || st.changed || [];
+  for (const f of files) {
+    const fpath = typeof f === 'string' ? f : (f.path || '');
+    const fstatus = typeof f === 'string' ? '' : (f.status || '');
+    if (!fpath) continue;
+    const row = document.createElement('div');
+    row.className = 'git-changed-item';
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'link-btn';
+    openBtn.textContent = fstatus ? `[${fstatus}] ${fpath}` : fpath;
+    openBtn.addEventListener('click', () => safeRun(async () => {
+      const fd = await api('GET', `/v1/projects/${enc}/git/file-diff?path=${encodeURIComponent(fpath)}`);
+      $('gitDiffTitle').textContent = `Diff: ${fpath}`;
+      $('btnGitFullDiff').hidden = false;
+      $('gitDiffBox').textContent = fd.diff || '(no diff)';
+    }));
+    const discBtn = document.createElement('button');
+    discBtn.type = 'button';
+    discBtn.className = 'danger-btn small';
+    discBtn.textContent = 'Discard';
+    discBtn.addEventListener('click', () => safeRun(async () => {
+      if (!confirm(`Discard changes in ${fpath}?`)) return;
+      await api('POST', `/v1/projects/${enc}/git/discard`, { path: fpath, all: false });
+      await loadGit();
+      showToast(`Discarded ${fpath}`);
+    }));
+    row.append(openBtn, discBtn);
+    changed.appendChild(row);
+  }
   $('gitStatusBox').textContent = JSON.stringify(st, null, 2);
+  $('gitDiffTitle').textContent = 'Diff';
+  $('btnGitFullDiff').hidden = true;
   $('gitDiffBox').textContent = diff.diff || '(clean working tree)';
+  const commits = logRes.commits || [];
+  $('gitLogBox').textContent = commits.length
+    ? commits.map((c) => `${(c.sha || '').slice(0, 7)}  ${c.date || ''}  ${c.author || ''}  ${c.message || ''}`).join('\n')
+    : 'No commits yet.';
 }
+$('btnGitFullDiff').addEventListener('click', () => safeRun(loadGit));
+$('btnGitDiscardAll').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return;
+  if (!confirm('Discard ALL uncommitted changes?')) return;
+  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/discard`, { all: true });
+  await loadGit();
+  showToast('Discarded all changes');
+}));
+$('btnGitCreatePr').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return;
+  const title = prompt('Pull Request Title:');
+  if (!title || !title.trim()) return;
+  const base = prompt('Base branch:', 'main') || 'main';
+  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/create-pr`, {
+    title: title.trim(),
+    body: '',
+    base: base.trim(),
+  });
+  showToast(res.url ? `PR created: ${res.url}` : 'Pull request created');
+  if (res.url) $('gitDiffBox').textContent = `PR URL: ${res.url}\n${JSON.stringify(res, null, 2)}`;
+}));
+$('btnGitResolveConflicts').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return;
+  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/resolve-conflicts`, {});
+  $('gitDiffBox').textContent = JSON.stringify(res, null, 2);
+  showToast('Conflict analysis complete');
+}));
 $('gitBranchSelect').addEventListener('change', async () => {
   const b = $('gitBranchSelect').value;
   if (!b || !state.selectedProject) return;
@@ -1137,6 +1370,51 @@ $('btnPreviewStart').addEventListener('click', () => safeRun(async () => {
   setTimeout(() => safeRun(loadPreview), 1500);
   setTimeout(() => safeRun(loadPreview), 3500);
 }));
+
+document.querySelectorAll('[data-viewport]').forEach((b) => {
+  b.addEventListener('click', () => {
+    const vp = b.dataset.viewport || 'full';
+    document.querySelectorAll('[data-viewport]').forEach((x) => x.classList.toggle('active', x === b));
+    $('previewFrameWrap').setAttribute('data-viewport', vp);
+  });
+});
+
+// Voice Prompt (Web Speech API)
+(() => {
+  const voiceBtn = $('btnVoicePrompt');
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!voiceBtn || !SpeechRec) {
+    if (voiceBtn) {
+      voiceBtn.title = 'Voice prompt not supported in this browser';
+      voiceBtn.addEventListener('click', () => showToast('Speech-to-Text is not supported in this browser'));
+    }
+    return;
+  }
+  let rec = null;
+  let recording = false;
+  voiceBtn.addEventListener('click', () => {
+    if (recording && rec) {
+      rec.stop();
+      return;
+    }
+    rec = new SpeechRec();
+    rec.lang = navigator.language || 'en-US';
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onstart = () => { recording = true; voiceBtn.classList.add('voice-recording'); };
+    rec.onend = () => { recording = false; voiceBtn.classList.remove('voice-recording'); };
+    rec.onerror = (e) => { recording = false; voiceBtn.classList.remove('voice-recording'); showToast(`Voice error: ${e.error || 'failed'}`); };
+    rec.onresult = (e) => {
+      const text = e.results?.[0]?.[0]?.transcript || '';
+      if (text) {
+        const inp = $('promptInput');
+        inp.value = inp.value ? `${inp.value.trimEnd()} ${text}` : text;
+        inp.focus();
+      }
+    };
+    rec.start();
+  });
+})();
 $('btnPreviewStop').addEventListener('click', () => safeRun(async () => {
   await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/stop`, {});
   await loadPreview();
@@ -1240,34 +1518,230 @@ $('mcpAddForm').addEventListener('submit', (e) => {
 });
 
 // Coolify Dialog
+function coolifyBody(extra = {}) {
+  return {
+    url: $('coolifyUrl').value.trim(),
+    token: $('coolifyToken').value.trim(),
+    project: state.selectedProject,
+    ...extra,
+  };
+}
+function selectedCoolifyAppUuid() {
+  return $('coolifyAppUuid').value.trim() || $('coolifyAppSelect').value.trim();
+}
+$('coolifyAppSelect').addEventListener('change', () => {
+  if ($('coolifyAppSelect').value) $('coolifyAppUuid').value = $('coolifyAppSelect').value;
+});
 $('btnCoolify').addEventListener('click', () => $('dlgCoolify').showModal());
 $('btnCoolifyTest').addEventListener('click', async () => {
   try {
-    const res = await api('POST', '/v1/coolify/test', { url: $('coolifyUrl').value.trim(), token: $('coolifyToken').value.trim() });
+    const res = await api('POST', '/v1/coolify/test', coolifyBody());
     $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
   } catch (err) { $('coolifyOutput').textContent = err.message; }
 });
 $('btnCoolifyOverview').addEventListener('click', async () => {
   try {
-    const res = await api('POST', '/v1/coolify/overview', {
-      url: $('coolifyUrl').value.trim(),
-      token: $('coolifyToken').value.trim(),
-      project: state.selectedProject,
-    });
+    const res = await api('POST', '/v1/coolify/overview', coolifyBody());
+    const sel = $('coolifyAppSelect');
+    sel.textContent = '<option value="">— Select or enter App UUID —</option>';
+    const firstOpt = document.createElement('option');
+    firstOpt.value = '';
+    firstOpt.textContent = '— Select or enter App UUID —';
+    sel.textContent = '';
+    sel.appendChild(firstOpt);
+    const apps = res.applications || res.apps || [];
+    for (const a of apps) {
+      const opt = document.createElement('option');
+      opt.value = a.uuid || '';
+      opt.textContent = `${a.name || a.uuid} (${a.status || 'unknown'})`;
+      sel.appendChild(opt);
+    }
+    if (res.linked?.app_uuid) {
+      $('coolifyAppUuid').value = res.linked.app_uuid;
+      sel.value = res.linked.app_uuid;
+    }
     $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
   } catch (err) { $('coolifyOutput').textContent = err.message; }
 });
+$('btnCoolifyDeployments').addEventListener('click', async () => {
+  try {
+    const res = await api('POST', '/v1/coolify/deployments', coolifyBody({ app_uuid: selectedCoolifyAppUuid() }));
+    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
+$('btnCoolifyDeploy').addEventListener('click', async () => {
+  const app_uuid = selectedCoolifyAppUuid();
+  if (!app_uuid) return showToast('Select or enter an App UUID first');
+  try {
+    const res = await api('POST', '/v1/coolify/deploy', coolifyBody({ app_uuid }));
+    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
+    showToast('Deployment triggered');
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
+$('btnCoolifyLogs').addEventListener('click', async () => {
+  const deployment_uuid = prompt('Deployment UUID (leave blank to auto-check latest via Deployments):', '');
+  if (deployment_uuid === null) return;
+  try {
+    let targetUuid = deployment_uuid.trim();
+    if (!targetUuid) {
+      const deps = await api('POST', '/v1/coolify/deployments', coolifyBody({ app_uuid: selectedCoolifyAppUuid() }));
+      const list = deps.deployments || deps.data || [];
+      targetUuid = list[0]?.deployment_uuid || list[0]?.uuid || '';
+    }
+    if (!targetUuid) return ($('coolifyOutput').textContent = 'No deployment UUID found.');
+    const res = await api('POST', '/v1/coolify/deployment-logs', coolifyBody({ deployment_uuid: targetUuid }));
+    $('coolifyOutput').textContent = typeof res.logs === 'string' ? res.logs : JSON.stringify(res, null, 2);
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
+$('btnCoolifyLink').addEventListener('click', async () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  const app_uuid = selectedCoolifyAppUuid();
+  if (!app_uuid) return showToast('Select or enter an App UUID first');
+  try {
+    const res = await api('POST', '/v1/coolify/link', coolifyBody({ app_uuid }));
+    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
+    showToast(`Linked ${state.selectedProject} to ${app_uuid}`);
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
+$('btnCoolifyUnlink').addEventListener('click', async () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  try {
+    const res = await api('POST', '/v1/coolify/unlink', { project: state.selectedProject });
+    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
+    showToast(`Unlinked ${state.selectedProject}`);
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
+$('btnCoolifyStaging').addEventListener('click', async () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  try {
+    const res = await api('POST', '/v1/coolify/create-staging', coolifyBody());
+    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
+    showToast('Staging app created');
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
+$('btnCoolifySync').addEventListener('click', async () => {
+  try {
+    const res = await api('POST', '/v1/coolify/sync', coolifyBody());
+    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
+    showToast('Coolify runtime synced');
+  } catch (err) { $('coolifyOutput').textContent = err.message; }
+});
 
-// Settings Dialog
+// Settings Dialog (5-tab APK parity)
+function switchSettingsTab(tab) {
+  document.querySelectorAll('[data-settings-tab]').forEach((b) => {
+    const active = b.dataset.settingsTab === tab;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', String(active));
+  });
+  const map = {
+    runtime: 'settingsPaneRuntime',
+    agents: 'settingsPaneAgents',
+    instructions: 'settingsPaneInstructions',
+    security: 'settingsPaneSecurity',
+    guide: 'settingsPaneGuide',
+  };
+  for (const [k, id] of Object.entries(map)) {
+    const el = $(id);
+    if (el) el.hidden = k !== tab;
+  }
+}
+document.querySelectorAll('[data-settings-tab]').forEach((b) => {
+  b.addEventListener('click', () => switchSettingsTab(b.dataset.settingsTab));
+});
+
+function applySecretsSummary(sec) {
+  const s = sec?.keys || {};
+  const setBadge = (id, info) => {
+    const el = $(id);
+    if (!el) return;
+    const isSet = Boolean(info?.configured);
+    el.textContent = isSet ? (info.hint || 'Set') : 'Not set';
+    el.classList.toggle('is-set', isSet);
+  };
+  setBadge('badgeOpenaiKey', s.OPENAI_API_KEY);
+  setBadge('badgeAnthropicKey', s.ANTHROPIC_API_KEY);
+  setBadge('badgeGeminiKey', s.GEMINI_API_KEY);
+  setBadge('badgeGithubToken', s.GITHUB_TOKEN);
+  setBadge('badgeCoolifyToken', s.COOLIFY_TOKEN);
+  $('secretGithubUser').value = sec?.github_user || '';
+  $('secretGithubEmail').value = sec?.github_email || '';
+  $('secretCoolifyUrl').value = sec?.coolify_url || '';
+}
+
+async function refreshAuthStatus() {
+  const res = await api('GET', '/v1/server/auth-status');
+  $('settingsAuthStatusBox').textContent = JSON.stringify(res, null, 2);
+}
+
 $('btnSettings').addEventListener('click', () => safeRun(async () => {
-  const [st, ag, slm] = await Promise.all([api('GET', '/v1/settings'), api('GET', '/v1/agents'), api('GET', '/v1/slm/status')]);
+  switchSettingsTab('runtime');
+  const [st, ag, slm, sec, auth] = await Promise.all([
+    api('GET', '/v1/settings'),
+    api('GET', '/v1/agents'),
+    api('GET', '/v1/slm/status'),
+    api('GET', '/v1/settings/secrets').catch(() => null),
+    api('GET', '/v1/server/auth-status').catch(() => null),
+  ]);
   $('chkCodexBypass').checked = Boolean(st.codex_proot_sandbox_bypass);
   $('webhookStatusText').textContent = st.notify_webhook_configured
     ? `Configured (${st.notify_webhook_hint || 'active'})`
     : 'Not configured';
   $('settingsAgentsBox').textContent = JSON.stringify(ag.agents || [], null, 2);
   $('settingsSlmBox').textContent = JSON.stringify(slm, null, 2);
+  if (sec) applySecretsSummary(sec);
+  if (auth) $('settingsAuthStatusBox').textContent = JSON.stringify(auth, null, 2);
+  if (state.selectedProject) {
+    const instr = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/instructions`).catch(() => null);
+    $('settingsInstructionsEditor').value = instr?.content || '';
+  } else {
+    $('settingsInstructionsEditor').value = '';
+  }
   $('dlgSettings').showModal();
+}));
+
+$('btnRefreshAuthStatus').addEventListener('click', () => safeRun(refreshAuthStatus));
+
+$('secretsForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  safeRun(async () => {
+    const payload = {
+      GITHUB_USER: $('secretGithubUser').value.trim(),
+      GITHUB_EMAIL: $('secretGithubEmail').value.trim(),
+      COOLIFY_URL: $('secretCoolifyUrl').value.trim(),
+    };
+    const secretMap = [
+      ['OPENAI_API_KEY', 'secretOpenaiKey'],
+      ['ANTHROPIC_API_KEY', 'secretAnthropicKey'],
+      ['GEMINI_API_KEY', 'secretGeminiKey'],
+      ['GITHUB_TOKEN', 'secretGithubToken'],
+      ['COOLIFY_TOKEN', 'secretCoolifyToken'],
+    ];
+    for (const [key, id] of secretMap) {
+      const val = $(id).value.trim();
+      if (val) payload[key] = val;
+    }
+    const res = await api('PUT', '/v1/settings/secrets', payload);
+    for (const [, id] of secretMap) $(id).value = '';
+    applySecretsSummary(res);
+    showToast('Server credentials saved');
+  });
+});
+
+$('btnSettingsSaveInstructions').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  await api('PUT', `/v1/projects/${encodeURIComponent(state.selectedProject)}/instructions`, {
+    content: $('settingsInstructionsEditor').value,
+  });
+  showToast('AGENTS.md saved');
+}));
+
+$('btnRunGitAudit').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) return showToast('Select a project first');
+  $('gitAuditStatus').textContent = 'Running Git security & hygiene audit…';
+  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/audit`, {});
+  $('gitAuditStatus').textContent = res.clean ? 'Clean — no issues detected.' : 'Findings detected — review below.';
+  $('gitAuditFindings').textContent = JSON.stringify(res, null, 2);
 }));
 $('chkCodexBypass').addEventListener('change', () => safeRun(async () => {
   await api('PUT', '/v1/settings', { codex_proot_sandbox_bypass: $('chkCodexBypass').checked });

@@ -546,6 +546,7 @@ class LocalCore:
             'slm': LocalSlmAdapter()
         }
         self._init_db()
+        self._load_server_secrets_into_env()
         self._recover_interrupted()
 
     def _load_token(self) -> str:
@@ -790,6 +791,108 @@ class LocalCore:
             self._dispatch_webhook(url, title, message)
         except Exception:
             pass
+
+    SECRET_KEYS = ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GITHUB_TOKEN', 'COOLIFY_TOKEN')
+    IDENTITY_KEYS = ('GITHUB_USER', 'GITHUB_EMAIL', 'COOLIFY_URL')
+
+    def _load_server_secrets_into_env(self):
+        try:
+            with self._db() as db:
+                rows = db.execute("SELECT key, value FROM settings WHERE key LIKE 'sec:%'").fetchall()
+            for r in rows:
+                k = str(r['key'])[4:]
+                v = str(r['value'] or '').strip()
+                if k in (*self.SECRET_KEYS, *self.IDENTITY_KEYS) and v:
+                    os.environ[k] = v
+                    if k == 'COOLIFY_URL':
+                        self._coolify_runtime_url = v
+                    elif k == 'COOLIFY_TOKEN':
+                        self._coolify_runtime_token = v
+        except Exception:
+            pass
+
+    def get_server_secrets_summary(self) -> dict[str, Any]:
+        with self._db() as db:
+            rows = db.execute("SELECT key, value FROM settings WHERE key LIKE 'sec:%'").fetchall()
+        stored = {str(r['key'])[4:]: str(r['value'] or '').strip() for r in rows}
+        keys_summary: dict[str, Any] = {}
+        for k in self.SECRET_KEYS:
+            val = stored.get(k) or os.environ.get(k, '').strip()
+            hint = f"...{val[-4:]}" if len(val) >= 8 else ('set' if val else '')
+            keys_summary[k] = {'configured': bool(val), 'hint': hint}
+        return {
+            'keys': keys_summary,
+            'github_user': stored.get('GITHUB_USER') or os.environ.get('GITHUB_USER', ''),
+            'github_email': stored.get('GITHUB_EMAIL') or os.environ.get('GITHUB_EMAIL', ''),
+            'coolify_url': stored.get('COOLIFY_URL') or os.environ.get('COOLIFY_URL', ''),
+        }
+
+    def update_server_secrets(self, patch: dict[str, Any]) -> dict[str, Any]:
+        allowed = set(self.SECRET_KEYS) | set(self.IDENTITY_KEYS)
+        with self._db() as db:
+            for k, v in (patch or {}).items():
+                if k not in allowed:
+                    continue
+                val = str(v or '').strip()
+                if val:
+                    db.execute(
+                        'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                        (f'sec:{k}', val)
+                    )
+                    os.environ[k] = val
+                else:
+                    db.execute('DELETE FROM settings WHERE key=?', (f'sec:{k}',))
+                    os.environ.pop(k, None)
+        cu = os.environ.get('COOLIFY_URL', '').strip()
+        ct = os.environ.get('COOLIFY_TOKEN', '').strip()
+        if cu and ct:
+            try:
+                self.coolify_sync_runtime(cu, ct)
+            except Exception:
+                pass
+        return self.get_server_secrets_summary()
+
+    def github_user_repos(self) -> dict[str, Any]:
+        import urllib.request
+        gh_token = os.environ.get('GITHUB_TOKEN', '').strip()
+        if not gh_token:
+            raise BridgeError('GITHUB_TOKEN is not configured in Settings -> Agents & Git', 400)
+        req = urllib.request.Request(
+            'https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator',
+            headers={
+                'Authorization': f'Bearer {gh_token}',
+                'Accept': 'application/vnd.github+json',
+                'User-Agent': 'OmniDev-Bridge/1.0',
+            }
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = json.loads(resp.read().decode('utf-8'))
+        except Exception as e:
+            raise BridgeError(f'GitHub API error: {e}', 502)
+        repos = [
+            {
+                'name': r.get('name', ''),
+                'full_name': r.get('full_name', ''),
+                'clone_url': r.get('clone_url', ''),
+                'private': bool(r.get('private', False)),
+                'description': r.get('description') or '',
+            }
+            for r in (raw if isinstance(raw, list) else [])
+        ]
+        return {'repos': repos}
+
+    def server_auth_status(self) -> dict[str, Any]:
+        codex_ok = (Path.home() / '.codex' / 'auth.json').is_file() or bool(os.environ.get('OPENAI_API_KEY'))
+        claude_ok = (Path.home() / '.claude' / '.credentials.json').is_file() or bool(os.environ.get('ANTHROPIC_API_KEY'))
+        agy_ok = (Path.home() / '.gemini' / 'oauth_creds.json').is_file() or bool(os.environ.get('GEMINI_API_KEY'))
+        gh_ok = bool(os.environ.get('GITHUB_TOKEN', '').strip())
+        return {
+            'codex': {'signed_in': codex_ok, 'detail': 'auth.json or OPENAI_API_KEY' if codex_ok else 'Run codex login in Terminal or set OPENAI_API_KEY'},
+            'claude': {'signed_in': claude_ok, 'detail': 'credentials or ANTHROPIC_API_KEY' if claude_ok else 'Run claude in Terminal or set ANTHROPIC_API_KEY'},
+            'agy': {'signed_in': agy_ok, 'detail': 'oauth_creds or GEMINI_API_KEY' if agy_ok else 'Set GEMINI_API_KEY or run agy login'},
+            'github': {'signed_in': gh_ok, 'detail': os.environ.get('GITHUB_USER', '') or ('GITHUB_TOKEN set' if gh_ok else 'Set GITHUB_TOKEN in Agents & Git')},
+        }
 
     def test_webhook(self) -> dict[str, Any]:
         url, _, _ = self._get_webhook_url()

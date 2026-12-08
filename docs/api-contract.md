@@ -20,6 +20,10 @@
 | POST | `/v1/tasks/{uuid}/cancel` | stop process, terminal task state |
 | GET | `/v1/settings` | runtime opt-in flags (`{codex_proot_sandbox_bypass, codex_use_app_server}`) |
 | PUT | `/v1/settings` | update runtime opt-in flags (`{codex_proot_sandbox_bypass?:bool, codex_use_app_server?:bool}`) |
+| GET | `/v1/settings/secrets` | masked server-side secret status (`{keys:{KEY:{configured,hint}}, github_user, github_email, coolify_url}`, never returns raw secrets) |
+| PUT | `/v1/settings/secrets` | save server-side secrets (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GITHUB_TOKEN`, `COOLIFY_TOKEN`) & identity (`GITHUB_USER`, `GITHUB_EMAIL`, `COOLIFY_URL`) |
+| GET | `/v1/github/repos` | list authenticated user's GitHub repos via server `GITHUB_TOKEN` |
+| GET | `/v1/server/auth-status` | CLI & GitHub authentication status (`codex`, `claude`, `agy`, `github`) |
 | POST | `/v1/projects/{name}/export` | `{include_env?:bool}`, export workspace to standalone .zip archive |
 | POST | `/v1/projects/import` | `{zip_path, name?}`, import/restore workspace from .zip archive |
 | POST | `/v1/projects/{name}/attachments` | `{filename, data_b64}`, binary attachment streamer up to 25 MB |
@@ -102,6 +106,7 @@ States: `QUEUED`, `PLANNING`, `WAITING_APPROVAL`, `EXECUTING`, `VERIFYING`, `REP
 - **`GET /v1/projects/{name}/docker`**, **`POST /v1/projects/{name}/docker/action`** (`up` / `down` / `restart` / `pull`), **`GET /v1/projects/{name}/docker/logs`**: Inspects and manages Docker Compose stacks on the server.
 - **Webhook Notifications (`PUT /v1/settings`, `POST /v1/settings/test-webhook`)**: Stores `notify_webhook_url` (masked in `GET /v1/settings` via `notify_webhook_configured` + `notify_webhook_hint`) and sends async notifications on task completion or `WAITING_APPROVAL`.
 - **Server Ops (`GET /v1/server/ops`, `POST /v1/server/ops/pull`, `POST /v1/server/ops/restart`, `POST /v1/server/ops/install-android-toolchain`, `POST /v1/server/ops/install-cli`)**: Inspects running repo/service/JDK 17/Android SDK/CLI status, pulls updates (`git pull --ff-only`), triggers a delayed `systemctl --user restart omnidev-bridge.service`, installs JDK 17 + Android SDK 35 without `sudo`, and installs CLIs (`codex`, `agy`, `claude`, `cline`, `router`) into `~/.npm-global`.
+- **Server-Side Secrets & GitHub Repos (`GET/PUT /v1/settings/secrets`, `GET /v1/github/repos`, `GET /v1/server/auth-status`)**: Stores API keys & tokens in `0600` server storage (`_server_secrets.json`), returns only masked hints (`...xxxx`), allows `/v1/coolify/*` to fall back to saved `COOLIFY_URL`/`COOLIFY_TOKEN`, and fetches GitHub repositories using server `GITHUB_TOKEN`.
 - **Image Generation (`POST /v1/projects/{name}/images/generate` & `tablet-image` CLI)**: Generates PNG assets inside the project workspace via Codex `image_gen` or Antigravity `agy` CLI.
 - **Workspace Media (`GET /v1/projects/{name}/raw?path=...`)**: Serves workspace images safely (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.svg`) for inline chat previews.
 - **Server Binding**: Remains strictly bound to `127.0.0.1:8765` by default (`cloudflared` on the same host tunnels directly to `http://127.0.0.1:8765`, optionally protected by Cloudflare Access).
