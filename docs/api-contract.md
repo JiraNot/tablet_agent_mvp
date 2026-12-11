@@ -28,7 +28,7 @@
 | POST | `/v1/projects/{name}/export` | `{include_env?:bool}`, export workspace to standalone .zip archive |
 | POST | `/v1/projects/import` | `{zip_path, name?}`, import/restore workspace from .zip archive |
 | POST | `/v1/projects/{name}/attachments` | `{filename, data_b64}`, binary attachment streamer up to 25 MB |
-| GET | `/v1/projects/{name}/apks` | list discovered `.apk` builds in workspace |
+| GET | `/v1/projects/{name}/apks` | list discovered `.apk` builds in workspace, newest modification time first |
 | GET | `/v1/projects/{name}/memory` | read Hermes episodic memory ledger (`.agents/memory.md`) |
 | DELETE | `/v1/projects/{name}` | safely stop preview/terminal and delete workspace |
 | POST | `/v1/projects/{name}/rename` | `{new_name}`, rename project and update task history |
@@ -118,6 +118,9 @@ Build verification detects package scripts and Python tests. Projects with `brid
 - **Android Optional Remote Bridge**: `LocalApi` defaults to `127.0.0.1:<port>` and optionally accepts a saved Remote Bridge URL + Device Token + `CF-Access-Client-Id` / `CF-Access-Client-Secret` stored in Android KeyStore (`SecureRemoteBridge`).
 
 ### 9. Projects with multiple Git repositories
+
+- `POST /v1/projects/group` accepts `{ "name": "onetap", "projects": ["onetap-framework", "onetapai", "onetapweb_t3"] }` and returns `201` with `{ "name": "onetap", "git": false, "repositories": [...] }`. The authenticated request moves 2–10 existing standalone project directories on this Bridge into the named workspace. The names become the repository folder names. Git history, the index, and uncommitted files move together. Old conversations remain stored under their original project names and do not appear in the new workspace.
+- Submit this request only after showing the destination and source folders to the user for confirmation. Busy projects, unsupported Git layouts, and name conflicts return `409`. The Bridge rolls back interrupted moves before exposing a partial workspace. Projects with absolute paths in external tooling may need their paths updated after grouping.
 
 - `POST /v1/projects` accepts `{ "name": "shop", "repositories": [{ "folder": "frontend", "git_url": "owner/frontend" }, { "folder": "api", "git_url": "owner/api" }] }`. Supply 2–10 distinct immediate child folders and omit `git_url` at the project level. The bridge publishes the project after every clone succeeds. Existing single-repository create requests keep their behavior.
 - `GET /v1/projects` and the create response include `repositories` (an array of folder names) for these projects. Files, attachments, tasks and chat history still use the project name. File paths to repositories are relative to the project, for example `frontend/src/index.js`.

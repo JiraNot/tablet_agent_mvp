@@ -75,6 +75,8 @@ class LocalApi(
 
     suspend fun health(): Boolean = healthInfo()?.optBoolean("ok", false) == true
     suspend fun projects(): JSONArray = request("GET", "/v1/projects").getJSONArray("projects")
+    suspend fun groupProjects(name: String, projects: List<String>) = request("POST", "/v1/projects/group",
+        JSONObject().put("name", name).put("projects", JSONArray(projects)))
     suspend fun createProject(name: String, url: String, token: String = "") = request("POST", "/v1/projects",
         JSONObject().put("name", name).put("git_url", url).put("token", token))
     suspend fun createMultiRepositoryProject(name: String, repositories: List<RepositoryClone>, token: String = "") =
@@ -100,7 +102,7 @@ class LocalApi(
     suspend fun cancelTask(taskId: String) = request("POST", "/v1/tasks/${encode(taskId)}/cancel", JSONObject())
     suspend fun files(project: String, dir: String = "."): JSONArray = request("GET", "/v1/projects/${encode(project)}/files?path=${encode(dir)}").getJSONArray("files")
     suspend fun file(project: String, path: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/file?path=${encode(path)}")
-    suspend fun downloadFile(project: String, path: String, openOutput: () -> OutputStream) =
+    suspend fun downloadFile(project: String, path: String, expectedSize: Long? = null, openOutput: () -> OutputStream) =
         withContext(Dispatchers.IO) {
             val url = "$host/v1/projects/${encode(project)}/file/download?path=${encode(path)}"
             val conn = URL(url).openConnection() as HttpURLConnection
@@ -119,9 +121,13 @@ class LocalApi(
                     val message = runCatching { JSONObject(detail).optString("error") }.getOrNull()
                     throw IOException(message?.takeIf { it.isNotBlank() } ?: "Download failed (HTTP $code)")
                 }
-                val size = conn.getHeaderField("Content-Length")?.toLongOrNull()
+                val contentLength = conn.getHeaderField("Content-Length")?.toLongOrNull()
+                val size = expectedSize ?: contentLength
                 if (size == null || size < 0 || conn.getHeaderField("Content-Disposition")?.startsWith("attachment;") != true) {
                     throw IOException("Bridge did not return a file attachment")
+                }
+                if (contentLength != null && contentLength != size) {
+                    throw IOException("File size changed before download. Refresh and try again.")
                 }
                 conn.inputStream.use { input ->
                     openOutput().use { output ->

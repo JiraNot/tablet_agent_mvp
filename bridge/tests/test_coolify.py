@@ -154,10 +154,15 @@ class CoolifyIntegrationTests(unittest.TestCase):
         self.assertIn('studio-staging', ctx)
         self.assertIn('app-pinned-1', ctx)
 
-        # Unlink removes persisted link and context
+        # A configured server still supplies global CLI hints after unlinking.
         ures = self.core.coolify_unlink('controlaistudio')
         self.assertFalse(ures['linked'])
-        self.assertEqual(self.core._build_coolify_context_for_project('controlaistudio'), '')
+        with mock.patch('bridge.core.os.environ', {}):
+            self.assertEqual(self.core._build_coolify_context_for_project('controlaistudio'), '')
+        with mock.patch('bridge.core.os.environ', {'COOLIFY_URL': 'https://coolify.example.com'}):
+            context = self.core._build_coolify_context_for_project('controlaistudio')
+        self.assertIn('No app is linked to this project yet.', context)
+        self.assertNotIn('app-pinned-1', context)
 
     def test_coolify_sync_runtime_and_create_staging_and_cli(self):
         proj = self.core.workspaces / 'controlaistudio'

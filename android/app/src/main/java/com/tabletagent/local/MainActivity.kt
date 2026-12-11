@@ -2,9 +2,12 @@ package com.tabletagent.local
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -35,9 +38,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,6 +78,7 @@ import com.tabletagent.local.ui.InspectedElement
 import com.tabletagent.local.ui.KeyboardAccessoryBar
 import com.tabletagent.local.ui.StarterTemplatesDialog
 import com.tabletagent.local.ui.SecurityAuditDialog
+import com.tabletagent.local.ui.WorkspaceContextMenu
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -169,6 +175,7 @@ fun TabletAgentApp() {
         }
     }
     var createDialog by remember { mutableStateOf(false) }
+    var groupDialog by remember { mutableStateOf(false) }
     var showTemplatesDialog by remember { mutableStateOf(false) }
     var isLaunchingTemplate by remember { mutableStateOf(false) }
     val isInternetConnected by NetworkMonitor.isOnline.collectAsState()
@@ -206,7 +213,11 @@ fun TabletAgentApp() {
     var cliAuthStatus by remember { mutableStateOf(AllCliAuthStatus()) }
     var keySummary by remember { mutableStateOf(SecureSecrets.getSummary(context)) }
     var authBusy by remember { mutableStateOf(false) }
-    var detectedApks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var detectedApks by remember(selectedProject, api) { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var downloadingApk by remember { mutableStateOf(false) }
+    var apkInstallError by remember { mutableStateOf("") }
+    var pendingApkPath by rememberSaveable { mutableStateOf("") }
+    var pendingApkProject by rememberSaveable { mutableStateOf("") }
     var hermesMemoryData by remember { mutableStateOf<JSONObject?>(null) }
     var showHermesMemoryDialog by remember { mutableStateOf(false) }
     var showGitHubSignInDialog by remember { mutableStateOf(false) }
@@ -286,31 +297,88 @@ fun TabletAgentApp() {
         }
     }
 
-    val launchInstallApk: (String) -> Unit = { apkPath ->
-        try {
-            val rootfsWs = java.io.File(context.filesDir, "runtime/rootfs/root/tablet-agent/workspaces/$selectedProject")
-            val candidate1 = java.io.File(rootfsWs, apkPath)
-            val candidate2 = java.io.File(apkPath)
-            val srcFile = if (candidate1.exists()) candidate1 else candidate2
-            val cacheApk = java.io.File(context.cacheDir, "install_${srcFile.name}")
-            if (srcFile.exists()) {
-                srcFile.copyTo(cacheApk, overwrite = true)
+    fun downloadAndInstallApk(project: String, apkPath: String) {
+        downloadingApk = true
+        scope.launch {
+            try {
+                val currentApks = api.listApks(project).objects().sortedByDescending { it.optDouble("updated_at", 0.0) }
+                if (project == selectedProject) detectedApks = currentApks
+                val latestApk = currentApks.firstOrNull()
+                if (latestApk == null || latestApk.optString("path") != apkPath) {
+                    throw java.io.IOException("The available APK changed. Select Install APK again after the list refreshes.")
+                }
+                val expectedSize = latestApk.optLong("size_bytes").takeIf { it > 0 }
+                    ?: throw java.io.IOException("The APK is empty. Rebuild it, then try again.")
+                val targetFile = withContext(Dispatchers.IO) {
+                    val pending = java.io.File.createTempFile("install_", ".apk", context.cacheDir)
+                    val latest = java.io.File(context.cacheDir, "install_latest.apk")
+                    try {
+                        api.downloadFile(project, apkPath, expectedSize) { pending.outputStream() }
+                        if (context.packageManager.getPackageArchiveInfo(pending.path, 0) == null) {
+                            throw java.io.IOException("Android could not read this APK. Rebuild the app and try again.")
+                        }
+                        if (!pending.renameTo(latest)) throw java.io.IOException("Could not save the downloaded APK")
+                        context.cacheDir.listFiles()?.forEach { file ->
+                            if (file != latest && file.name.startsWith("install_") && file.extension == "apk") file.delete()
+                        }
+                        latest
+                    } finally {
+                        pending.delete()
+                    }
+                }
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    context, "${context.packageName}.fileprovider", targetFile
+                )
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    clipData = ClipData.newRawUri("APK", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                if (project == selectedProject) context.startActivity(intent)
+            } catch (e: ActivityNotFoundException) {
+                apkInstallError = "Android's package installer is unavailable. Save the APK from Files and open it in your file manager."
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                apkInstallError = e.message ?: "The APK could not be downloaded or opened."
+            } finally {
+                downloadingApk = false
             }
-            val targetFile = if (cacheApk.exists()) cacheApk else srcFile
-            val uri = androidx.core.content.FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                targetFile
-            )
-            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            notify(e)
         }
+    }
+    val apkInstallSettings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val project = pendingApkProject
+        val path = pendingApkPath
+        pendingApkProject = ""
+        pendingApkPath = ""
+        if (path.isNotBlank() && project == selectedProject) {
+            if (context.packageManager.canRequestPackageInstalls()) downloadAndInstallApk(project, path)
+            else apkInstallError = "Allow OmniDev Tablet to install apps in Android's Install unknown apps settings, then try again."
+        }
+    }
+    val launchInstallApk: (String) -> Unit = install@{ apkPath ->
+        if (downloadingApk || pendingApkPath.isNotEmpty() || selectedProject.isBlank() || apkPath.isBlank()) return@install
+        if (context.packageManager.canRequestPackageInstalls()) {
+            downloadAndInstallApk(selectedProject, apkPath)
+        } else {
+            pendingApkProject = selectedProject
+            pendingApkPath = apkPath
+            try {
+                apkInstallSettings.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", context.packageName, null)))
+            } catch (e: ActivityNotFoundException) {
+                pendingApkProject = ""
+                pendingApkPath = ""
+                apkInstallError = "Android could not open install permissions. Look for Install unknown apps in device settings."
+            }
+        }
+    }
+    if (apkInstallError.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { apkInstallError = "" },
+            title = { Text("Can't install APK") },
+            text = { Text(apkInstallError) },
+            confirmButton = { TextButton(onClick = { apkInstallError = "" }) { Text("OK") } }
+        )
     }
 
     val doExportProject: () -> Unit = {
@@ -504,7 +572,7 @@ fun TabletAgentApp() {
                     }
                     if (selectedProject.isNotBlank()) {
                         if (pollTick % 5 == 0) {
-                            runCatching { api.listApks(selectedProject).objects() }
+                            runCatching { api.listApks(selectedProject).objects().sortedByDescending { it.optDouble("updated_at", 0.0) } }
                                 .onSuccess { detectedApks = it }
                         }
                         val tasksArr = api.tasks(selectedProject)
@@ -790,6 +858,7 @@ fun TabletAgentApp() {
                         onOpenSlm = { showSlmManagerDialog = true },
                         onOpenImageGen = { showImageGenDialog = true },
                         apks = detectedApks,
+                        downloadingApk = downloadingApk,
                         onInstallApk = launchInstallApk,
                         onExportProject = doExportProject,
                         onViewMemory = doViewMemory
@@ -857,6 +926,7 @@ fun TabletAgentApp() {
                                     selectedProject = name; selectedTask = ""; events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                                 },
                                 onCreateOrCloneProject = createOrCloneHandler,
+                                onGroupLocalProjects = { groupDialog = true },
                                 onSignInGitHub = { showGitHubSignInDialog = true },
                                 onLoadGithubRepos = {
                                     val arr = api.serverGithubRepos().optJSONArray("repos") ?: org.json.JSONArray()
@@ -919,6 +989,7 @@ fun TabletAgentApp() {
                                 },
                                 onCommitClick = { gitReviewDialog = true },
                                 apks = detectedApks,
+                                downloadingApk = downloadingApk,
                                 onInstallApk = launchInstallApk,
                                 onExportProject = doExportProject,
                                 onViewMemory = doViewMemory,
@@ -927,6 +998,7 @@ fun TabletAgentApp() {
                                 onRetryLastPrompt = retryLastPromptHandler,
                                 onOpenFileInWorkspace = openFileInWorkspaceHandler,
                                 onProceedPlan = proceedPlanHandler,
+                                loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
                                 onSendPrompt = sendPromptHandler
                             )
                             1 -> BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -945,6 +1017,7 @@ fun TabletAgentApp() {
                                                 selectedProject = name; selectedTask = ""; events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                                             },
                                             onCreateOrCloneProject = createOrCloneHandler,
+                                            onGroupLocalProjects = { groupDialog = true },
                                             onSignInGitHub = { showGitHubSignInDialog = true },
                                             onLoadGithubRepos = {
                                                 val arr = api.serverGithubRepos().optJSONArray("repos") ?: org.json.JSONArray()
@@ -1007,6 +1080,7 @@ fun TabletAgentApp() {
                                             },
                                             onCommitClick = { gitReviewDialog = true },
                                             apks = detectedApks,
+                                            downloadingApk = downloadingApk,
                                             onInstallApk = launchInstallApk,
                                             onExportProject = doExportProject,
                                             onViewMemory = doViewMemory,
@@ -1015,6 +1089,7 @@ fun TabletAgentApp() {
                                             onRetryLastPrompt = retryLastPromptHandler,
                                             onOpenFileInWorkspace = openFileInWorkspaceHandler,
                                             onProceedPlan = proceedPlanHandler,
+                                            loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
                                             onSendPrompt = sendPromptHandler
                                         )
                                     }
@@ -1246,6 +1321,9 @@ fun TabletAgentApp() {
             title = { Text("Open or Clone Project") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { createDialog = false; groupDialog = true }, enabled = !isCloning) {
+                        Text("Group existing Git projects")
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(
                             selected = dialogTab == 0,
@@ -1433,6 +1511,29 @@ fun TabletAgentApp() {
                 }
             },
             dismissButton = { TextButton(onClick = { createDialog = false }, enabled = !isCloning) { Text("Cancel") } }
+        )
+    }
+    if (groupDialog) {
+        val localProjects = projects.filter { it.optBoolean("git") && (it.optJSONArray("repositories")?.length() ?: 0) == 0 }
+            .map { it.getString("name") }
+        GroupProjectsDialog(
+            projects = localProjects,
+            onDismiss = { groupDialog = false },
+            onMove = { name, sources ->
+                val workspace = api.groupProjects(name, sources)
+                projects = (projects.filterNot { it.optString("name") in sources } + workspace)
+                    .sortedBy { it.optString("name") }
+                lastProjectsRaw = ""
+                groupDialog = false
+                selectedProject = name
+                selectedTask = ""
+                isNewChatMode = true
+                tasks = emptyList()
+                events = emptyList()
+                eventCursor = 0
+                fileDir = "."
+                fileName = ""
+            }
         )
     }
     if (showImageGenDialog) {
@@ -1714,6 +1815,81 @@ fun TabletAgentApp() {
         )
     }
     }
+}
+
+@Composable
+private fun GroupProjectsDialog(
+    projects: List<String>,
+    onDismiss: () -> Unit,
+    onMove: suspend (String, List<String>) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf("") }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    var reviewing by remember { mutableStateOf(false) }
+    var moving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val sources = projects.filter { it in selected }
+    val destination = name.trim()
+
+    AlertDialog(
+        onDismissRequest = { if (!moving) onDismiss() },
+        title = { Text(if (reviewing) "Move Git checkouts?" else "Group existing Git projects") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (reviewing) {
+                    Column(Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState())) {
+                        sources.forEach { Text("$it → $destination/$it") }
+                    }
+                    Text("Git branches and local changes move with each checkout. Existing conversations stay under their original project names.")
+                } else {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("New workspace name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Select 2–10 Git projects on this Bridge.")
+                    if (projects.isEmpty()) Text("No standalone Git projects available.")
+                    Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                        projects.forEach { project ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = project in selected,
+                                    enabled = project in selected || sources.size < 10,
+                                    onCheckedChange = { checked -> selected = if (checked) selected + project else selected - project }
+                                )
+                                Text(project)
+                            }
+                        }
+                    }
+                }
+                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !moving && sources.size in 2..10 && destination.isNotEmpty(),
+                onClick = {
+                    if (reviewing) {
+                        moving = true
+                        error = ""
+                        scope.launch {
+                            runCatching { onMove(destination, sources) }
+                                .onFailure { error = it.message ?: "Could not move the Git checkouts" }
+                            moving = false
+                        }
+                    } else reviewing = true
+                }
+            ) { Text(if (moving) "Moving…" else if (reviewing) "Move repositories" else "Review move") }
+        },
+        dismissButton = {
+            TextButton(enabled = !moving, onClick = {
+                if (reviewing) { reviewing = false; error = "" } else onDismiss()
+            }) { Text(if (reviewing) "Back" else "Cancel") }
+        }
+    )
 }
 
 @Composable
@@ -2673,19 +2849,40 @@ private fun FilesScreen(
                         items(files, key = { it.optString("path") }) { f ->
                             val isDir = f.optBoolean("directory")
                             val path = f.optString("path")
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .clickable { if (isDir) onFolder(path) else openFileInTab(path) }
-                                    .padding(vertical = 6.dp, horizontal = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            val clipboard = LocalClipboardManager.current
+                            val open = { if (isDir) onFolder(path) else openFileInTab(path) }
+                            WorkspaceContextMenu(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = open,
+                                menu = { dismiss ->
+                                    DropdownMenuItem(text = { Text(if (isDir) "Open folder" else "Open file") }, onClick = {
+                                        dismiss()
+                                        open()
+                                    })
+                                    DropdownMenuItem(text = { Text("Copy path") }, onClick = {
+                                        clipboard.setText(AnnotatedString(path))
+                                        dismiss()
+                                    })
+                                    if (f.optBoolean("downloadable")) {
+                                        DropdownMenuItem(text = { Text("Download") }, onClick = {
+                                            dismiss()
+                                            onDownload(path)
+                                        })
+                                    }
+                                }
                             ) {
-                                Icon(if (isDir) Icons.Default.Folder else Icons.Default.Description, null, Modifier.size(15.dp),
-                                    tint = if (isDir) Color(0xFFFBBF24) else MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(6.dp))
-                                Text(f.optString("name"), modifier = Modifier.weight(1f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (f.optBoolean("downloadable")) {
-                                    IconButton(onClick = { onDownload(path) }) {
-                                        Icon(Icons.Default.Download, "Download ${f.optString("name")}")
+                                Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 6.dp, horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(if (isDir) Icons.Default.Folder else Icons.Default.Description, null, Modifier.size(15.dp),
+                                        tint = if (isDir) Color(0xFFFBBF24) else MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(f.optString("name"), modifier = Modifier.weight(1f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (f.optBoolean("downloadable")) {
+                                        IconButton(onClick = { onDownload(path) }) {
+                                            Icon(Icons.Default.Download, "Download ${f.optString("name")}")
+                                        }
                                     }
                                 }
                             }

@@ -77,6 +77,88 @@ class MultiRepositoryTests(unittest.TestCase):
         with urlopen(Request(self.url + path, data, headers, method=method), timeout=20) as response:
             return response.read()
 
+    def existing_checkouts(self):
+        for folder, source in zip(self.folders, self.sources.values()):
+            source.rename(self.core.workspaces / folder)
+
+    def test_group_preserves_checkouts_and_scopes_files_and_git(self):
+        self.start_server()
+        self.existing_checkouts()
+        source = self.core.workspaces / 'frontend'
+        self.git(source, 'checkout', '-qb', 'local-work')
+        head = self.git(source, 'rev-parse', 'HEAD')
+        (source / 'index.html').write_text('staged change')
+        self.git(source, 'add', 'index.html')
+        (source / 'index.html').write_text('unstaged change')
+        (source / 'draft.txt').write_text('untracked')
+        status = self.git(source, 'status', '--porcelain')
+        result = json.loads(self.request('/v1/projects/group', 'POST', {'name': 'shop', 'projects': self.folders}))
+        self.assertEqual(result['repositories'], list(self.folders))
+        projects = json.loads(self.request('/v1/projects'))['projects']
+        self.assertEqual([project['name'] for project in projects], ['shop'])
+        moved = self.core.workspaces / 'shop' / 'frontend'
+        self.assertEqual(self.git(moved, 'status', '--porcelain'), status)
+        self.assertEqual(self.git(moved, 'rev-parse', 'HEAD'), head)
+        self.assertEqual(self.git(moved, 'branch', '--show-current'), 'local-work')
+        base = '/v1/projects/shop'
+        self.assertEqual(json.loads(self.request(base + '/file?path=frontend%2Fdraft.txt'))['content'], 'untracked')
+        self.assertTrue(json.loads(self.request(base + '/repos/api/git/status'))['clean'])
+        with patch.object(self.core, 'terminal_start', return_value={'running': True}) as terminal_start:
+            self.request(base + '/repos/shared/terminal/start', 'POST', {})
+            self.assertEqual(str(terminal_start.call_args.args[0]), 'shop~shared')
+        self.addCleanup(self.core.stop_preview, self.core.repository_scope('shop', 'api'))
+        self.request(base + '/repos/api/preview/start', 'POST', {})
+        self.assertEqual(self.request('/preview/shop~api/'), b'api')
+
+    def test_group_rejects_busy_invalid_and_unauthenticated_requests(self):
+        self.start_server()
+        self.existing_checkouts()
+        endpoint = '/v1/projects/group'
+        request = {'name': 'shop', 'projects': self.folders}
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(Request(self.url + endpoint, json.dumps(request).encode(), method='POST'), timeout=5)
+        self.assertEqual(caught.exception.code, 401)
+        caught.exception.close()
+        with self.core.project_request('frontend'):
+            with self.assertRaises(HTTPError) as caught:
+                self.request(endpoint, 'POST', request)
+            self.assertEqual(caught.exception.code, 409)
+            caught.exception.close()
+        for names in (['../frontend', 'api'], ['frontend', 'frontend']):
+            with self.assertRaises(BridgeError):
+                self.core.group_projects('shop', names)
+        alias = self.core.workspaces / 'alias'
+        alias.symlink_to(self.core.workspaces / 'frontend', target_is_directory=True)
+        with self.assertRaises(BridgeError):
+            self.core.group_projects('shop', ['alias', 'api'])
+        with patch.object(self.core, '_worker'):
+            self.core.start_task('frontend', 'Inspect repository', 'plan')
+        with self.assertRaises(BridgeError):
+            self.core.group_projects('shop', list(self.folders))
+        self.assertFalse((self.core.workspaces / 'shop').exists())
+
+    def test_group_rolls_back_failed_move_and_recovers_on_restart(self):
+        self.existing_checkouts()
+        rename = Path.rename
+
+        def fail_second_move(path, target):
+            if path == self.core.workspaces / 'api':
+                raise OSError('simulated rename failure')
+            return rename(path, target)
+
+        with patch.object(Path, 'rename', fail_second_move):
+            with self.assertRaises(BridgeError):
+                self.core.group_projects('shop', list(self.folders))
+        self.assertEqual(sorted(p.name for p in self.core.workspaces.iterdir()), sorted(self.folders))
+
+        stage = self.core.workspaces / '.group-test'
+        pending = stage / 'workspace'
+        pending.mkdir(parents=True)
+        (pending / '.tablet-agent-repositories.json').write_text(json.dumps(self.folders))
+        rename(self.core.workspaces / 'frontend', pending / 'frontend')
+        LocalCore(self.core.home)
+        self.assertEqual(sorted(p.name for p in self.core.workspaces.iterdir()), sorted(self.folders))
+
     def test_clone_list_files_and_scope_git_preview_and_terminal(self):
         self.start_server()
         with self.local_clones():
@@ -148,8 +230,8 @@ class MultiRepositoryTests(unittest.TestCase):
         self.fail('Task did not reach a terminal state')
 
     def test_one_build_verifies_each_changed_repository_including_dirty_files(self):
-        with self.local_clones():
-            self.core.create_project('shop', repositories=self.entries)
+        self.existing_checkouts()
+        self.core.group_projects('shop', list(self.folders))
         root = self.core.workspaces / 'shop'
         (root / 'frontend' / 'index.html').write_text('already dirty', encoding='utf-8')
         verifier_folders = []

@@ -330,19 +330,30 @@
       <form method="dialog" class="stack-form" id="newProjectForm">
         <label for="newProjName">Project Name</label>
         <input id="newProjName" type="text" required autofocus placeholder="my-app">
-        <label for="newProjGit">Git Clone URL (optional)</label>
-        <input id="newProjGit" type="url" placeholder="https://github.com/user/repo.git">
-        <label for="newProjTemplate">Starter Template (if no Git URL)</label>
-        <select id="newProjTemplate">
-          <option value="">Empty Workspace</option>
-          <option value="react_vite">React + Vite + Tailwind</option>
-          <option value="pwa_notes">Mobile PWA Notes</option>
-          <option value="data_dashboard">Data Dashboard (Chart.js)</option>
-          <option value="fastapi_sqlite">FastAPI + SQLite (Python)</option>
+        <label for="newProjSource">Workspace source</label>
+        <select id="newProjSource">
+          <option value="new">New workspace or clone</option>
+          <option value="local">Group existing Git projects</option>
         </select>
-        <label for="newProjRepositories">Multiple repositories (optional)</label>
-        <textarea id="newProjRepositories" rows="3" placeholder="frontend owner/frontend&#10;api owner/api&#10;shared owner/shared"></textarea>
-        <small>Enter one folder and GitHub URL per line. Leave the single Git URL and starter template empty.</small>
+        <div id="newProjLocalFields" hidden>
+          <small>Select 2–10 projects to move into this workspace. Their Git branches and local changes move with them.</small>
+          <div id="newProjLocalList" class="stack-list" role="group" aria-label="Existing Git projects"></div>
+        </div>
+        <div id="newProjCloneFields" class="project-clone-fields">
+          <label for="newProjGit">Git Clone URL (optional)</label>
+          <input id="newProjGit" type="url" placeholder="https://github.com/user/repo.git">
+          <label for="newProjTemplate">Starter Template (if no Git URL)</label>
+          <select id="newProjTemplate">
+            <option value="">Empty Workspace</option>
+            <option value="react_vite">React + Vite + Tailwind</option>
+            <option value="pwa_notes">Mobile PWA Notes</option>
+            <option value="data_dashboard">Data Dashboard (Chart.js)</option>
+            <option value="fastapi_sqlite">FastAPI + SQLite (Python)</option>
+          </select>
+          <label for="newProjRepositories">Multiple repositories (optional)</label>
+          <textarea id="newProjRepositories" rows="3" placeholder="frontend owner/frontend&#10;api owner/api&#10;shared owner/shared"></textarea>
+          <small>Enter one folder and GitHub URL per line. Leave the single Git URL and starter template empty.</small>
+        </div>
         <div class="modal-actions">
           <button type="button" class="ghost-btn" data-close="dlgProject">Cancel</button>
           <button type="submit" class="primary-btn">Create</button>

@@ -1250,10 +1250,34 @@ $('promptInput').addEventListener('input', () => {
 });
 
 // New Project
+function renderProjectSource() {
+  const local = $('newProjSource').value === 'local';
+  $('newProjLocalFields').hidden = !local;
+  $('newProjCloneFields').hidden = local;
+  $('newProjGit').disabled = local;
+}
+
 $('btnNewProject').addEventListener('click', () => {
+  const list = $('newProjLocalList');
+  list.textContent = '';
+  for (const project of state.projects.filter((p) => p.git && !p.repositories?.length)) {
+    const label = document.createElement('label');
+    label.className = 'local-project-choice';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = project.name;
+    const name = document.createElement('span');
+    name.textContent = project.name;
+    label.appendChild(checkbox);
+    label.appendChild(name);
+    list.appendChild(label);
+  }
+  if (!list.children.length) list.textContent = 'No standalone Git projects available.';
+  renderProjectSource();
   switchProjTab('custom');
   $('dlgProject').showModal();
 });
+$('newProjSource').addEventListener('change', renderProjectSource);
 
 function switchProjTab(tab) {
   document.querySelectorAll('[data-proj-tab]').forEach((b) => {
@@ -1322,7 +1346,16 @@ $('btnLoadGithubRepos').addEventListener('click', () => safeRun(async () => {
 $('newProjectForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const submitBtn = $('newProjectForm').querySelector('button[type="submit"]');
+  if (submitBtn?.disabled) return;
   const name = $('newProjName').value.trim();
+  if (!name) return;
+  const local = $('newProjSource').value === 'local';
+  const projects = local ? Array.from($('newProjLocalList').querySelectorAll('input:checked'), (input) => input.value) : [];
+  if (local) {
+    if (projects.length < 2 || projects.length > 10) return showToast('Select 2–10 Git projects.');
+    const paths = projects.map((project) => `${project} → ${name}/${project}`).join('\n');
+    if (!window.confirm(`Move these Git checkouts?\n\n${paths}\n\nExisting conversations stay under their original project names.`)) return;
+  }
   const gitUrl = $('newProjGit').value.trim();
   const tpl = $('newProjTemplate').value;
   const lines = $('newProjRepositories').value.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -1330,21 +1363,22 @@ $('newProjectForm').addEventListener('submit', async (e) => {
     const [folder, git_url, extra] = line.split(/\s+/);
     return !git_url || extra ? null : { folder, git_url };
   });
-  if (repositories.length && (repositories.length < 2 || repositories.length > 10 || repositories.includes(null) || gitUrl || tpl)) {
+  if (!local && repositories.length && (repositories.length < 2 || repositories.length > 10 || repositories.includes(null) || gitUrl || tpl)) {
     return showToast('Enter 2–10 lines of folder and Git URL. Leave the single URL and template empty.');
   }
-  if (!name) return;
-  if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Creating…'; }
+  if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = local ? 'Moving…' : 'Creating…'; }
   let created = false;
   try {
-    await api('POST', '/v1/projects', repositories.length ? { name, repositories } : { name, git_url: gitUrl });
+    if (local) await api('POST', '/v1/projects/group', { name, projects });
+    else await api('POST', '/v1/projects', repositories.length ? { name, repositories } : { name, git_url: gitUrl });
     created = true;
-    if (!gitUrl && tpl) {
+    if (!local && !gitUrl && tpl) {
       await api('POST', '/v1/templates/init', { project: name, template_id: tpl });
     }
     state.selectedProject = name;
     localStorage.setItem('omnidev_project', name);
     $('newProjectForm').reset();
+    renderProjectSource();
     $('dlgProject').close();
     await bootstrap();
     showToast(`Created ${name}`);

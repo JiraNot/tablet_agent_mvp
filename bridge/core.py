@@ -37,6 +37,7 @@ MAX_EVENTS_PER_TASK = 2500
 VERIFICATION_SETUP_MESSAGE = 'Add a build or test script in package.json, or Python tests, to enable automatic verification.'
 NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,69}$')
 REPOSITORY_MANIFEST = '.tablet-agent-repositories.json'
+GROUP_STAGE_PREFIX = '.group-'
 INTERNAL_FILE_DIRS = {'.git', 'node_modules', '.next', '.gradle', '.venv'}
 BRANCH_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}$')
 DESTRUCTIVE_CMD_RE = re.compile(
@@ -528,6 +529,8 @@ class LocalCore:
         self.token_path = self.home / 'device_token'
         self.token = self._load_token()
         self.lock = threading.RLock()
+        self.project_requests: dict[str, int] = {}
+        self._recover_project_groups()
         self.procs: dict[str, subprocess.Popen] = {}
         self.app_server_turns: dict[str, tuple[subprocess.Popen, str, str]] = {}
         self.thread_candidates: dict[str, str] = {}
@@ -974,6 +977,10 @@ class LocalCore:
         return out
 
     def projects(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return self._list_projects()
+
+    def _list_projects(self) -> list[dict[str, Any]]:
         ans = []
         for p in sorted(self.workspaces.iterdir()):
             if p.is_dir() and not p.is_symlink() and NAME_RE.fullmatch(p.name):
@@ -986,6 +993,108 @@ class LocalCore:
                     item['repositories'] = repos
                 ans.append(item)
         return ans
+
+    @contextmanager
+    def project_request(self, project: str):
+        with self.lock:
+            self.project_requests[project] = self.project_requests.get(project, 0) + 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.project_requests[project] -= 1
+                if not self.project_requests[project]:
+                    del self.project_requests[project]
+
+    def group_projects(self, name: str, projects: Any) -> dict[str, Any]:
+        if not NAME_RE.fullmatch(name):
+            raise BridgeError('Invalid workspace name')
+        if not isinstance(projects, list) or not 2 <= len(projects) <= 10 or any(
+            not isinstance(project, str) or not self._valid_repository_folder(project) for project in projects
+        ):
+            raise BridgeError('Select 2–10 existing Git projects')
+        names = {project.casefold() for project in projects}
+        if len(names) != len(projects) or name.casefold() in names:
+            raise BridgeError('Use distinct project names and a new workspace name', 409)
+
+        with self.lock:
+            target = self.workspaces / name
+            if any(path.name.casefold() == name.casefold() for path in self.workspaces.iterdir()):
+                raise BridgeError('Workspace name already exists', 409)
+            if {name, *projects}.intersection(self.project_requests):
+                raise BridgeError('A selected project or the destination is busy. Try again shortly.', 409)
+            if any(self.workspaces.glob(f'{GROUP_STAGE_PREFIX}*')):
+                raise BridgeError('A previous grouping needs recovery before starting another one', 409)
+            with self._db() as db:
+                placeholders = ','.join('?' for _ in projects)
+                statuses = ','.join('?' for _ in TERMINAL)
+                busy = db.execute(
+                    f'SELECT project FROM tasks WHERE project IN ({placeholders}) AND status NOT IN ({statuses}) LIMIT 1',
+                    (*projects, *TERMINAL),
+                ).fetchone()
+            if busy:
+                raise BridgeError(f'Finish or cancel the active task in {busy["project"]} before grouping', 409)
+
+            for project in projects:
+                base = self._project(project)
+                if Path(__file__).resolve().is_relative_to(base):
+                    raise BridgeError(f'{project} contains the running Bridge and cannot be moved', 409)
+                git_dir = base / '.git'
+                worktrees = git_dir / 'worktrees'
+                shared_objects = git_dir / 'objects' / 'info' / 'alternates'
+                if (self._repository_names(base) or git_dir.is_symlink() or not git_dir.is_dir()
+                        or not (git_dir / 'HEAD').is_file() or not (git_dir / 'objects').is_dir()
+                        or (git_dir / 'objects').is_symlink()
+                        or (worktrees.is_dir() and any(worktrees.iterdir()))
+                        or shared_objects.exists() or shared_objects.is_symlink()
+                        or (git_dir / 'commondir').exists()):
+                    raise BridgeError(f'{project} must be a standalone Git checkout with no linked worktrees', 409)
+                for sessions in (self.previews, self.terminals):
+                    item = sessions.get(project)
+                    if item and item['process'].poll() is None:
+                        raise BridgeError(f'Stop the preview and terminal in {project} before grouping', 409)
+
+            stage = Path(tempfile.mkdtemp(prefix=GROUP_STAGE_PREFIX, dir=self.workspaces))
+            pending = stage / 'workspace'
+            try:
+                pending.mkdir()
+                manifest = stage / 'manifest.tmp'
+                manifest.write_text(json.dumps(projects), encoding='utf-8')
+                manifest.rename(pending / REPOSITORY_MANIFEST)
+                for project in projects:
+                    (self.workspaces / project).rename(pending / project)
+                pending.rename(target)
+            except OSError as exc:
+                self._restore_project_group(stage)
+                raise BridgeError('Could not move the selected repositories. The original folders were restored.', 409) from exc
+            stage.rmdir()
+            return {'name': name, 'git': False, 'repositories': projects}
+
+    def _restore_project_group(self, stage: Path):
+        pending = stage / 'workspace'
+        try:
+            if stage.is_symlink() or pending.is_symlink():
+                raise OSError('Invalid grouping directory')
+            if pending.is_dir():
+                manifest = pending / REPOSITORY_MANIFEST
+                names = self._repository_names(pending)
+                moves = [(path, self.workspaces / path.name) for path in pending.iterdir() if path != manifest]
+                for path, target in moves:
+                    if (path.name not in names or path.is_symlink() or not path.is_dir()
+                            or target.exists() or target.is_symlink()):
+                        raise OSError('Cannot restore checkout safely')
+                for path, target in moves:
+                    path.rename(target)
+                manifest.unlink(missing_ok=True)
+                pending.rmdir()
+            (stage / 'manifest.tmp').unlink(missing_ok=True)
+            stage.rmdir()
+        except (OSError, BridgeError) as exc:
+            raise BridgeError(f'Could not restore repositories automatically. Check {stage.name} in workspaces.', 409) from exc
+
+    def _recover_project_groups(self):
+        for stage in self.workspaces.glob(f'{GROUP_STAGE_PREFIX}*'):
+            self._restore_project_group(stage)
 
     @staticmethod
     def _github_auth_git_args(gh_token: str) -> list[str]:
@@ -2091,10 +2200,15 @@ class LocalCore:
         p_name = target_name or zp.stem.split('_')[0]
         if not NAME_RE.fullmatch(p_name):
             p_name = 'imported_app'
+        with self.project_request(p_name):
+            return self._import_project_at(zp, p_name)
+
+    def _import_project_at(self, zp: Path, p_name: str) -> dict[str, Any]:
         dest = self.workspaces / p_name
-        if dest.exists():
-            raise BridgeError(f'Project "{p_name}" already exists', 409)
-        dest.mkdir(parents=True, exist_ok=True)
+        with self.lock:
+            if dest.exists() or dest.is_symlink():
+                raise BridgeError(f'Project "{p_name}" already exists', 409)
+            dest.mkdir()
         file_count = 0
         state_data = None
         with zipfile.ZipFile(zp, 'r') as zf:
@@ -2144,12 +2258,9 @@ class LocalCore:
                         })
                     except OSError:
                         pass
-        return apks
+        return sorted(apks, key=lambda apk: (-apk['updated_at'], apk['path']))
 
     def start_task(self, project: str, prompt: str, mode: str = 'build', agent: str = 'codex', model: str = '', task_id: str | None = None, use_worktree: bool = False) -> dict[str, Any]:
-        repositories = self._repository_names(self._project(project))
-        if repositories and use_worktree:
-            raise BridgeError('Project worktrees are unavailable for multiple repositories')
         if mode not in ALLOWED_MODES:
             raise BridgeError('Mode must be plan or build')
         if agent not in self.adapters:
@@ -2167,6 +2278,9 @@ class LocalCore:
         turn_prompt_to_use = prompt
         queued_task = False
         with self.lock:
+            repositories = self._repository_names(self._project(project))
+            if repositories and use_worktree:
+                raise BridgeError('Project worktrees are unavailable for multiple repositories')
             with self._db() as db:
                 if clean_tid:
                     same_busy = db.execute(
@@ -3965,13 +4079,16 @@ class LocalCore:
         if not NAME_RE.fullmatch(target_name) or target_name in {'.', '..'}:
             raise BridgeError('Invalid new project name')
         target = self.workspaces / target_name
-        if target.exists():
+        if target.exists() or target.is_symlink():
             raise BridgeError('Target project name already exists', 409)
         self._stop_project_tools(project)
-        base.rename(target)
-        with self._db() as db:
-            db.execute('UPDATE tasks SET project=? WHERE project=?', (target_name, project))
-            db.execute('UPDATE agent_threads SET project=? WHERE project=?', (target_name, project))
+        with self.lock:
+            if target.exists() or target.is_symlink():
+                raise BridgeError('Target project name already exists', 409)
+            base.rename(target)
+            with self._db() as db:
+                db.execute('UPDATE tasks SET project=? WHERE project=?', (target_name, project))
+                db.execute('UPDATE agent_threads SET project=? WHERE project=?', (target_name, project))
         return {'renamed': True, 'old_name': project, 'name': target_name}
 
     def _stop_project_tools(self, project: str):

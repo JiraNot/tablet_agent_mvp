@@ -41,6 +41,7 @@ AI agents should read these documents **before modifying code**, and update the 
 - Landscape tablet layout: chat and preview side-by-side when width is at least 850dp.
 - Local Python HTTP bridge on `127.0.0.1:8765`, with a 32-byte-class random device bearer token and Android Keystore encryption of stored token.
 - GitHub repo clone into `~/tablet-agent/workspaces/<project>` and project creation with `git init`.
+- **Group existing Git projects** in Web or Android to move 2–10 local checkouts into one workspace. Run Agent tasks across the workspace and select an individual checkout for Git, Terminal, or Preview.
 - Codex CLI non-interactive `codex exec --json`; plan runs in read-only mode, build runs workspace-write mode. No dangerous bypass flags.
 - Codex JSONL event adapter, persisted per-project session IDs and `codex exec resume` follow-up support.
 - SQLite persisted task history, event log, and approvals table with cursor pagination and interruption detection.

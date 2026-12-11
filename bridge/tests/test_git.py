@@ -1,4 +1,5 @@
 import json, os, pathlib, shutil, subprocess, sys, tempfile, threading, unittest
+from unittest import mock
 from urllib.request import Request, urlopen
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from core import LocalCore, BridgeError
@@ -220,10 +221,23 @@ class GitTests(unittest.TestCase):
         with self.assertRaises(BridgeError):
             self.core.create_project('proj_bad_url', 'https://malicious.com/repo.git')
 
-        # Helpful error on private repo without token
-        with self.assertRaises(BridgeError) as ctx:
-            self.core.create_project('proj_private', 'https://github.com/nonexistent-user-12345/private-repo-67890.git')
-        self.assertIn('Repository not found or private', str(ctx.exception))
+        failed_clone = subprocess.CompletedProcess([], 128, stdout='', stderr='remote: Repository not found.')
+        cases = (
+            ('', 'Repository not found or private'),
+            ('fixture-token', 'Repository not found or access denied with connected GitHub token'),
+        )
+        for token, message in cases:
+            with self.subTest(authenticated=bool(token)):
+                with mock.patch('core.os.environ', {}), mock.patch('core.subprocess.run', return_value=failed_clone) as run:
+                    with self.assertRaisesRegex(BridgeError, message) as ctx:
+                        self.core.create_project('proj_private', 'example/private-repo', token=token)
+                self.assertEqual(ctx.exception.status, 404)
+                run.assert_called_once()
+                args = run.call_args.args[0]
+                self.assertEqual(args[:2], ['git', 'clone'])
+                self.assertEqual(args[-3:], ['--', 'https://github.com/example/private-repo.git', str(self.core.workspaces / 'proj_private')])
+                self.assertEqual('-c' in args, bool(token))
+                self.assertEqual(run.call_args.kwargs['env']['GIT_TERMINAL_PROMPT'], '0')
 
     def test_git_push_token_and_fine_grained_token_redaction(self):
         # Invalid remote should fail cleanly

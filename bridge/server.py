@@ -217,6 +217,14 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self):
         path=urlsplit(self.path)
         seg=[unquote(x) for x in path.path.split('/') if x]
+        if len(seg) >= 3 and seg[:2] == ['v1', 'projects'] and not (
+            self.command == 'POST' and len(seg) == 3 and seg[2] in ('group', 'import')
+        ):
+            with self.core.project_request(seg[2]):
+                return self._dispatch_route(path, seg)
+        return self._dispatch_route(path, seg)
+
+    def _dispatch_route(self, path, seg):
         q=parse_qs(path.query)
         if self.command=='GET' and path.path=='/health':
             runtime='embedded' if os.getenv('TABLET_AGENT_EMBEDDED')=='1' else 'termux'
@@ -298,15 +306,22 @@ class Handler(BaseHTTPRequestHandler):
             if method=='GET':return self.reply(200,{'projects':self.core.projects()})
             if method=='POST':
                 obj=self._body()
-                return self.reply(201,self.core.create_project(
-                    str(obj.get('name','')),str(obj.get('git_url','')),str(obj.get('token','')),obj.get('repositories')
-                ))
+                name = str(obj.get('name', ''))
+                with self.core.project_request(name):
+                    return self.reply(201, self.core.create_project(
+                        name, str(obj.get('git_url', '')), str(obj.get('token', '')), obj.get('repositories')
+                    ))
+        if seg==['v1','projects','group'] and method=='POST':
+            obj=self._body()
+            return self.reply(201, self.core.group_projects(str(obj.get('name', '')), obj.get('projects')))
         if seg==['v1','projects','import'] and method=='POST':
             obj=self._body()
             return self.reply(201,self.core.import_project(str(obj.get('zip_path','')), str(obj.get('name','')) or None))
         if seg==['v1','templates','init'] and method=='POST':
             obj=self._body()
-            return self.reply(201,self.core.templates_init(str(obj.get('project','')), str(obj.get('template_id','react_vite'))))
+            project = str(obj.get('project', ''))
+            with self.core.project_request(project):
+                return self.reply(201, self.core.templates_init(project, str(obj.get('template_id','react_vite'))))
         if seg==['v1','agents'] and method=='GET':
             return self.reply(200,{'agents':self.core.available_agents()})
         if seg==['v1','slm','status'] and method=='GET':

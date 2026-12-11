@@ -3,6 +3,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -197,17 +198,22 @@ class WebUiTests(unittest.TestCase):
 
     def test_github_repos_unconfigured_and_auth_status(self):
         import json
-        req_gh = Request(self.base + '/v1/github/repos', headers={'Authorization': 'Bearer ' + self.core.token})
-        with self.assertRaises(HTTPError) as e:
-            urlopen(req_gh, timeout=4)
-        self.assertEqual(e.exception.code, 400)
+        headers = {'Authorization': 'Bearer ' + self.core.token}
+        with mock.patch('core.os.environ', {}):
+            req_gh = Request(self.base + '/v1/github/repos', headers=headers)
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(req_gh, timeout=4)
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
 
-        req_auth = Request(self.base + '/v1/server/auth-status', headers={'Authorization': 'Bearer ' + self.core.token})
-        with urlopen(req_auth, timeout=4) as resp:
-            self.assertEqual(resp.status, 200)
-            data = json.loads(resp.read())
-            for k in ('codex', 'claude', 'agy', 'github'):
-                self.assertIn(k, data)
+            req_auth = Request(self.base + '/v1/server/auth-status', headers=headers)
+            with urlopen(req_auth, timeout=4) as response:
+                self.assertEqual(response.status, 200)
+                data = json.load(response)
+        for provider in ('codex', 'claude', 'agy', 'github'):
+            self.assertIn(provider, data)
+        self.assertFalse(data['github']['signed_in'])
+
 
 
 if __name__ == '__main__':

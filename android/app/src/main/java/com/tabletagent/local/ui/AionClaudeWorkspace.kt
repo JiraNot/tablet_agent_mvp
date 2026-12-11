@@ -35,6 +35,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -58,6 +60,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -677,6 +681,7 @@ fun ClaudeCodeTopBar(
     onOpenSlm: () -> Unit = {},
     onOpenImageGen: () -> Unit = {},
     apks: List<JSONObject> = emptyList(),
+    downloadingApk: Boolean = false,
     onInstallApk: (String) -> Unit = {},
     onExportProject: () -> Unit = {},
     onViewMemory: () -> Unit = {},
@@ -1017,7 +1022,7 @@ fun ClaudeCodeTopBar(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(MaterialTheme.colorScheme.tertiaryContainer)
-                                .clickable { onInstallApk(firstApk.optString("path")) }
+                                .clickable(enabled = !downloadingApk) { onInstallApk(firstApk.optString("path")) }
                                 .padding(horizontal = 7.dp, vertical = 5.dp)
                         ) {
                             Icon(
@@ -1028,7 +1033,7 @@ fun ClaudeCodeTopBar(
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                "Install APK",
+                                if (downloadingApk) "Downloading…" else "Install APK",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
@@ -1288,6 +1293,7 @@ fun AionClaudeAgentPane(
     projects: List<JSONObject>,
     onSelectProject: (String) -> Unit,
     onCreateOrCloneProject: (name: String, gitUrl: String) -> Unit = { _, _ -> },
+    onGroupLocalProjects: () -> Unit = {},
     onSignInGitHub: () -> Unit = {},
     onLoadGithubRepos: (suspend () -> List<GitHubRepoItem>)? = null,
     cloningProject: Boolean = false,
@@ -1305,6 +1311,7 @@ fun AionClaudeAgentPane(
     onDeny: (String) -> Unit,
     onCommitClick: () -> Unit,
     apks: List<JSONObject> = emptyList(),
+    downloadingApk: Boolean = false,
     onInstallApk: (String) -> Unit = {},
     onExportProject: () -> Unit = {},
     onViewMemory: () -> Unit = {},
@@ -1314,6 +1321,7 @@ fun AionClaudeAgentPane(
     onRetryLastPrompt: (() -> Unit)? = null,
     onOpenFileInWorkspace: ((String) -> Unit)? = null,
     onProceedPlan: (() -> Unit)? = null,
+    loadSkills: suspend (String) -> List<JSONObject>,
     onSendPrompt: ((String) -> Unit)? = null
 ) {
     val rawAgents = if (agents.isNotEmpty()) agents.map {
@@ -1349,6 +1357,15 @@ fun AionClaudeAgentPane(
     val selectedAgentDisplay = visibleAgents.firstOrNull { it.first == selectedAgent }?.second ?: selectedAgent
 
     val context = LocalContext.current
+    val composerFocus = remember { FocusRequester() }
+    var editorValue by remember { mutableStateOf(TextFieldValue(prompt, TextRange(prompt.length))) }
+    val promptValue = editorValue.takeIf { it.text == prompt } ?: TextFieldValue(prompt, TextRange(prompt.length))
+    val insertSkill: (String) -> Unit = { command ->
+        val draft = "$command "
+        editorValue = TextFieldValue(draft, TextRange(draft.length))
+        onPrompt(draft)
+        composerFocus.requestFocus()
+    }
     var attachments by remember { mutableStateOf<List<AttachmentItem>>(emptyList()) }
     var showQuickAttachDialog by remember { mutableStateOf(false) }
     var showWorkspaceFileDialog by remember { mutableStateOf(false) }
@@ -1849,6 +1866,9 @@ fun AionClaudeAgentPane(
                                         Text("New / Clone", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                                     }
                                 }
+                                if (projects.count { it.optBoolean("git") } >= 2) {
+                                    TextButton(onClick = onGroupLocalProjects) { Text("Group existing Git projects") }
+                                }
                             }
 
                             1 -> {
@@ -2132,13 +2152,14 @@ fun AionClaudeAgentPane(
                             Spacer(Modifier.width(10.dp))
                             Button(
                                 onClick = { onInstallApk(firstApk.optString("path")) },
+                                enabled = !downloadingApk,
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 modifier = Modifier.height(34.dp)
                             ) {
                                 Icon(Icons.Default.Download, null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(5.dp))
-                                Text("1-Click Install", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                Text(if (downloadingApk) "Downloading…" else "1-Click Install", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -2154,8 +2175,11 @@ fun AionClaudeAgentPane(
                 ) {
                     Column(Modifier.padding(14.dp)) {
                         OutlinedTextField(
-                            value = prompt,
-                            onValueChange = onPrompt,
+                            value = promptValue,
+                            onValueChange = {
+                                editorValue = it
+                                if (it.text != prompt) onPrompt(it.text)
+                            },
                             placeholder = {
                                 Text(
                                     "$selectedAgentDisplay — Send a message, attach files, or build in ${selectedProject.ifEmpty { "project" }}...",
@@ -2169,9 +2193,11 @@ fun AionClaudeAgentPane(
                                 focusedContainerColor = Color.Transparent,
                                 unfocusedContainerColor = Color.Transparent
                             ),
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp).focusRequester(composerFocus),
                             maxLines = 6
                         )
+
+                        SlashSkillSuggestions(prompt, selectedProject, loadSkills, insertSkill)
 
                         AttachmentChipsRow(
                             attachments = attachments,
@@ -2183,20 +2209,192 @@ fun AionClaudeAgentPane(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            FilledTonalIconButton(
-                                onClick = { showQuickAttachDialog = true },
-                                modifier = Modifier.size(32.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
                             ) {
-                                Icon(Icons.Default.Add, contentDescription = "Attach", modifier = Modifier.size(16.dp))
-                            }
+                                FilledTonalIconButton(
+                                    onClick = { showQuickAttachDialog = true },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = "Attach", modifier = Modifier.size(16.dp))
+                                }
 
-                            Spacer(Modifier.width(8.dp))
+                                Spacer(Modifier.width(8.dp))
 
-                            // Project selector pill inside composer footer
-                            Box {
+                                // Project selector pill inside composer footer
+                                Box {
+                                    Surface(
+                                        onClick = { projectMenuExpanded = true },
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.FolderOpen,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                selectedProject.ifEmpty { "Select project" },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Icon(
+                                                Icons.Default.ArrowDropDown,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    DropdownMenu(
+                                        expanded = projectMenuExpanded,
+                                        onDismissRequest = { projectMenuExpanded = false }
+                                    ) {
+                                        projects.forEach { obj ->
+                                            val name = obj.optString("name")
+                                            DropdownMenuItem(
+                                                text = { Text(name) },
+                                                onClick = {
+                                                    onSelectProject(name)
+                                                    projectMenuExpanded = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.weight(1f))
+
+                                // Aion Mid-Conversation Agent Switcher Dropdown Pill
+                                Box {
+                                    Surface(
+                                        onClick = { agentMenuExpanded = true },
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.SmartToy,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(13.dp),
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                when (selectedAgent) {
+                                                    "codex" -> "Codex"
+                                                    "claude" -> "Claude"
+                                                    "antigravity" -> "Antigravity"
+                                                    "slm" -> "Local SLM"
+                                                    else -> selectedAgent
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Icon(
+                                                Icons.Default.ArrowDropDown,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                    }
+                                    DropdownMenu(
+                                        expanded = agentMenuExpanded,
+                                        onDismissRequest = { agentMenuExpanded = false }
+                                    ) {
+                                        visibleAgents.forEach { (aName, aDisplay, _) ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Text(
+                                                            aDisplay,
+                                                            fontWeight = if (aName == selectedAgent) FontWeight.Bold else FontWeight.Normal
+                                                        )
+                                                        if (aName == selectedAgent) {
+                                                            Spacer(Modifier.width(6.dp))
+                                                            Text("active", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                                        }
+                                                    }
+                                                },
+                                                onClick = {
+                                                    onSelectAgent(aName)
+                                                    onSelectModel("default")
+                                                    agentMenuExpanded = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.width(6.dp))
+
+                                // Model Dropdown Pill
+                                Box {
+                                    Surface(
+                                        onClick = { modelMenuExpanded = true },
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Memory,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(13.dp),
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                selectedModel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Icon(
+                                                Icons.Default.ArrowDropDown,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                    }
+                                    DropdownMenu(
+                                        expanded = modelMenuExpanded,
+                                        onDismissRequest = { modelMenuExpanded = false }
+                                    ) {
+                                        models.forEach { m ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        m,
+                                                        fontWeight = if (m == selectedModel) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                },
+                                                onClick = {
+                                                    onSelectModel(m)
+                                                    modelMenuExpanded = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(Modifier.width(6.dp))
+
+                                // Mode Toggle Pill (Build vs Plan)
                                 Surface(
-                                    onClick = { projectMenuExpanded = true },
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    onClick = { onMode(if (mode == "build") "plan" else "build") },
+                                    color = if (mode == "build") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
                                     Row(
@@ -2204,207 +2402,41 @@ fun AionClaudeAgentPane(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                     ) {
                                         Icon(
-                                            Icons.Default.FolderOpen,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(14.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(
-                                            selectedProject.ifEmpty { "Select project" },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        Icon(
-                                            Icons.Default.ArrowDropDown,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(14.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                                DropdownMenu(
-                                    expanded = projectMenuExpanded,
-                                    onDismissRequest = { projectMenuExpanded = false }
-                                ) {
-                                    projects.forEach { obj ->
-                                        val name = obj.optString("name")
-                                        DropdownMenuItem(
-                                            text = { Text(name) },
-                                            onClick = {
-                                                onSelectProject(name)
-                                                projectMenuExpanded = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-
-                            Spacer(Modifier.weight(1f))
-
-                            // Aion Mid-Conversation Agent Switcher Dropdown Pill
-                            Box {
-                                Surface(
-                                    onClick = { agentMenuExpanded = true },
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Default.SmartToy,
+                                            if (mode == "build") Icons.Default.Build else Icons.Default.Description,
                                             contentDescription = null,
                                             modifier = Modifier.size(13.dp),
-                                            tint = MaterialTheme.colorScheme.primary
+                                            tint = if (mode == "build") MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
                                         )
                                         Spacer(Modifier.width(4.dp))
                                         Text(
-                                            when (selectedAgent) {
-                                                "codex" -> "Codex"
-                                                "claude" -> "Claude"
-                                                "antigravity" -> "Antigravity"
-                                                "slm" -> "Local SLM"
-                                                else -> selectedAgent
-                                            },
+                                            if (mode == "build") "Build" else "Plan",
                                             style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        Icon(
-                                            Icons.Default.ArrowDropDown,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(14.dp)
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (mode == "build") MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
                                         )
                                     }
                                 }
-                                DropdownMenu(
-                                    expanded = agentMenuExpanded,
-                                    onDismissRequest = { agentMenuExpanded = false }
-                                ) {
-                                    visibleAgents.forEach { (aName, aDisplay, _) ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Text(
-                                                        aDisplay,
-                                                        fontWeight = if (aName == selectedAgent) FontWeight.Bold else FontWeight.Normal
-                                                    )
-                                                    if (aName == selectedAgent) {
-                                                        Spacer(Modifier.width(6.dp))
-                                                        Text("active", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                                    }
-                                                }
-                                            },
-                                            onClick = {
-                                                onSelectAgent(aName)
-                                                onSelectModel("default")
-                                                agentMenuExpanded = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
 
-                            Spacer(Modifier.width(6.dp))
+                                Spacer(Modifier.width(8.dp))
 
-                            // Model Dropdown Pill
-                            Box {
-                                Surface(
-                                    onClick = { modelMenuExpanded = true },
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Memory,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(13.dp),
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(
-                                            selectedModel,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        Icon(
-                                            Icons.Default.ArrowDropDown,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                }
-                                DropdownMenu(
-                                    expanded = modelMenuExpanded,
-                                    onDismissRequest = { modelMenuExpanded = false }
-                                ) {
-                                    models.forEach { m ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    m,
-                                                    fontWeight = if (m == selectedModel) FontWeight.Bold else FontWeight.Normal
-                                                )
-                                            },
-                                            onClick = {
-                                                onSelectModel(m)
-                                                modelMenuExpanded = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-
-                            Spacer(Modifier.width(6.dp))
-
-                            // Mode Toggle Pill (Build vs Plan)
-                            Surface(
-                                onClick = { onMode(if (mode == "build") "plan" else "build") },
-                                color = if (mode == "build") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                // Voice Input Button
+                                IconButton(
+                                    onClick = { onVoiceInput() },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
                                 ) {
                                     Icon(
-                                        if (mode == "build") Icons.Default.Build else Icons.Default.Description,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(13.dp),
-                                        tint = if (mode == "build") MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        if (mode == "build") "Build" else "Plan",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (mode == "build") MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer
+                                        Icons.Default.Mic,
+                                        contentDescription = "Voice Input",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
+
+                                Spacer(Modifier.width(6.dp))
                             }
-
-                            Spacer(Modifier.width(8.dp))
-
-                            // Voice Input Button
-                            IconButton(
-                                onClick = { onVoiceInput() },
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                Icon(
-                                    Icons.Default.Mic,
-                                    contentDescription = "Voice Input",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-
                             Spacer(Modifier.width(6.dp))
 
                             // Circular Send Button
@@ -2605,20 +2637,7 @@ fun AionClaudeAgentPane(
                             shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
                             modifier = Modifier.widthIn(max = 520.dp)
                         ) {
-                            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                                Text(
-                                    taskPrompt,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    "${taskMode.uppercase()} · $taskAgent",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f),
-                                    modifier = Modifier.align(Alignment.End)
-                                )
-                            }
+                            UserMessageContent(taskPrompt, taskMode, taskAgent)
                         }
                         Spacer(Modifier.width(8.dp))
                         Surface(
@@ -2671,25 +2690,13 @@ fun AionClaudeAgentPane(
                                 horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.Bottom
                             ) {
-                                Column(
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
                                     modifier = Modifier
                                         .widthIn(max = 520.dp)
-                                        .clip(RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp))
-                                        .background(MaterialTheme.colorScheme.primary)
-                                        .padding(horizontal = 14.dp, vertical = 10.dp)
                                 ) {
-                                    Text(
-                                        turn.text,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onPrimary
-                                    )
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        "${taskMode.uppercase()} · $taskAgent",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f),
-                                        modifier = Modifier.align(Alignment.End)
-                                    )
+                                    UserMessageContent(turn.text, taskMode, taskAgent)
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Box(
@@ -2949,50 +2956,27 @@ fun AionClaudeAgentPane(
                         Spacer(Modifier.width(8.dp))
                         Button(
                             onClick = { onInstallApk(firstApk.optString("path")) },
+                            enabled = !downloadingApk,
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
                             Icon(Icons.Default.Download, null, modifier = Modifier.size(13.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("1-Click Install", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            Text(if (downloadingApk) "Downloading…" else "1-Click Install", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
 
-            // Compact Single-Row Bottom Chat Composer (Plan/Build + Model + Agent embedded inside input box, auto-expanding)
+            // Chat composer with a full-width editor above the controls.
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 tonalElevation = 1.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.fillMaxWidth()) {
-                    if (prompt.startsWith("/") && !prompt.contains(" ") && prompt.length <= 24) {
-                        val q = prompt.removePrefix("/").lowercase()
-                        val slashSkills = listOf(
-                            "/grill-me" to "Interview spec",
-                            "/ponytail" to "Tidy & polish",
-                            "/impeccable" to "UI/UX craft",
-                            "/tdd-verify" to "Test & verify",
-                            "/coolify-deploy-debug" to "Coolify logs",
-                            "/security-audit" to "Security audit",
-                            "/web-qa-playwright" to "Playwright E2E"
-                        ).filter { q.isBlank() || it.first.contains(q) }
-                        if (slashSkills.isNotEmpty()) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp)
-                            ) {
-                                slashSkills.forEach { (cmd, hint) ->
-                                    SuggestionChip(
-                                        onClick = { onPrompt("$cmd ") },
-                                        label = { Text("$cmd · $hint", fontSize = 11.sp) }
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    SlashSkillSuggestions(prompt, selectedProject, loadSkills, insertSkill, Modifier.padding(horizontal = 12.dp))
                     if (attachments.isNotEmpty()) {
                         AttachmentChipsRow(
                             attachments = attachments,
@@ -3000,183 +2984,19 @@ fun AionClaudeAgentPane(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
                         )
                     }
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        // Attach File Icon
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable { showQuickAttachDialog = true }
-                        ) {
-                            Icon(
-                                Icons.Default.AttachFile,
-                                contentDescription = "Attach file",
-                                tint = if (attachments.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-
-                        Spacer(Modifier.width(4.dp))
-
-                        // Embedded Mode Chip (Plan / Build) inside chat box
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .clickable { onMode(if (mode == "build") "plan" else "build") }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Box(
-                                Modifier.size(6.dp).clip(CircleShape).background(
-                                    if (mode == "build") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
-                                )
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                if (mode == "build") "Build" else "Plan",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-
-                        Spacer(Modifier.width(4.dp))
-
-                        // Embedded Model Selector Chip inside chat box
-                        Box {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .clickable { modelMenuExpanded = true }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Memory,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(11.dp),
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    selectedModel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 96.dp)
-                                )
-                                Icon(Icons.Default.ArrowDropDown, null, Modifier.size(13.dp))
-                            }
-                            DropdownMenu(
-                                expanded = modelMenuExpanded,
-                                onDismissRequest = { modelMenuExpanded = false }
-                            ) {
-                                models.forEach { m ->
-                                    DropdownMenuItem(
-                                        text = { Text(m) },
-                                        onClick = {
-                                            onSelectModel(m)
-                                            modelMenuExpanded = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.width(4.dp))
-
-                        // Aion Mid-Conversation Agent Switcher Chip inside chat box
-                        Box {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .clickable { agentMenuExpanded = true }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.SmartToy,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(11.dp),
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    when (selectedAgent) {
-                                        "codex" -> "Codex"
-                                        "claude" -> "Claude"
-                                        "antigravity" -> "Antigravity"
-                                        "slm" -> "Local SLM"
-                                        else -> selectedAgent
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Icon(Icons.Default.ArrowDropDown, null, Modifier.size(13.dp))
-                            }
-                            DropdownMenu(
-                                expanded = agentMenuExpanded,
-                                onDismissRequest = { agentMenuExpanded = false }
-                            ) {
-                                visibleAgents.forEach { (aName, aDisplay, _) ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Text(
-                                                    aDisplay,
-                                                    fontWeight = if (aName == selectedAgent) FontWeight.Bold else FontWeight.Normal
-                                                )
-                                                if (aName == selectedAgent) {
-                                                    Spacer(Modifier.width(6.dp))
-                                                    Text("active", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                                }
-                                            }
-                                        },
-                                        onClick = {
-                                            onSelectAgent(aName)
-                                            onSelectModel("default")
-                                            agentMenuExpanded = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.width(8.dp))
-
-                        // Auto-expanding compact input field (starts 1 line high, expands up to 5 lines)
-                        Box(
-                            contentAlignment = Alignment.CenterStart,
-                            modifier = Modifier.weight(1f).padding(vertical = 3.dp)
-                        ) {
-                            if (prompt.isEmpty()) {
-                                Text(
-                                    "Ask $selectedAgentDisplay…",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                        Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
                             BasicTextField(
-                                value = prompt,
-                                onValueChange = { newText ->
+                                value = promptValue,
+                                onValueChange = update@{ value ->
+                                    editorValue = value
+                                    val newText = value.text
+                                    if (newText == prompt) return@update
                                     val delta = newText.length - prompt.length
                                     val lineCount = newText.count { it == '\n' } + 1
                                     val isLargePaste = delta >= 250 && (newText.length >= 500 || lineCount >= 10)
@@ -3188,85 +3008,302 @@ fun AionClaudeAgentPane(
                                         onPrompt(newText)
                                     }
                                 },
-                                textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    color = MaterialTheme.colorScheme.onSurface
-                                ),
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
                                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                 maxLines = 5,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        Spacer(Modifier.width(6.dp))
-
-                        if (isRunning) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(MaterialTheme.colorScheme.errorContainer)
-                                    .clickable { onCancel() }
-                                    .padding(horizontal = 9.dp, vertical = 4.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Stop,
-                                    contentDescription = "Cancel",
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    "Stop",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                            Spacer(Modifier.width(4.dp))
-                        }
-
-                        // Voice Prompt Mic Button
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .clickable { onVoiceInput() }
-                        ) {
-                            Icon(
-                                Icons.Default.Mic,
-                                contentDescription = "Voice Prompt",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Spacer(Modifier.width(4.dp))
-
-                        val sendEnabled = canRun && (prompt.isNotBlank() || attachments.isNotEmpty()) && isSelectedVisible
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (sendEnabled) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.surfaceVariant
-                                )
-                                .clickable(enabled = sendEnabled) {
-                                    doSendWithAttachments()
+                                modifier = Modifier.fillMaxWidth().focusRequester(composerFocus),
+                                decorationBox = { innerTextField ->
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 4.dp, vertical = 8.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        if (prompt.isEmpty()) {
+                                            Text(
+                                                "Ask $selectedAgentDisplay…",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        innerTextField()
+                                    }
                                 }
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Send",
-                                tint = if (sendEnabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
                             )
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    // Attach File Icon
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .clickable { showQuickAttachDialog = true }
+                                    ) {
+                                        Icon(
+                                            Icons.Default.AttachFile,
+                                            contentDescription = "Attach file",
+                                            tint = if (attachments.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+
+                                    Spacer(Modifier.width(4.dp))
+
+                                    // Embedded Mode Chip (Plan / Build) inside chat box
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                                            .clickable { onMode(if (mode == "build") "plan" else "build") }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Box(
+                                            Modifier.size(6.dp).clip(CircleShape).background(
+                                                if (mode == "build") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                                            )
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            if (mode == "build") "Build" else "Plan",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+
+                                    Spacer(Modifier.width(4.dp))
+
+                                    // Embedded Model Selector Chip inside chat box
+                                    Box {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                                .clickable { modelMenuExpanded = true }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Memory,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(11.dp),
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(Modifier.width(3.dp))
+                                            Text(
+                                                selectedModel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.widthIn(max = 96.dp)
+                                            )
+                                            Icon(Icons.Default.ArrowDropDown, null, Modifier.size(13.dp))
+                                        }
+                                        DropdownMenu(
+                                            expanded = modelMenuExpanded,
+                                            onDismissRequest = { modelMenuExpanded = false }
+                                        ) {
+                                            models.forEach { m ->
+                                                DropdownMenuItem(
+                                                    text = { Text(m) },
+                                                    onClick = {
+                                                        onSelectModel(m)
+                                                        modelMenuExpanded = false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(Modifier.width(4.dp))
+
+                                    // Aion Mid-Conversation Agent Switcher Chip inside chat box
+                                    Box {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                                .clickable { agentMenuExpanded = true }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.SmartToy,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(11.dp),
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(Modifier.width(3.dp))
+                                            Text(
+                                                when (selectedAgent) {
+                                                    "codex" -> "Codex"
+                                                    "claude" -> "Claude"
+                                                    "antigravity" -> "Antigravity"
+                                                    "slm" -> "Local SLM"
+                                                    else -> selectedAgent
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Icon(Icons.Default.ArrowDropDown, null, Modifier.size(13.dp))
+                                        }
+                                        DropdownMenu(
+                                            expanded = agentMenuExpanded,
+                                            onDismissRequest = { agentMenuExpanded = false }
+                                        ) {
+                                            visibleAgents.forEach { (aName, aDisplay, _) ->
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                                            Text(
+                                                                aDisplay,
+                                                                fontWeight = if (aName == selectedAgent) FontWeight.Bold else FontWeight.Normal
+                                                            )
+                                                            if (aName == selectedAgent) {
+                                                                Spacer(Modifier.width(6.dp))
+                                                                Text("active", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                                            }
+                                                        }
+                                                    },
+                                                    onClick = {
+                                                        onSelectAgent(aName)
+                                                        onSelectModel("default")
+                                                        agentMenuExpanded = false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                if (isRunning) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(MaterialTheme.colorScheme.errorContainer)
+                                            .clickable { onCancel() }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Stop,
+                                            contentDescription = "Cancel",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(Modifier.width(3.dp))
+                                        Text(
+                                            "Stop",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                }
+
+                                // Voice Prompt Mic Button
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .clickable { onVoiceInput() }
+                                ) {
+                                    Icon(
+                                        Icons.Default.Mic,
+                                        contentDescription = "Voice Prompt",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(4.dp))
+
+                                val sendEnabled = canRun && (prompt.isNotBlank() || attachments.isNotEmpty()) && isSelectedVisible
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (sendEnabled) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.surfaceVariant
+                                        )
+                                        .clickable(enabled = sendEnabled) {
+                                            doSendWithAttachments()
+                                        }
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "Send",
+                                        tint = if (sendEnabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SlashSkillSuggestions(
+    prompt: String,
+    project: String,
+    loadSkills: suspend (String) -> List<JSONObject>,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val command = prompt.trimStart()
+    if (!command.startsWith('/') || command.any(Char::isWhitespace)) return
+    val query = command.drop(1)
+    var skills by remember(project) { mutableStateOf<List<JSONObject>?>(null) }
+    var failed by remember(project) { mutableStateOf(false) }
+    LaunchedEffect(project) {
+        try {
+            skills = loadSkills(project)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    val matches = skills.orEmpty().filter { skill ->
+        val slash = skill.optString("slash")
+        slash.startsWith('/') && (slash.drop(1).contains(query, ignoreCase = true) ||
+            skill.optString("name").contains(query, ignoreCase = true))
+    }
+    if (matches.isEmpty()) {
+        Text(
+            when {
+                failed -> "Could not load Skills from the Bridge"
+                skills == null -> "Loading Skills…"
+                else -> "No matching Skills"
+            },
+            modifier = modifier.padding(vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    } else {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+        ) {
+            for (skill in matches) {
+                val slash = skill.getString("slash")
+                SuggestionChip(onClick = { onSelect(slash) }, label = { Text(slash) })
             }
         }
     }
@@ -3546,6 +3583,37 @@ private fun VerificationAccordionCard(group: ChatTurnItem.VerifyGroup) {
 }
 
 @Composable
+private fun MessageContextMenu(
+    text: String,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    WorkspaceContextMenu(modifier = modifier, menu = { dismiss ->
+        DropdownMenuItem(text = { Text("Copy message") }, enabled = text.isNotBlank(), onClick = {
+            clipboard.setText(AnnotatedString(text))
+            dismiss()
+        })
+    }) { content() }
+}
+
+@Composable
+private fun UserMessageContent(text: String, mode: String, agent: String) {
+    MessageContextMenu(text) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onPrimary)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "${mode.uppercase()} · $agent",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f),
+                modifier = Modifier.align(Alignment.End)
+            )
+        }
+    }
+}
+
+@Composable
 private fun StreamingAssistantMessageCard(
     turn: ChatTurnItem.MessageTurn,
     agentInitial: String,
@@ -3640,7 +3708,8 @@ private fun StreamingAssistantMessageCard(
             }
         }
         Spacer(Modifier.height(4.dp))
-        Column(
+        MessageContextMenu(
+            fullText,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = 32.dp)
@@ -3649,46 +3718,48 @@ private fun StreamingAssistantMessageCard(
                 .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
                 .padding(11.dp)
         ) {
-            if (isLatestAndRunning) {
-                Text(
-                    text = displayText + if ((System.currentTimeMillis() / 400) % 2 == 0L) " ▌" else "",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-            } else if (!isLongText || expandedText) {
-                MarkdownAssistantContent(
-                    markdown = displayText,
-                    onApplyCode = onApplyCode
-                )
-            } else {
-                Text(
-                    displayText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 8,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (isLongText && !isLatestAndRunning) {
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { expandedText = !expandedText }
-                        .padding(vertical = 2.dp, horizontal = 4.dp)
-                ) {
+            Column {
+                if (isLatestAndRunning) {
                     Text(
-                        if (expandedText) "Show less" else "Show full response (${turn.lineCount} lines)",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
+                        text = displayText + if ((System.currentTimeMillis() / 400) % 2 == 0L) " ▌" else "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
-                    Icon(
-                        if (expandedText) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(15.dp)
+                } else if (!isLongText || expandedText) {
+                    MarkdownAssistantContent(
+                        markdown = displayText,
+                        onApplyCode = onApplyCode
                     )
+                } else {
+                    Text(
+                        displayText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 8,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (isLongText && !isLatestAndRunning) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { expandedText = !expandedText }
+                            .padding(vertical = 2.dp, horizontal = 4.dp)
+                    ) {
+                        Text(
+                            if (expandedText) "Show less" else "Show full response (${turn.lineCount} lines)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Icon(
+                            if (expandedText) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
                 }
             }
         }

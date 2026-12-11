@@ -18,6 +18,21 @@ class ProjectExportImportTests(unittest.TestCase):
         self.core = LocalCore(self.root / 'home')
         self.core.create_project('exp_proj')
 
+    def test_apk_list_returns_the_latest_build_first(self):
+        project = self.core.workspaces / 'exp_proj'
+        old = project / 'old.apk'
+        old.write_bytes(b'old build')
+        os.utime(old, (100, 100))
+        new = project / 'build' / 'app-debug.apk'
+        new.parent.mkdir()
+        new.write_bytes(b'new build')
+        os.utime(new, (200, 200))
+
+        self.assertEqual(
+            [apk['path'] for apk in self.core.list_project_apks('exp_proj')],
+            ['build/app-debug.apk', 'old.apk'],
+        )
+
     def test_export_and_import_project_zip(self):
         proj_dir = self.core._project('exp_proj')
         (proj_dir / 'index.html').write_text('<h1>Hello Tablet</h1>', encoding='utf-8')

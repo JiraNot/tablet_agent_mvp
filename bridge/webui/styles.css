@@ -1379,3 +1379,7 @@ dialog.wide-dialog {
   color: var(--muted);
   margin-top: 6px;
 }
+
+.project-clone-fields:not([hidden]) { display: flex; flex-direction: column; gap: 10px; }
+#newProjLocalList { margin-block-start: 8px; max-height: 12rem; overflow-y: auto; }
+.local-project-choice { display: flex; align-items: center; gap: 8px; }
