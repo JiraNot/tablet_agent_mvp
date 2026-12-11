@@ -13,6 +13,7 @@ const state = {
   view: 'chat',
   selectedTask: localStorage.getItem('omnidev_task') || '',
   activeTaskObj: null,
+  taskLoadRequest: 0,
   events: [],
   afterSeq: 0,
   fileDir: '.',
@@ -253,6 +254,7 @@ function renderRepositories() {
     ? state.selectedRepository
     : repos[0] || '';
   if (projectChanged) {
+    renderPlanActions(null);
     state.fileDir = '.';
     state.editingFile = '';
     state.fileListRequest += 1;
@@ -358,34 +360,55 @@ function renderTasks() {
 
 $('btnNewSession').addEventListener('click', () => {
   state.selectedTask = '';
-  state.events = [];
-  state.afterSeq = 0;
   renderTasks();
-  renderChat();
+  safeRun(() => loadSelectedTask(true));
   $('promptInput').focus();
 });
 
+function selectedPlan(task = state.activeTaskObj) {
+  return Boolean(task && task.id === state.selectedTask && task.project === state.selectedProject
+    && task.mode === 'plan' && task.status === 'PLANNED' && !state.sendingPrompt);
+}
+
+function renderPlanActions(task = state.activeTaskObj) {
+  const show = selectedPlan(task);
+  const artifact = show ? [...state.events].reverse().find((event) => event.kind === 'plan.artifact') : null;
+  const path = artifact?.message || '';
+  $('planReadyBar').hidden = !show;
+  $('planArtifactPath').textContent = show ? path || 'Review plan and proceed to Build' : '';
+  $('btnViewPlanArtifact').hidden = !path;
+  $('btnViewPlanArtifact').dataset.path = path;
+}
+
 async function loadSelectedTask(reset = false) {
+  const request = ++state.taskLoadRequest;
+  const id = state.selectedTask;
+  const project = state.selectedProject;
+  const isCurrent = () => request === state.taskLoadRequest && id === state.selectedTask && project === state.selectedProject;
+  if (reset) {
+    state.events = [];
+    state.afterSeq = 0;
+    state.activeTaskObj = null;
+    renderPlanActions(null);
+  }
   clearTimeout(state.pollTimer);
   if (state.eventSource) {
     state.eventSource.close();
     state.eventSource = null;
   }
-  if (!state.selectedTask) {
+  if (!id) {
     state.activeTaskObj = null;
     $('activeTaskTitle').textContent = 'New Session';
     $('activeTaskSub').textContent = state.selectedProject || 'No project selected';
     $('taskStatusBanner').hidden = true;
-    $('planReadyBar').hidden = true;
+    renderPlanActions(null);
     renderChat();
     return;
   }
-  if (reset) {
-    state.events = [];
-    state.afterSeq = 0;
-  }
-  const task = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}`);
+  const task = await api('GET', `/v1/tasks/${encodeURIComponent(id)}`);
+  if (!isCurrent() || task.project !== project) return;
   state.activeTaskObj = task;
+  renderPlanActions(task);
   $('activeTaskTitle').textContent = (task.prompt || task.id).slice(0, 64);
   $('activeTaskSub').textContent = `${task.project} · ${task.agent || 'codex'} · ${task.id.slice(0, 8)}`;
 
@@ -405,28 +428,22 @@ async function loadSelectedTask(reset = false) {
   );
   $('btnCancelTask').hidden = !active;
 
-  const page = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/events?after=${state.afterSeq}`);
+  const page = await api('GET', `/v1/tasks/${encodeURIComponent(id)}/events?after=${state.afterSeq}`);
+  if (!isCurrent()) return;
   for (const ev of page.events || []) {
     state.events.push(ev);
     state.afterSeq = Math.max(state.afterSeq, Number(ev.seq || 0));
   }
 
-  // Show Plan Ready bar when PLANNED or plan artifact exists
-  const planEv = [...state.events].reverse().find((e) => (e.kind || '').toLowerCase() === 'plan' || (e.message || '').includes('.agents/plans/'));
-  const planPathMatch = planEv ? /(\.agents\/plans\/[^\s)]+\.md)/.exec(planEv.message || '') : null;
-  const planPath = planPathMatch ? planPathMatch[1] : '';
-  const showPlanBar = !active && (st === 'PLANNED' || Boolean(planPath));
-  $('planReadyBar').hidden = !showPlanBar;
-  $('planArtifactPath').textContent = planPath || 'Review plan and proceed to Build';
-  $('btnViewPlanArtifact').hidden = !planPath;
-  $('btnViewPlanArtifact').dataset.path = planPath;
+  renderPlanActions(task);
 
-  const appr = await api('GET', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/approvals`);
+  const appr = await api('GET', `/v1/tasks/${encodeURIComponent(id)}/approvals`);
+  if (!isCurrent()) return;
   renderApprovals(appr.approvals || []);
   renderChat();
 
   if (active) {
-    startTaskStream(state.selectedTask);
+    startTaskStream(id);
   }
 }
 
@@ -1026,6 +1043,7 @@ $('composerForm').addEventListener('submit', async (e) => {
   }
 
   state.sendingPrompt = true;
+  renderPlanActions();
   renderAttachments();
   try {
     const res = await api('POST', '/v1/tasks', {
@@ -1041,6 +1059,8 @@ $('composerForm').addEventListener('submit', async (e) => {
     if (state.selectedProject !== project) return;
     if ($('promptInput').value === draft) $('promptInput').value = '';
     if (state.selectedTask === task) {
+      state.taskLoadRequest += 1;
+      state.activeTaskObj = res;
       state.selectedTask = res.id;
       localStorage.setItem('omnidev_task', res.id);
     }
@@ -1049,6 +1069,7 @@ $('composerForm').addEventListener('submit', async (e) => {
     showToast(err.message);
   } finally {
     state.sendingPrompt = false;
+    renderPlanActions();
     renderAttachments();
   }
 });
@@ -1142,11 +1163,13 @@ $('promptInput').addEventListener('keydown', (e) => {
 });
 
 $('btnProceedBuild').addEventListener('click', () => {
+  if (!selectedPlan() || state.uploadsInProgress) return;
   $('modeSelect').value = 'build';
   $('promptInput').value = 'Proceed with the approved plan and implement all steps.';
   $('composerForm').requestSubmit();
 });
 $('btnRevisePlan').addEventListener('click', () => {
+  if (!selectedPlan()) return;
   $('modeSelect').value = 'plan';
   $('promptInput').focus();
 });

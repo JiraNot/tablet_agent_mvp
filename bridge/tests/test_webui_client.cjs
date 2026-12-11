@@ -12,6 +12,7 @@ function createClient(request) {
     return {
       children: [],
       handlers: {},
+      dataset: {},
       value: '',
       classList: { add() {} },
       set textContent(value) { this.text = value; this.children = []; },
@@ -153,4 +154,45 @@ test('a failed send keeps the file attached until it is removed', async () => {
   assert.equal(element('btnSend').disabled, false);
   chip.children[1].handlers.click();
   assert.equal(element('attachmentsRow').hidden, true);
+});
+
+test('Proceed to Build follows the current turn even when an older plan artifact exists', async () => {
+  const planPath = '.agents/plans/plan-1.md';
+  let current = { id: 'task-1', project: 'demo', status: 'PLANNED', mode: 'plan' };
+  const { element, run } = createClient(async (method, path) => {
+    assert.equal(method, 'GET');
+    if (path.includes('/events?')) return { events: [{ seq: 1, kind: 'plan.artifact', message: planPath }] };
+    if (path.endsWith('/approvals')) return { approvals: [] };
+    assert.equal(path, '/v1/tasks/task-1');
+    return current;
+  });
+  run("state.selectedTask = 'task-1'; renderChat = () => {}; renderApprovals = () => {};");
+  await run('loadSelectedTask(true)');
+  assert.equal(element('planReadyBar').hidden, false);
+  assert.equal(element('btnViewPlanArtifact').dataset.path, planPath);
+  for (const status of ['EXECUTING', 'NEEDS_VERIFICATION', 'COMPLETED', 'FAILED']) {
+    current = { ...current, mode: 'build', status };
+    await run('loadSelectedTask(true)');
+    assert.equal(element('planReadyBar').hidden, true, status);
+    assert.equal(element('btnViewPlanArtifact').dataset.path, '');
+    element('btnProceedBuild').handlers.click();
+    assert.equal(element('promptInput').value, '');
+  }
+});
+
+test('a late plan response is ignored after starting a new session', async () => {
+  let resolvePlan;
+  const pending = new Promise((resolve) => { resolvePlan = resolve; });
+  const { element, run } = createClient(async (method, path) => {
+    assert.equal(path, '/v1/tasks/old');
+    return pending;
+  });
+  run("state.selectedTask = 'old'; renderChat = () => {}; renderApprovals = () => {};");
+  const oldLoad = run('loadSelectedTask(true)');
+  run("state.selectedTask = '';");
+  await run('loadSelectedTask(true)');
+  resolvePlan({ id: 'old', project: 'demo', mode: 'plan', status: 'PLANNED' });
+  await oldLoad;
+  assert.equal(element('planReadyBar').hidden, true);
+  assert.equal(element('activeTaskTitle').textContent, 'New Session');
 });
