@@ -751,6 +751,24 @@ body {
   flex: 1;
 }
 
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.file-row .nav-item {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-download {
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
 .code-editor {
   flex: 1;
   inline-size: 100%;

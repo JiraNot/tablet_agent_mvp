@@ -1299,10 +1299,12 @@ $('newProjectForm').addEventListener('submit', async (e) => {
 
 // Files View
 async function loadFiles(dir = '.') {
-  if (!state.selectedProject) return;
+  const project = state.selectedProject;
+  if (!project) return;
   state.fileDir = dir;
   $('filesPathLabel').textContent = dir;
-  const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/files?path=${encodeURIComponent(dir)}`);
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(project)}/files?path=${encodeURIComponent(dir)}`);
+  if (project !== state.selectedProject) return;
   const ul = $('fileList');
   ul.textContent = '';
   for (const f of res.files || []) {
@@ -1318,6 +1320,16 @@ async function loadFiles(dir = '.') {
       else await openFile(next);
     }));
     li.appendChild(btn);
+    if (f.downloadable) {
+      li.classList.add('file-row');
+      const download = document.createElement('a');
+      download.className = 'chip-btn file-download';
+      download.textContent = 'Download';
+      download.setAttribute('aria-label', `Download ${f.name}`);
+      download.href = `/v1/projects/${encodeURIComponent(project)}/file/download?path=${encodeURIComponent(f.path)}`;
+      download.download = f.name;
+      li.appendChild(download);
+    }
     ul.appendChild(li);
   }
 }

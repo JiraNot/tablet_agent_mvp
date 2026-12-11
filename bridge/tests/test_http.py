@@ -1,5 +1,6 @@
 import json, pathlib, sys, tempfile, threading, unittest
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request,urlopen
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from server import create_server
@@ -38,6 +39,54 @@ class ApiTests(unittest.TestCase):
     def test_reject_untrusted_git_host(self):
         with self.assertRaises(HTTPError) as e:self.call('POST','/v1/projects',{'name':'x','git_url':'https://evil.invalid/x/y'})
         self.assertEqual(e.exception.code,400)
+
+    def test_download_binary_larger_than_editor_limit_with_bearer_and_session(self):
+        self.core.create_project('p')
+        name = 'ทดสอบ build.apk'
+        content = bytes(range(256)) * 2048
+        folder = self.core.workspaces / 'p' / 'build'
+        folder.mkdir()
+        (folder / name).write_bytes(content)
+        _, listing = self.call('GET', '/v1/projects/p/files?path=build')
+        self.assertTrue(listing['files'][0]['downloadable'])
+
+        bearer = {'Authorization': 'Bearer ' + self.core.token}
+        req = Request(self.base + '/v1/auth/session', b'{}', bearer, method='POST')
+        with urlopen(req, timeout=4) as response:
+            cookie = response.headers['Set-Cookie'].split(';', 1)[0]
+        url = self.base + '/v1/projects/p/file/download?path=' + quote(f'build/{name}', safe='')
+        for headers in (bearer, {'Cookie': cookie}):
+            with urlopen(Request(url, headers=headers), timeout=4) as response:
+                self.assertEqual(response.headers['Content-Length'], str(len(content)))
+                self.assertEqual(response.headers['Content-Disposition'], "attachment; filename*=UTF-8''" + quote(name, safe=''))
+                self.assertEqual(response.read(), content)
+
+    def test_download_rejects_unauthenticated_requests_and_disallowed_paths(self):
+        self.core.create_project('p')
+        self.core.create_project('sibling')
+        root = self.core.workspaces / 'p'
+        (root / 'folder').mkdir()
+        base = self.base + '/v1/projects/p/file/download?path='
+        bearer = {'Authorization': 'Bearer ' + self.core.token}
+        cases = [
+            ('README.md', {}, 401),
+            ('../sibling/README.md', bearer, 403),
+            ('.env.local', bearer, 403),
+            ('.git/config', bearer, 403),
+            ('upload.jks', bearer, 403),
+            ('folder', bearer, 404),
+        ]
+        try:
+            (root / 'alias').symlink_to(self.core.workspaces / 'sibling' / 'README.md')
+            cases.append(('alias', bearer, 403))
+        except (OSError, NotImplementedError):
+            pass
+        for path, headers, status in cases:
+            with self.subTest(path=path):
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(Request(base + quote(path, safe=''), headers=headers), timeout=4)
+                with caught.exception as response:
+                    self.assertEqual(response.code, status)
     def test_project_instructions_get_and_put(self):
         self.call('POST', '/v1/projects', {'name': 'ins_proj'})
         st, res = self.call('GET', '/v1/projects/ins_proj/instructions')

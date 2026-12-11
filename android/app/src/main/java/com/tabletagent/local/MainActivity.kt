@@ -1,13 +1,16 @@
 package com.tabletagent.local
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -70,9 +73,11 @@ import com.tabletagent.local.ui.InspectedElement
 import com.tabletagent.local.ui.KeyboardAccessoryBar
 import com.tabletagent.local.ui.StarterTemplatesDialog
 import com.tabletagent.local.ui.SecurityAuditDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -153,6 +158,7 @@ fun TabletAgentApp() {
     var previewState by remember { mutableStateOf("stopped") }
     var previewLogs by remember { mutableStateOf<List<String>>(emptyList()) }
     var files by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var filesProject by remember { mutableStateOf("") }
     var fileDir by rememberSaveable { mutableStateOf(".") }
     var fileName by remember { mutableStateOf("") }
     var fileBody by remember { mutableStateOf("") }
@@ -639,10 +645,57 @@ fun TabletAgentApp() {
     }
 
     LaunchedEffect(tab, selectedProject, fileDir) {
-        if (tab == 3 && activeToken.isNotBlank() && selectedProject.isNotBlank()) {
-            runCatching { api.files(selectedProject, fileDir).objects() }
-                .onSuccess { files = it }
+        val project = selectedProject
+        if (tab == 3 && activeToken.isNotBlank() && project.isNotBlank()) {
+            runCatching { api.files(project, fileDir).objects() }
+                .onSuccess { files = it; filesProject = project }
                 .onFailure { notify(it) }
+        }
+    }
+
+    var downloadProject by rememberSaveable { mutableStateOf("") }
+    var downloadPath by rememberSaveable { mutableStateOf("") }
+    val saveFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val destination = result.data?.data
+        val project = downloadProject
+        val path = downloadPath
+        downloadProject = ""
+        downloadPath = ""
+        if (result.resultCode == Activity.RESULT_OK && destination != null && project.isNotEmpty() && path.isNotEmpty()) {
+            scope.launch {
+                val resolver = context.contentResolver
+                try {
+                    api.downloadFile(project, path) {
+                        resolver.openOutputStream(destination) ?: throw java.io.IOException("Cannot save to this location")
+                    }
+                    error = "Downloaded ${path.substringAfterLast('/')}"
+                } catch (failure: Exception) {
+                    withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+                        runCatching { android.provider.DocumentsContract.deleteDocument(resolver, destination) }
+                    }
+                    if (failure is kotlin.coroutines.cancellation.CancellationException) throw failure
+                    notify(failure)
+                }
+            }
+        }
+    }
+
+    fun downloadWorkspaceFile(path: String) {
+        val name = path.substringAfterLast('/')
+        val extension = name.substringAfterLast('.', "").lowercase()
+        val type = if (extension == "apk") "application/vnd.android.package-archive"
+        else android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+        downloadProject = selectedProject
+        downloadPath = path
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            this.type = type
+            putExtra(Intent.EXTRA_TITLE, name)
+        }
+        runCatching { saveFilePicker.launch(intent) }.onFailure {
+            downloadProject = ""
+            downloadPath = ""
+            notify(it)
         }
     }
     LaunchedEffect(online, token, bridgePort, keySummary.coolifyConfigured) {
@@ -1041,9 +1094,10 @@ fun TabletAgentApp() {
                                 onStop = { changePreview(false) },
                                 enabled = online && selectedProject.isNotBlank()
                             )
-                            3 -> FilesScreen(files, fileDir, fileName, fileBody,
+                            3 -> FilesScreen(if (filesProject == selectedProject) files else emptyList(), fileDir, fileName, fileBody,
                                 project = selectedProject, api = api,
                                 onFolder = { fileDir = it; fileName = "" },
+                                onDownload = ::downloadWorkspaceFile,
                                 onFile = { path -> scope.launch { runCatching { api.file(selectedProject, path) }
                                     .onSuccess { fileName = path; fileBody = it.optString("content", "") }
                                     .onFailure { notify(it) } } },
@@ -2382,6 +2436,7 @@ private fun FilesScreen(
     api: LocalApi? = null,
     onFolder: (String) -> Unit,
     onFile: (String) -> Unit,
+    onDownload: (String) -> Unit,
     onEdit: (String) -> Unit,
     onSave: () -> Unit
 ) {
@@ -2627,7 +2682,12 @@ private fun FilesScreen(
                                 Icon(if (isDir) Icons.Default.Folder else Icons.Default.Description, null, Modifier.size(15.dp),
                                     tint = if (isDir) Color(0xFFFBBF24) else MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.width(6.dp))
-                                Text(f.optString("name"), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(f.optString("name"), modifier = Modifier.weight(1f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (f.optBoolean("downloadable")) {
+                                    IconButton(onClick = { onDownload(path) }) {
+                                        Icon(Icons.Default.Download, "Download ${f.optString("name")}")
+                                    }
+                                }
                             }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
                         }

@@ -7,8 +7,9 @@
 | GET | `/health` | service health without credentials (`{ok, service, version, runtime}`) |
 | GET | `/v1/projects` | locally available workspaces |
 | POST | `/v1/projects` | `{name, git_url?}`, create/clone |
-| GET | `/v1/projects/{name}/files?path=.` | safe directory list |
+| GET | `/v1/projects/{name}/files?path=.` | safe directory list with a `downloadable` flag per entry |
 | GET | `/v1/projects/{name}/file?path=.env` | raw small file content |
+| GET | `/v1/projects/{name}/file/download?path=build%2Fapp.apk` | stream an individual workspace file as an attachment after bearer or browser-session authentication |
 | PUT | `/v1/projects/{name}/file?path=.env` | `{content}` atomic write |
 | GET | `/v1/tasks?project={name}` | task history |
 | POST | `/v1/tasks` | `{project,prompt,mode:"plan|build",agent?:"codex|claude|opencode",model?:string,task_id?:string}` (continues existing session when `task_id` is passed) |
@@ -52,6 +53,8 @@
 | PUT | `/v1/projects/{name}/instructions` | `{content}`, update project AGENTS.md instructions |
 
 Local-only port 8765; preview default port 3000 (Next) or 5173 (Vite). A project might require custom scripts/ports. No remote API and no external shell command endpoint.
+
+File downloads accept project-relative paths and stream regular files, including binaries larger than the quick editor limit. The bridge blocks internal paths, environment and credential file names, and paths outside the project. Browser clients use the authenticated session cookie established by `POST /v1/auth/session`.
 
 States: `QUEUED`, `PLANNING`, `WAITING_APPROVAL`, `EXECUTING`, `VERIFYING`, `REPAIRING`, `PLANNED`, `COMPLETED`, `NEEDS_VERIFICATION`, `FAILED`, `CANCELLED`, `BLOCKED_SETUP`, `INTERRUPTED`.
 

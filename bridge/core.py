@@ -12,6 +12,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -35,6 +36,7 @@ MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 MAX_EVENTS_PER_TASK = 2500
 NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,69}$')
 REPOSITORY_MANIFEST = '.tablet-agent-repositories.json'
+INTERNAL_FILE_DIRS = {'.git', 'node_modules', '.next', '.gradle', '.venv'}
 BRANCH_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}$')
 DESTRUCTIVE_CMD_RE = re.compile(
     r'(\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b'
@@ -966,8 +968,7 @@ class LocalCore:
             raise BridgeError('Path is outside workspace', 403)
         if out == base / REPOSITORY_MANIFEST:
             raise BridgeError('Repository manifest is managed by the bridge', 403)
-        forbidden = {'.git', 'node_modules', '.next', '.gradle', '.venv'}
-        if any(x in forbidden for x in out.relative_to(base).parts):
+        if any(x in INTERNAL_FILE_DIRS for x in out.relative_to(base).parts):
             raise BridgeError('Access to generated/internal directory is blocked', 403)
         return out
 
@@ -1133,16 +1134,78 @@ class LocalCore:
             raise BridgeError('Not a folder')
         out = []
         for obj in sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.casefold()))[:150]:
-            if obj.name in {'.git', 'node_modules', '.next', '.gradle', '.venv', REPOSITORY_MANIFEST}:
+            if obj.name in INTERNAL_FILE_DIRS or obj.name == REPOSITORY_MANIFEST:
                 continue
             try:
                 check = obj.resolve()
                 if not check.is_relative_to(base.resolve()):
                     continue
-                out.append({'name': obj.name, 'path': str(obj.relative_to(base)), 'directory': obj.is_dir(), 'bytes': obj.stat().st_size if obj.is_file() else 0})
+                relative = obj.relative_to(base)
+                is_file = obj.is_file()
+                out.append({
+                    'name': obj.name,
+                    'path': relative.as_posix(),
+                    'directory': obj.is_dir(),
+                    'bytes': obj.stat().st_size if is_file else 0,
+                    'downloadable': is_file and self._download_allowed(relative)
+                    and self._download_allowed(check.relative_to(base.resolve())),
+                })
             except OSError:
                 continue
         return out
+
+    @staticmethod
+    def _download_allowed(path: Path) -> bool:
+        protected = INTERNAL_FILE_DIRS | {
+            REPOSITORY_MANIFEST, '.ssh', '.aws', '.gnupg', '.kube', '.docker', '.netrc', '.npmrc',
+            '.pypirc', '.git-credentials', 'credentials.json', 'local.properties',
+            'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519',
+        }
+        sensitive_suffixes = ('.pem', '.key', '.p12', '.pfx', '.jks', '.keystore')
+        return all(
+            name not in protected and name != '.env' and not name.startswith('.env.')
+            and not name.endswith(sensitive_suffixes)
+            for name in (part.casefold() for part in path.parts)
+        )
+
+    @contextmanager
+    def open_file_download(self, project: str, rel: str):
+        requested = Path(rel)
+        if not self._download_allowed(requested):
+            raise BridgeError('Downloading environment or credential files is blocked', 403)
+        path = self._file(project, rel)
+        if not self._download_allowed(path.relative_to(self.workspaces / project)):
+            raise BridgeError('Downloading environment or credential files is blocked', 403)
+        flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+        try:
+            if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
+                # Walk the resolved path with directory handles so a concurrent symlink swap cannot escape the project.
+                directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                parent = os.open(self.workspaces, directory_flags)
+                try:
+                    for folder in path.relative_to(self.workspaces).parts[:-1]:
+                        child = os.open(folder, directory_flags, dir_fd=parent)
+                        os.close(parent)
+                        parent = child
+                    fd = os.open(path.name, flags | os.O_NOFOLLOW, dir_fd=parent)
+                finally:
+                    os.close(parent)
+            else:
+                if not path.is_file():
+                    raise FileNotFoundError
+                fd = os.open(path, flags)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise BridgeError('File not found', 404) from exc
+        except OSError as exc:
+            raise BridgeError('File is unavailable for download', 403) from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise BridgeError('File not found', 404)
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                yield stream, info.st_size, requested.name
+        finally:
+            os.close(fd)
 
     def read_file(self, project: str, rel: str) -> dict[str, Any]:
         p = self._file(project, rel)

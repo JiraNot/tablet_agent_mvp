@@ -4,6 +4,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -98,6 +100,40 @@ class LocalApi(
     suspend fun cancelTask(taskId: String) = request("POST", "/v1/tasks/${encode(taskId)}/cancel", JSONObject())
     suspend fun files(project: String, dir: String = "."): JSONArray = request("GET", "/v1/projects/${encode(project)}/files?path=${encode(dir)}").getJSONArray("files")
     suspend fun file(project: String, path: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/file?path=${encode(path)}")
+    suspend fun downloadFile(project: String, path: String, openOutput: () -> OutputStream) =
+        withContext(Dispatchers.IO) {
+            val url = "$host/v1/projects/${encode(project)}/file/download?path=${encode(path)}"
+            val conn = URL(url).openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 5000
+                conn.readTimeout = 30000
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("Authorization", "Bearer $deviceToken")
+                conn.setRequestProperty("Accept-Encoding", "identity")
+                extraHeaders.forEach { (key, value) ->
+                    if (value.isNotBlank()) conn.setRequestProperty(key, value)
+                }
+                val code = conn.responseCode
+                if (code != 200) {
+                    val detail = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    val message = runCatching { JSONObject(detail).optString("error") }.getOrNull()
+                    throw IOException(message?.takeIf { it.isNotBlank() } ?: "Download failed (HTTP $code)")
+                }
+                val size = conn.getHeaderField("Content-Length")?.toLongOrNull()
+                if (size == null || size < 0 || conn.getHeaderField("Content-Disposition")?.startsWith("attachment;") != true) {
+                    throw IOException("Bridge did not return a file attachment")
+                }
+                conn.inputStream.use { input ->
+                    openOutput().use { output ->
+                        if (input.copyTo(output, 64 * 1024) != size) {
+                            throw IOException("Download was interrupted")
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
     suspend fun saveFile(project: String, path: String, text: String, createDirs: Boolean = false): JSONObject =
         request("PUT", "/v1/projects/${encode(project)}/file?path=${encode(path)}",
             JSONObject().put("content", text).put("create_dirs", createDirs))

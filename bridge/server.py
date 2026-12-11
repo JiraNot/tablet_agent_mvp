@@ -13,7 +13,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError as UrlHTTPError
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request as UrlRequest, urlopen
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -192,6 +192,28 @@ class Handler(BaseHTTPRequestHandler):
             return b
         except (ValueError,UnicodeError):raise BridgeError('Expected JSON object')
 
+    def _download_file(self, project: str, path: str):
+        if not self._has_valid_auth():
+            return self.reply(401, {'error': 'Invalid device token'})
+        with self.core.open_file_download(project, path) as (stream, size, name):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(name, safe=''))
+            self.send_header('Content-Length', str(size))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            try:
+                self.end_headers()
+                remaining = size
+                while remaining:
+                    chunk = stream.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except OSError:
+                self.close_connection = True
+
     def _dispatch(self):
         path=urlsplit(self.path)
         seg=[unquote(x) for x in path.path.split('/') if x]
@@ -219,6 +241,8 @@ class Handler(BaseHTTPRequestHandler):
                 if prev_proj:
                     return self._proxy_preview(prev_proj, path.path.lstrip('/'), path.query)
         method=self.command
+        if len(seg)==5 and seg[:2]==['v1','projects'] and seg[3:]==['file','download'] and method=='GET':
+            return self._download_file(seg[2], q.get('path', [''])[0])
         if len(seg)>=3 and seg[:2]==['v1','tasks'] and len(seg)==4 and seg[3]=='stream' and method=='GET':
             try: after=int(q.get('after',[0])[0])
             except (ValueError,TypeError): raise BridgeError('Invalid sequence')
