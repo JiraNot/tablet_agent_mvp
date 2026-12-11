@@ -69,6 +69,7 @@
             <button type="button" class="chip-btn" id="btnSplitView" title="Side-by-side Chat + Preview" aria-pressed="false">◫ Split</button>
           </div>
           <div class="tool-buttons">
+            <label id="repositoryPicker" hidden>Repository <select id="repositorySelect"></select></label>
             <button type="button" class="chip-btn" id="btnInstructions">AGENTS.md</button>
             <button type="button" class="chip-btn" id="btnMemory">Memory</button>
             <button type="button" class="chip-btn" id="btnCoolify">Coolify</button>
@@ -339,6 +340,9 @@
           <option value="data_dashboard">Data Dashboard (Chart.js)</option>
           <option value="fastapi_sqlite">FastAPI + SQLite (Python)</option>
         </select>
+        <label for="newProjRepositories">Multiple repositories (optional)</label>
+        <textarea id="newProjRepositories" rows="3" placeholder="frontend owner/frontend&#10;api owner/api&#10;shared owner/shared"></textarea>
+        <small>Enter one folder and GitHub URL per line. Leave the single Git URL and starter template empty.</small>
         <div class="modal-actions">
           <button type="button" class="ghost-btn" data-close="dlgProject">Cancel</button>
           <button type="submit" class="primary-btn">Create</button>

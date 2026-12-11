@@ -75,7 +75,9 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy_preview(self, project: str, rest_path: str, query_str: str):
         if not self._has_valid_auth():
             return self.reply(401, {'error': 'Invalid device token'})
-        info = self.core.preview(project)
+        name, separator, folder = project.partition('~')
+        scope = self.core.repository_scope(name, folder if separator else None)
+        info = self.core.preview(scope)
         url_str = str(info.get('url') or '')
         if info.get('status') != 'running' or not url_str:
             return self.reply(503, {'error': 'Preview server is not running for this project'})
@@ -117,6 +119,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except Exception as e:
             return self.reply(502, {'error': f'Preview proxy failed: {e}'})
 
@@ -208,8 +212,12 @@ class Handler(BaseHTTPRequestHandler):
         if not (seg and seg[0] in ('v1','ui')) and path.path not in ('/','/health'):
             sess = self._cookie_value('omnidev_session')
             prev_proj = self._cookie_value('omnidev_preview_proj')
-            if sess and prev_proj and secrets.compare_digest(sess, self._session_cookie_value()):
-                return self._proxy_preview(prev_proj, path.path.lstrip('/'), path.query)
+            if sess and secrets.compare_digest(sess, self._session_cookie_value()):
+                referrer = urlsplit(self.headers.get('Referer', '')).path.split('/')
+                if len(referrer) >= 3 and referrer[1] == 'preview':
+                    prev_proj = unquote(referrer[2])
+                if prev_proj:
+                    return self._proxy_preview(prev_proj, path.path.lstrip('/'), path.query)
         method=self.command
         if len(seg)>=3 and seg[:2]==['v1','tasks'] and len(seg)==4 and seg[3]=='stream' and method=='GET':
             try: after=int(q.get('after',[0])[0])
@@ -265,7 +273,10 @@ class Handler(BaseHTTPRequestHandler):
         if seg==['v1','projects']:
             if method=='GET':return self.reply(200,{'projects':self.core.projects()})
             if method=='POST':
-                obj=self._body();return self.reply(201,self.core.create_project(str(obj.get('name','')),str(obj.get('git_url','')),str(obj.get('token',''))))
+                obj=self._body()
+                return self.reply(201,self.core.create_project(
+                    str(obj.get('name','')),str(obj.get('git_url','')),str(obj.get('token','')),obj.get('repositories')
+                ))
         if seg==['v1','projects','import'] and method=='POST':
             obj=self._body()
             return self.reply(201,self.core.import_project(str(obj.get('zip_path','')), str(obj.get('name','')) or None))
@@ -334,6 +345,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,self.core.cancel(tid))
         if len(seg)>=3 and seg[:2]==['v1','projects']:
             name=seg[2]
+            if len(seg)>=6 and seg[3]=='repos' and seg[5] in ('git', 'terminal', 'preview'):
+                name = self.core.repository_scope(name, seg[4])
+                seg = seg[:3] + seg[5:]
+            elif len(seg)>=4 and seg[3] in ('git', 'terminal', 'preview', 'worktrees'):
+                name = self.core.repository_scope(name)
             if len(seg)==3 and method=='DELETE':
                 return self.reply(200,self.core.delete_project(name))
             if len(seg)==4 and seg[3]=='rename' and method=='POST':

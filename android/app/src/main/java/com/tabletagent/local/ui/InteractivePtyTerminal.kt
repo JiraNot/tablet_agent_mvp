@@ -81,6 +81,7 @@ fun InteractivePtyTerminal(
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
+    val location = project.replace('~', '/')
     var lines by remember { mutableStateOf(listOf("Initializing OmniDev PRoot Linux PTY Terminal...")) }
     var running by remember { mutableStateOf(false) }
     var inputBuffer by remember { mutableStateOf("") }
@@ -93,7 +94,7 @@ fun InteractivePtyTerminal(
         try {
             val startRes = api.terminalStart(project, cols = 100, rows = 30)
             running = startRes.optBoolean("running", false)
-            lines = listOf("OmniDev PRoot Linux Terminal attached to project [$project]")
+            lines = listOf("Linux terminal attached to $location")
             cursorSeq = 0
             while (isActive) {
                 try {
@@ -153,7 +154,7 @@ fun InteractivePtyTerminal(
                     )
                 }
                 Text(
-                    text = "Linux /bin/sh ($project)",
+                    text = "Linux terminal ($location)",
                     fontSize = 12.sp,
                     color = Color(0xFF94A3B8),
                     fontFamily = FontFamily.Monospace

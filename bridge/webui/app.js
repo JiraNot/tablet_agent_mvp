@@ -8,6 +8,9 @@ const state = {
   agents: [],
   skills: [],
   selectedProject: localStorage.getItem('omnidev_project') || '',
+  selectedRepository: '',
+  repositoryProject: '',
+  view: 'chat',
   selectedTask: localStorage.getItem('omnidev_task') || '',
   activeTaskObj: null,
   events: [],
@@ -101,11 +104,12 @@ $('tokenForm').addEventListener('submit', async (e) => {
   await bootstrap();
 });
 
-document.querySelectorAll('.tab-btn').forEach((btn) => {
+document.querySelectorAll('.tab-btn[data-view]').forEach((btn) => {
   btn.addEventListener('click', () => switchView(btn.dataset.view));
 });
 
 async function switchView(view) {
+  state.view = view;
   const main = $('mainContent');
   if (main.classList.contains('split-mode') && view !== 'chat' && view !== 'preview') {
     main.classList.remove('split-mode');
@@ -123,6 +127,7 @@ async function switchView(view) {
   if (view === 'files') await loadFiles(state.fileDir);
   if (view === 'git') await loadGit();
   if (view === 'preview') await loadPreview();
+  if (view === 'terminal') await pollTerminal();
   if (view === 'docker') await loadDocker();
 }
 
@@ -153,6 +158,7 @@ async function bootstrap() {
     }
     renderProjects();
     await loadProjectData();
+    await safeRun(() => switchView(state.view));
   } catch (err) {
     showToast(err.message);
   }
@@ -194,6 +200,7 @@ function updateModelsForAgent() {
 $('agentSelect').addEventListener('change', updateModelsForAgent);
 
 function renderProjects() {
+  renderRepositories();
   $('projectCount').textContent = String(state.projects.length);
   const ul = $('projectList');
   ul.textContent = '';
@@ -214,6 +221,7 @@ function renderProjects() {
       state.selectedTask = '';
       renderProjects();
       await loadProjectData();
+      await safeRun(() => switchView(state.view));
       closeSidebarMobile();
     });
     const delBtn = document.createElement('button');
@@ -233,17 +241,74 @@ function renderProjects() {
   }
 }
 
+function renderRepositories() {
+  const repos = state.projects.find((project) => project.name === state.selectedProject)?.repositories || [];
+  const projectChanged = state.repositoryProject !== state.selectedProject;
+  const repository = !projectChanged && repos.includes(state.selectedRepository)
+    ? state.selectedRepository
+    : repos[0] || '';
+  if (projectChanged) {
+    state.fileDir = '.';
+    state.editingFile = '';
+    $('editingFileLabel').textContent = '';
+    $('fileEditor').value = '';
+    $('btnSaveFile').disabled = true;
+  }
+  if (projectChanged || repository !== state.selectedRepository) {
+    state.repositoryProject = state.selectedProject;
+    state.selectedRepository = repository;
+    resetRepositoryTools();
+  }
+  const select = $('repositorySelect');
+  select.textContent = '';
+  for (const repo of repos) {
+    const option = document.createElement('option');
+    option.value = option.textContent = repo;
+    select.appendChild(option);
+  }
+  select.value = state.selectedRepository;
+  $('repositoryPicker').hidden = !repos.length;
+  $('worktreeCheck').disabled = repos.length > 0;
+  if (repos.length) $('worktreeCheck').checked = false;
+}
+
+function repositoryToolRoot() {
+  const root = `/v1/projects/${encodeURIComponent(state.selectedProject)}`;
+  return state.selectedRepository ? `${root}/repos/${encodeURIComponent(state.selectedRepository)}` : root;
+}
+
+function resetRepositoryTools() {
+  clearTimeout(state.termTimer);
+  state.termSeq = 0;
+  $('terminalOutput').textContent = '';
+  $('terminalCmd').value = '';
+  $('gitStatusBox').textContent = '';
+  $('gitDiffBox').textContent = '';
+  $('gitCommitMsg').value = '';
+  $('gitBranchSelect').textContent = '';
+  $('gitBranchLabel').textContent = '';
+  applyPreviewControlState(false, '', 'Preview stopped', '');
+}
+
+$('repositorySelect').addEventListener('change', () => safeRun(async () => {
+  state.selectedRepository = $('repositorySelect').value;
+  resetRepositoryTools();
+  await switchView(state.view);
+}));
+
 async function loadProjectData() {
-  if (!state.selectedProject) {
+  const project = state.selectedProject;
+  if (!project) {
     state.tasks = [];
     renderTasks();
     renderChat();
     return;
   }
   const [tasksRes, skillsRes] = await Promise.all([
-    api('GET', `/v1/tasks?project=${encodeURIComponent(state.selectedProject)}`),
-    api('GET', `/v1/skills?project=${encodeURIComponent(state.selectedProject)}`),
+    api('GET', `/v1/tasks?project=${encodeURIComponent(project)}`),
+    api('GET', `/v1/skills?project=${encodeURIComponent(project)}`),
   ]);
+  if (project !== state.selectedProject) return;
   state.tasks = tasksRes.tasks || [];
   state.skills = skillsRes.skills || [];
   if (!state.selectedTask || !state.tasks.some((t) => t.id === state.selectedTask)) {
@@ -318,9 +383,10 @@ async function loadSelectedTask(reset = false) {
   const st = task.status || '';
   const active = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING', 'WAITING_APPROVAL'].includes(st);
   $('taskStatusBanner').hidden = false;
-  $('taskStatusText').textContent = st === 'NEEDS_VERIFICATION'
+  const statusText = st === 'NEEDS_VERIFICATION'
     ? 'Done · Manual verification needed'
     : (task.verify_summary || (active ? `Running (${st.toLowerCase()})…` : `Status: ${st}`));
+  $('taskStatusText').textContent = task.verification ? `${statusText} — ${task.verification}` : statusText;
   const badge = $('taskStatusBadge');
   badge.textContent = st;
   badge.className = 'status-badge ' + (
@@ -863,11 +929,14 @@ let inlineDiffCacheFiles = [];
 async function appendInlineModifiedFilesCard(feed) {
   const proj = state.selectedProject;
   if (!proj) return;
-  const key = `${proj}:${state.selectedTask}:${state.afterSeq}`;
+  const root = repositoryToolRoot();
+  const folder = state.selectedRepository;
+  const key = `${root}:${state.selectedTask}:${state.afterSeq}`;
   let files = inlineDiffCacheFiles;
   if (inlineDiffCacheKey !== key) {
-    const st = await api('GET', `/v1/projects/${encodeURIComponent(proj)}/git/status`).catch(() => null);
+    const st = await api('GET', `${root}/git/status`).catch(() => null);
     files = (st?.files || st?.changed || []).map((f) => (typeof f === 'string' ? { path: f, status: 'M' } : f)).filter((f) => f.path);
+    if (root !== repositoryToolRoot()) return;
     inlineDiffCacheKey = key;
     inlineDiffCacheFiles = files;
   }
@@ -902,14 +971,14 @@ async function appendInlineModifiedFilesCard(feed) {
     fileBtn.textContent = `[${f.status || 'M'}] ${f.path}`;
     fileBtn.addEventListener('click', () => safeRun(async () => {
       await switchView('files');
-      await openFile(f.path);
+      if (state.selectedProject === proj) await openFile(folder ? `${folder}/${f.path}` : f.path);
     }));
     const diffBtn = document.createElement('button');
     diffBtn.type = 'button';
     diffBtn.className = 'chip-btn';
     diffBtn.textContent = 'Diff';
     diffBtn.addEventListener('click', () => safeRun(async () => {
-      const fd = await api('GET', `/v1/projects/${encodeURIComponent(proj)}/git/file-diff?path=${encodeURIComponent(f.path)}`);
+      const fd = await api('GET', `${root}/git/file-diff?path=${encodeURIComponent(f.path)}`);
       pre.textContent = fd.diff || '(no diff)';
       pre.hidden = false;
     }));
@@ -919,7 +988,7 @@ async function appendInlineModifiedFilesCard(feed) {
     revBtn.textContent = 'Revert';
     revBtn.addEventListener('click', () => safeRun(async () => {
       if (!confirm(`Revert changes in ${f.path}?`)) return;
-      await api('POST', `/v1/projects/${encodeURIComponent(proj)}/git/discard`, { path: f.path, all: false });
+      await api('POST', `${root}/git/discard`, { path: f.path, all: false });
       inlineDiffCacheKey = '';
       renderChat();
       showToast(`Reverted ${f.path}`);
@@ -1192,11 +1261,19 @@ $('newProjectForm').addEventListener('submit', async (e) => {
   const name = $('newProjName').value.trim();
   const gitUrl = $('newProjGit').value.trim();
   const tpl = $('newProjTemplate').value;
+  const lines = $('newProjRepositories').value.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const repositories = lines.map((line) => {
+    const [folder, git_url, extra] = line.split(/\s+/);
+    return !git_url || extra ? null : { folder, git_url };
+  });
+  if (repositories.length && (repositories.length < 2 || repositories.length > 10 || repositories.includes(null) || gitUrl || tpl)) {
+    return showToast('Enter 2–10 lines of folder and Git URL. Leave the single URL and template empty.');
+  }
   if (!name) return;
   if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Creating…'; }
   let created = false;
   try {
-    await api('POST', '/v1/projects', { name, git_url: gitUrl });
+    await api('POST', '/v1/projects', repositories.length ? { name, repositories } : { name, git_url: gitUrl });
     created = true;
     if (!gitUrl && tpl) {
       await api('POST', '/v1/templates/init', { project: name, template_id: tpl });
@@ -1342,7 +1419,9 @@ $('fileEditor').addEventListener('keydown', (e) => {
 });
 
 async function openFile(rel) {
-  const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/file?path=${encodeURIComponent(rel)}`);
+  const project = state.selectedProject;
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(project)}/file?path=${encodeURIComponent(rel)}`);
+  if (project !== state.selectedProject) return;
   state.editingFile = rel;
   $('editingFileLabel').textContent = rel;
   $('fileEditor').value = res.content || '';
@@ -1365,7 +1444,9 @@ $('btnSaveFile').addEventListener('click', async () => {
 // Terminal View
 $('btnTermStart').addEventListener('click', async () => {
   if (!state.selectedProject) return;
-  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/start`, { cols: 100, rows: 28 });
+  const root = repositoryToolRoot();
+  await api('POST', `${root}/terminal/start`, { cols: 100, rows: 28 });
+  if (root !== repositoryToolRoot()) return;
   state.termSeq = 0;
   $('terminalOutput').textContent = '';
   pollTerminal();
@@ -1373,11 +1454,11 @@ $('btnTermStart').addEventListener('click', async () => {
 $('btnTermStop').addEventListener('click', async () => {
   if (!state.selectedProject) return;
   clearTimeout(state.termTimer);
-  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/stop`, {});
+  await api('POST', `${repositoryToolRoot()}/terminal/stop`, {});
 });
 $('btnTermCtrlC').addEventListener('click', async () => {
   if (!state.selectedProject) return;
-  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/input`, { data: '\x03' });
+  await api('POST', `${repositoryToolRoot()}/terminal/input`, { data: '\x03' });
 });
 const termHistory = [];
 let termHistoryIdx = -1;
@@ -1393,7 +1474,7 @@ document.querySelectorAll('[data-term-cmd]').forEach((b) => {
   b.addEventListener('click', () => safeRun(async () => {
     if (!state.selectedProject) return showToast('Select a project first');
     const cmd = b.dataset.termCmd;
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/input`, { data: cmd + '\n' });
+    await api('POST', `${repositoryToolRoot()}/terminal/input`, { data: cmd + '\n' });
     pollTerminal();
   }));
 });
@@ -1416,7 +1497,7 @@ $('terminalForm').addEventListener('submit', async (e) => {
   const cmd = $('terminalCmd').value;
   if (cmd.trim()) { termHistory.push(cmd); termHistoryIdx = -1; }
   $('terminalCmd').value = '';
-  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/input`, { data: cmd + '\n' });
+  await api('POST', `${repositoryToolRoot()}/terminal/input`, { data: cmd + '\n' });
   pollTerminal();
 });
 
@@ -1424,7 +1505,9 @@ async function pollTerminal() {
   clearTimeout(state.termTimer);
   if (!state.selectedProject) return;
   try {
-    const res = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/terminal/poll?after=${state.termSeq}`);
+    const root = repositoryToolRoot();
+    const res = await api('GET', `${root}/terminal/poll?after=${state.termSeq}`);
+    if (root !== repositoryToolRoot()) return;
     if (res.data) {
       $('terminalOutput').textContent += stripAnsi(res.data);
       $('terminalOutput').scrollTop = $('terminalOutput').scrollHeight;
@@ -1437,13 +1520,14 @@ async function pollTerminal() {
 // Git View
 async function loadGit() {
   if (!state.selectedProject) return;
-  const enc = encodeURIComponent(state.selectedProject);
+  const root = repositoryToolRoot();
   const [st, diff, br, logRes] = await Promise.all([
-    api('GET', `/v1/projects/${enc}/git/status`),
-    api('GET', `/v1/projects/${enc}/git/diff`),
-    api('GET', `/v1/projects/${enc}/git/branches`).catch(() => ({ branches: [], current: '' })),
-    api('GET', `/v1/projects/${enc}/git/log?limit=20`).catch(() => ({ commits: [] })),
+    api('GET', `${root}/git/status`),
+    api('GET', `${root}/git/diff`),
+    api('GET', `${root}/git/branches`).catch(() => ({ branches: [], current: '' })),
+    api('GET', `${root}/git/log?limit=20`).catch(() => ({ commits: [] })),
   ]);
+  if (root !== repositoryToolRoot()) return;
   const cur = br.current || st.branch || 'main';
   $('gitBranchLabel').textContent = `Branch: ${cur}`;
   const sel = $('gitBranchSelect');
@@ -1469,7 +1553,8 @@ async function loadGit() {
     openBtn.className = 'link-btn';
     openBtn.textContent = fstatus ? `[${fstatus}] ${fpath}` : fpath;
     openBtn.addEventListener('click', () => safeRun(async () => {
-      const fd = await api('GET', `/v1/projects/${enc}/git/file-diff?path=${encodeURIComponent(fpath)}`);
+      const fd = await api('GET', `${root}/git/file-diff?path=${encodeURIComponent(fpath)}`);
+      if (root !== repositoryToolRoot()) return;
       $('gitDiffTitle').textContent = `Diff: ${fpath}`;
       $('btnGitFullDiff').hidden = false;
       $('gitDiffBox').textContent = fd.diff || '(no diff)';
@@ -1480,7 +1565,7 @@ async function loadGit() {
     discBtn.textContent = 'Discard';
     discBtn.addEventListener('click', () => safeRun(async () => {
       if (!confirm(`Discard changes in ${fpath}?`)) return;
-      await api('POST', `/v1/projects/${enc}/git/discard`, { path: fpath, all: false });
+      await api('POST', `${root}/git/discard`, { path: fpath, all: false });
       await loadGit();
       showToast(`Discarded ${fpath}`);
     }));
@@ -1500,7 +1585,7 @@ $('btnGitFullDiff').addEventListener('click', () => safeRun(loadGit));
 $('btnGitDiscardAll').addEventListener('click', () => safeRun(async () => {
   if (!state.selectedProject) return;
   if (!confirm('Discard ALL uncommitted changes?')) return;
-  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/discard`, { all: true });
+  await api('POST', `${repositoryToolRoot()}/git/discard`, { all: true });
   await loadGit();
   showToast('Discarded all changes');
 }));
@@ -1509,7 +1594,7 @@ $('btnGitCreatePr').addEventListener('click', () => safeRun(async () => {
   const title = prompt('Pull Request Title:');
   if (!title || !title.trim()) return;
   const base = prompt('Base branch:', 'main') || 'main';
-  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/create-pr`, {
+  const res = await api('POST', `${repositoryToolRoot()}/git/create-pr`, {
     title: title.trim(),
     body: '',
     base: base.trim(),
@@ -1519,7 +1604,7 @@ $('btnGitCreatePr').addEventListener('click', () => safeRun(async () => {
 }));
 $('btnGitResolveConflicts').addEventListener('click', () => safeRun(async () => {
   if (!state.selectedProject) return;
-  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/resolve-conflicts`, {});
+  const res = await api('POST', `${repositoryToolRoot()}/git/resolve-conflicts`, {});
   $('gitDiffBox').textContent = JSON.stringify(res, null, 2);
   showToast('Conflict analysis complete');
 }));
@@ -1527,7 +1612,7 @@ $('gitBranchSelect').addEventListener('change', async () => {
   const b = $('gitBranchSelect').value;
   if (!b || !state.selectedProject) return;
   try {
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/checkout`, { branch: b, create: false });
+    await api('POST', `${repositoryToolRoot()}/git/checkout`, { branch: b, create: false });
     await loadGit();
     showToast(`Switched to ${b}`);
   } catch (err) { showToast(err.message); }
@@ -1536,7 +1621,7 @@ $('btnGitNewBranch').addEventListener('click', async () => {
   const b = prompt('New branch name:');
   if (!b || !b.trim() || !state.selectedProject) return;
   try {
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/checkout`, { branch: b.trim(), create: true });
+    await api('POST', `${repositoryToolRoot()}/git/checkout`, { branch: b.trim(), create: true });
     await loadGit();
     showToast(`Created & switched to ${b.trim()}`);
   } catch (err) { showToast(err.message); }
@@ -1544,7 +1629,7 @@ $('btnGitNewBranch').addEventListener('click', async () => {
 $('btnGitRefresh').addEventListener('click', loadGit);
 $('btnGitCommit').addEventListener('click', async () => {
   try {
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/commit`, {
+    await api('POST', `${repositoryToolRoot()}/git/commit`, {
       message: $('gitCommitMsg').value.trim() || 'checkpoint commit',
     });
     $('gitCommitMsg').value = '';
@@ -1554,28 +1639,29 @@ $('btnGitCommit').addEventListener('click', async () => {
 });
 $('btnGitAiCommit').addEventListener('click', async () => {
   try {
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/ai-commit`, {});
+    await api('POST', `${repositoryToolRoot()}/git/ai-commit`, {});
     await loadGit();
     showToast('AI Commit complete');
   } catch (err) { showToast(err.message); }
 });
 $('btnGitPull').addEventListener('click', async () => {
   try {
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/pull`, {});
+    await api('POST', `${repositoryToolRoot()}/git/pull`, {});
     await loadGit();
     showToast('Pulled');
   } catch (err) { showToast(err.message); }
 });
 $('btnGitPush').addEventListener('click', async () => {
   try {
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/push`, {});
+    await api('POST', `${repositoryToolRoot()}/git/push`, {});
     showToast('Pushed');
   } catch (err) { showToast(err.message); }
 });
 $('btnGitRollback').addEventListener('click', async () => {
-  if (!confirm('Discard uncommitted changes?')) return;
+  const target = state.selectedRepository || state.selectedProject;
+  if (!confirm(`Discard uncommitted changes in ${target}?`)) return;
   try {
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/rollback`, { sha: 'HEAD' });
+    await api('POST', `${repositoryToolRoot()}/git/rollback`, { sha: 'HEAD' });
     await loadGit();
   } catch (err) { showToast(err.message); }
 });
@@ -1605,9 +1691,12 @@ function applyPreviewControlState(running, proxyUrl, labelText, logsText) {
 
 async function loadPreview(forceReload = false) {
   if (!state.selectedProject) return false;
-  const p = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview`);
+  const root = repositoryToolRoot();
+  const key = state.selectedRepository ? `${state.selectedProject}~${state.selectedRepository}` : state.selectedProject;
+  const p = await api('GET', `${root}/preview`);
+  if (root !== repositoryToolRoot()) return false;
   const running = Boolean(p.status === 'running' && p.url);
-  const proxyUrl = `/preview/${encodeURIComponent(state.selectedProject)}/`;
+  const proxyUrl = `/preview/${encodeURIComponent(key)}/`;
   const label = running ? `${proxyUrl} → ${p.url} (${p.stack || 'dev'})` : 'Preview stopped';
   const logs = (p.logs || []).join('\n');
   applyPreviewControlState(running, proxyUrl, label, logs);
@@ -1619,7 +1708,9 @@ async function loadPreview(forceReload = false) {
 
 async function maybeAutoOpenPreview(reloadIfOpen = false) {
   if (!state.selectedProject) return;
-  const p = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview`).catch(() => null);
+  const root = repositoryToolRoot();
+  const p = await api('GET', `${root}/preview`).catch(() => null);
+  if (root !== repositoryToolRoot()) return;
   const running = Boolean(p?.status === 'running' && p?.url);
   if (!running) return;
   const main = $('mainContent');
@@ -1647,9 +1738,11 @@ $('btnPreviewStart').addEventListener('click', () => safeRun(async () => {
   btn.disabled = true;
   btn.textContent = 'Starting…';
   try {
-    await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/start`, {});
+    const root = repositoryToolRoot();
+    await api('POST', `${root}/preview/start`, {});
     for (let attempt = 0; attempt < 6; attempt++) {
       await new Promise((r) => setTimeout(r, 1200));
+      if (root !== repositoryToolRoot()) return;
       const ok = await loadPreview(true);
       if (ok) break;
     }
@@ -1714,7 +1807,7 @@ document.querySelectorAll('[data-viewport]').forEach((b) => {
   });
 })();
 $('btnPreviewStop').addEventListener('click', () => safeRun(async () => {
-  await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/preview/stop`, {});
+  await api('POST', `${repositoryToolRoot()}/preview/stop`, {});
   await loadPreview();
 }));
 
@@ -2137,7 +2230,7 @@ $('btnSettingsSaveInstructions').addEventListener('click', () => safeRun(async (
 $('btnRunGitAudit').addEventListener('click', () => safeRun(async () => {
   if (!state.selectedProject) return showToast('Select a project first');
   $('gitAuditStatus').textContent = 'Running Git security & hygiene audit…';
-  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/git/audit`, {});
+  const res = await api('POST', `${repositoryToolRoot()}/git/audit`, {});
   $('gitAuditStatus').textContent = res.clean ? 'Clean — no issues detected.' : 'Findings detected — review below.';
   $('gitAuditFindings').textContent = JSON.stringify(res, null, 2);
 }));

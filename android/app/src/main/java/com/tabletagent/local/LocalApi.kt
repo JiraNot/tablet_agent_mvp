@@ -8,6 +8,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+data class RepositoryClone(val folder: String, val gitUrl: String)
+
 /** Defaults to the local Android bridge; supports optional Remote Bridge (e.g., Cloudflare Tunnel). */
 class LocalApi(
     private val deviceToken: String,
@@ -18,6 +20,13 @@ class LocalApi(
     private val host = baseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() } ?: "http://127.0.0.1:$port"
     private fun encode(s: String) = URLEncoder.encode(s, "UTF-8")
 
+    private fun repositoryToolPath(target: String): String {
+        val project = target.substringBefore('~')
+        val folder = target.substringAfter('~', "")
+        val root = "/v1/projects/${encode(project)}"
+        return if (folder.isEmpty()) root else "$root/repos/${encode(folder)}"
+    }
+
     private suspend fun request(method: String, path: String, body: JSONObject? = null): JSONObject =
         withContext(Dispatchers.IO) {
             val conn = URL(host + path).openConnection() as HttpURLConnection
@@ -25,7 +34,8 @@ class LocalApi(
                 conn.requestMethod = method
                 conn.connectTimeout = 5000
                 conn.readTimeout = when {
-                    path == "/v1/projects" && method == "POST" -> 180000
+                    path == "/v1/projects" && method == "POST" ->
+                        180000 * (body?.optJSONArray("repositories")?.length() ?: 1)
                     path.endsWith("/attachments") && method == "POST" -> 60000
                     path.contains("/git/") && method == "POST" -> 90000
                     else -> 15000
@@ -65,6 +75,13 @@ class LocalApi(
     suspend fun projects(): JSONArray = request("GET", "/v1/projects").getJSONArray("projects")
     suspend fun createProject(name: String, url: String, token: String = "") = request("POST", "/v1/projects",
         JSONObject().put("name", name).put("git_url", url).put("token", token))
+    suspend fun createMultiRepositoryProject(name: String, repositories: List<RepositoryClone>, token: String = "") =
+        request("POST", "/v1/projects", JSONObject()
+            .put("name", name)
+            .put("token", token)
+            .put("repositories", JSONArray(repositories.map { repo ->
+                JSONObject().put("folder", repo.folder).put("git_url", repo.gitUrl)
+            })))
     suspend fun tasks(project: String): JSONArray = request("GET", "/v1/tasks?project=${encode(project)}").getJSONArray("tasks")
     suspend fun agents(): JSONArray = request("GET", "/v1/agents").getJSONArray("agents")
     suspend fun startTask(project: String, prompt: String, mode: String, agent: String = "codex", model: String = "", taskId: String = "", useWorktree: Boolean = false): JSONObject = request("POST", "/v1/tasks",
@@ -84,17 +101,17 @@ class LocalApi(
     suspend fun saveFile(project: String, path: String, text: String, createDirs: Boolean = false): JSONObject =
         request("PUT", "/v1/projects/${encode(project)}/file?path=${encode(path)}",
             JSONObject().put("content", text).put("create_dirs", createDirs))
-    suspend fun gitStatus(project: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/git/status")
-    suspend fun gitDiff(project: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/git/diff")
+    suspend fun gitStatus(project: String): JSONObject = request("GET", "${repositoryToolPath(project)}/git/status")
+    suspend fun gitDiff(project: String): JSONObject = request("GET", "${repositoryToolPath(project)}/git/diff")
     suspend fun gitCommit(project: String, message: String, userName: String = "", userEmail: String = ""): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/commit",
+        request("POST", "${repositoryToolPath(project)}/git/commit",
             JSONObject().put("message", message).put("user_name", userName).put("user_email", userEmail))
-    suspend fun gitRollback(project: String, sha: String = "HEAD"): JSONObject = request("POST", "/v1/projects/${encode(project)}/git/rollback", JSONObject().put("sha", sha))
+    suspend fun gitRollback(project: String, sha: String = "HEAD"): JSONObject = request("POST", "${repositoryToolPath(project)}/git/rollback", JSONObject().put("sha", sha))
     suspend fun projectInstructions(project: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/instructions")
     suspend fun saveProjectInstructions(project: String, content: String): JSONObject = request("PUT", "/v1/projects/${encode(project)}/instructions", JSONObject().put("content", content))
-    suspend fun previewStatus(project: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/preview")
-    suspend fun previewStart(project: String): JSONObject = request("POST", "/v1/projects/${encode(project)}/preview/start", JSONObject())
-    suspend fun previewStop(project: String): JSONObject = request("POST", "/v1/projects/${encode(project)}/preview/stop", JSONObject())
+    suspend fun previewStatus(project: String): JSONObject = request("GET", "${repositoryToolPath(project)}/preview")
+    suspend fun previewStart(project: String): JSONObject = request("POST", "${repositoryToolPath(project)}/preview/start", JSONObject())
+    suspend fun previewStop(project: String): JSONObject = request("POST", "${repositoryToolPath(project)}/preview/stop", JSONObject())
     suspend fun exportProject(project: String, includeEnv: Boolean = false): JSONObject = request("POST", "/v1/projects/${encode(project)}/export", JSONObject().put("include_env", includeEnv))
     suspend fun importProject(zipPath: String, name: String = ""): JSONObject = request("POST", "/v1/projects/import", JSONObject().put("zip_path", zipPath).put("name", name))
     suspend fun listApks(project: String): JSONArray = request("GET", "/v1/projects/${encode(project)}/apks").optJSONArray("apks") ?: JSONArray()
@@ -109,42 +126,42 @@ class LocalApi(
     suspend fun searchFiles(project: String, query: String, caseSensitive: Boolean = false): JSONObject =
         request("GET", "/v1/projects/${encode(project)}/search?q=${encode(query)}&case_sensitive=$caseSensitive")
 
-    suspend fun gitBranches(project: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/git/branches")
+    suspend fun gitBranches(project: String): JSONObject = request("GET", "${repositoryToolPath(project)}/git/branches")
     suspend fun gitCheckout(project: String, branch: String, create: Boolean = false): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/checkout", JSONObject().put("branch", branch).put("create", create))
+        request("POST", "${repositoryToolPath(project)}/git/checkout", JSONObject().put("branch", branch).put("create", create))
     suspend fun gitPush(project: String, remote: String = "origin", branch: String = "", token: String = ""): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/push", JSONObject().put("remote", remote).put("branch", branch).put("token", token))
+        request("POST", "${repositoryToolPath(project)}/git/push", JSONObject().put("remote", remote).put("branch", branch).put("token", token))
     suspend fun gitCreateAndPush(project: String, repoName: String = "", isPrivate: Boolean = true, description: String = "", token: String = "", userName: String = "", userEmail: String = ""): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/create-and-push", JSONObject().put("repo_name", repoName).put("private", isPrivate).put("description", description).put("token", token).put("user_name", userName).put("user_email", userEmail))
+        request("POST", "${repositoryToolPath(project)}/git/create-and-push", JSONObject().put("repo_name", repoName).put("private", isPrivate).put("description", description).put("token", token).put("user_name", userName).put("user_email", userEmail))
     suspend fun gitPull(project: String, remote: String = "origin", branch: String = "", token: String = ""): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/pull", JSONObject().put("remote", remote).put("branch", branch).put("token", token))
+        request("POST", "${repositoryToolPath(project)}/git/pull", JSONObject().put("remote", remote).put("branch", branch).put("token", token))
     suspend fun gitLog(project: String, limit: Int = 50): JSONObject =
-        request("GET", "/v1/projects/${encode(project)}/git/log?limit=$limit")
+        request("GET", "${repositoryToolPath(project)}/git/log?limit=$limit")
     suspend fun gitDiscard(project: String, path: String = "", all: Boolean = false): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/discard", JSONObject().put("path", path).put("all", all))
+        request("POST", "${repositoryToolPath(project)}/git/discard", JSONObject().put("path", path).put("all", all))
     suspend fun gitFileDiff(project: String, path: String): JSONObject =
-        request("GET", "/v1/projects/${encode(project)}/git/file-diff?path=${encode(path)}")
+        request("GET", "${repositoryToolPath(project)}/git/file-diff?path=${encode(path)}")
     suspend fun gitAiCommit(project: String): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/ai-commit", JSONObject())
+        request("POST", "${repositoryToolPath(project)}/git/ai-commit", JSONObject())
     suspend fun gitCheckpoint(project: String, label: String = "apply-code"): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/checkpoint", JSONObject().put("label", label))
+        request("POST", "${repositoryToolPath(project)}/git/checkpoint", JSONObject().put("label", label))
     suspend fun gitDraftPr(project: String, base: String = "main"): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/draft-pr", JSONObject().put("base", base))
+        request("POST", "${repositoryToolPath(project)}/git/draft-pr", JSONObject().put("base", base))
     suspend fun gitCreatePr(project: String, title: String, body: String, head: String, base: String = "main", token: String = ""): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/create-pr", JSONObject().put("title", title).put("body", body).put("head", head).put("base", base).put("token", token))
+        request("POST", "${repositoryToolPath(project)}/git/create-pr", JSONObject().put("title", title).put("body", body).put("head", head).put("base", base).put("token", token))
     suspend fun gitResolveConflicts(project: String): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/resolve-conflicts", JSONObject())
+        request("POST", "${repositoryToolPath(project)}/git/resolve-conflicts", JSONObject())
 
     suspend fun terminalStart(project: String, cols: Int = 80, rows: Int = 24): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/terminal/start", JSONObject().put("cols", cols).put("rows", rows))
+        request("POST", "${repositoryToolPath(project)}/terminal/start", JSONObject().put("cols", cols).put("rows", rows))
     suspend fun terminalInput(project: String, data: String): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/terminal/input", JSONObject().put("data", data))
+        request("POST", "${repositoryToolPath(project)}/terminal/input", JSONObject().put("data", data))
     suspend fun terminalPoll(project: String, after: Int): JSONObject =
-        request("GET", "/v1/projects/${encode(project)}/terminal/poll?after=$after")
+        request("GET", "${repositoryToolPath(project)}/terminal/poll?after=$after")
     suspend fun terminalResize(project: String, cols: Int, rows: Int): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/terminal/resize", JSONObject().put("cols", cols).put("rows", rows))
+        request("POST", "${repositoryToolPath(project)}/terminal/resize", JSONObject().put("cols", cols).put("rows", rows))
     suspend fun terminalStop(project: String): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/terminal/stop", JSONObject())
+        request("POST", "${repositoryToolPath(project)}/terminal/stop", JSONObject())
 
     // Worktrees & Offline Local SLM
     suspend fun listWorktrees(project: String): JSONArray =
@@ -166,7 +183,7 @@ class LocalApi(
     suspend fun initTemplate(project: String, templateId: String): JSONObject =
         request("POST", "/v1/templates/init", JSONObject().put("project", project).put("template_id", templateId))
     suspend fun gitAudit(project: String): JSONObject =
-        request("POST", "/v1/projects/${encode(project)}/git/audit", JSONObject())
+        request("POST", "${repositoryToolPath(project)}/git/audit", JSONObject())
     suspend fun pwaConfigure(project: String): JSONObject =
         request("POST", "/v1/projects/${encode(project)}/pwa/configure", JSONObject())
     suspend fun saveAttachment(project: String, filename: String, dataB64: String): JSONObject =

@@ -15,6 +15,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -33,6 +34,7 @@ MAX_FILE_BYTES = 256 * 1024
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 MAX_EVENTS_PER_TASK = 2500
 NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,69}$')
+REPOSITORY_MANIFEST = '.tablet-agent-repositories.json'
 BRANCH_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}$')
 DESTRUCTIVE_CMD_RE = re.compile(
     r'(\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b'
@@ -509,6 +511,10 @@ class LocalSlmAdapter(BaseAgentAdapter):
         chat_prompt = f"<|im_start|>system\n{sys_prompt}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
         return bin_cmd + ['-m', model_arg, '-p', chat_prompt, '-n', '1024', '-c', '2048', '--temp', '0.2', '--no-display-prompt']
 
+class RepositoryScope(str):
+    """A validated tool target encoded as project~folder for process and preview routing."""
+
+
 class LocalCore:
     def __init__(self, home: Path):
         self.home = Path(home).expanduser().resolve()
@@ -901,12 +907,55 @@ class LocalCore:
         return self._dispatch_webhook(url, 'OmniDev Studio Test', 'Webhook notifications are connected and working.')
 
     def _project(self, name: str) -> Path:
+        if isinstance(name, RepositoryScope):
+            project, _, folder = name.partition('~')
+            return self._repository_path(project, folder)
         if not NAME_RE.fullmatch(name) or name in {'.', '..'}:
             raise BridgeError('Invalid project name')
         folder = self.workspaces / name
-        if not folder.is_dir():
+        if folder.is_symlink() or not folder.is_dir():
             raise BridgeError('Project not found', 404)
         return folder
+
+    def _repository_names(self, base: Path) -> list[str]:
+        manifest = base / REPOSITORY_MANIFEST
+        if not manifest.exists() and not manifest.is_symlink():
+            return []
+        try:
+            if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 4096:
+                raise ValueError
+            names = json.loads(manifest.read_text(encoding='utf-8'))
+            if not isinstance(names, list) or not 2 <= len(names) <= 10:
+                raise ValueError
+            if any(not isinstance(name, str) or not self._valid_repository_folder(name) for name in names):
+                raise ValueError
+            if len({name.casefold() for name in names}) != len(names):
+                raise ValueError
+        except (OSError, ValueError) as exc:
+            raise BridgeError('Invalid project repository manifest', 409) from exc
+        return names
+
+    @staticmethod
+    def _valid_repository_folder(name: str) -> bool:
+        return bool(NAME_RE.fullmatch(name)) and name.casefold() not in {'project_state.json', 'node_modules'}
+
+    def _repository_path(self, project: str, folder: str) -> Path:
+        base = self._project(project)
+        if folder not in self._repository_names(base):
+            raise BridgeError('Repository not found in project', 404)
+        location = base / folder
+        git_dir = location / '.git'
+        if location.is_symlink() or git_dir.is_symlink() or not git_dir.is_dir():
+            raise BridgeError('Repository folder or Git directory is unavailable', 409)
+        return location
+
+    def repository_scope(self, project: str, folder: str | None = None) -> str:
+        if folder is not None:
+            self._repository_path(project, folder)
+            return RepositoryScope(f'{project}~{folder}')
+        if self._repository_names(self._project(project)):
+            raise BridgeError('Select a repository for this project')
+        return project
 
     def _file(self, project: str, rel: str) -> Path:
         base = self._project(project).resolve()
@@ -915,6 +964,8 @@ class LocalCore:
         out = (base / rel).resolve()
         if not out.is_relative_to(base) or out == base:
             raise BridgeError('Path is outside workspace', 403)
+        if out == base / REPOSITORY_MANIFEST:
+            raise BridgeError('Repository manifest is managed by the bridge', 403)
         forbidden = {'.git', 'node_modules', '.next', '.gradle', '.venv'}
         if any(x in forbidden for x in out.relative_to(base).parts):
             raise BridgeError('Access to generated/internal directory is blocked', 403)
@@ -924,7 +975,14 @@ class LocalCore:
         ans = []
         for p in sorted(self.workspaces.iterdir()):
             if p.is_dir() and not p.is_symlink() and NAME_RE.fullmatch(p.name):
-                ans.append({'name': p.name, 'git': (p / '.git').exists(), 'package_json': (p / 'package.json').exists()})
+                item = {'name': p.name, 'git': (p / '.git').exists(), 'package_json': (p / 'package.json').exists()}
+                try:
+                    repos = self._repository_names(p)
+                except BridgeError:
+                    repos = []
+                if repos:
+                    item['repositories'] = repos
+                ans.append(item)
         return ans
 
     @staticmethod
@@ -967,12 +1025,42 @@ class LocalCore:
             return f'https://github.com/{m.group(1)}'
         return rem
 
-    def create_project(self, name: str, git_url: str = '', token: str = '') -> dict[str, Any]:
+    def create_project(self, name: str, git_url: str = '', token: str = '', repositories: Any = None) -> dict[str, Any]:
         if not NAME_RE.fullmatch(name) or name in {'.', '..'}:
             raise BridgeError('Invalid project name')
         target = self.workspaces / name
-        if target.exists():
+        if target.exists() or target.is_symlink():
             raise BridgeError('Project already exists', 409)
+        if repositories is not None:
+            if git_url or not isinstance(repositories, list) or not 2 <= len(repositories) <= 10:
+                raise BridgeError('Provide 2–10 repositories and omit the project Git URL')
+            entries: dict[str, str] = {}
+            for repo in repositories:
+                if not isinstance(repo, dict):
+                    raise BridgeError('Each repository needs a folder and Git URL')
+                folder, url = repo.get('folder'), repo.get('git_url')
+                if not isinstance(folder, str) or not self._valid_repository_folder(folder):
+                    raise BridgeError('Invalid repository folder name')
+                if any(folder.casefold() == other.casefold() for other in entries):
+                    raise BridgeError('Repository folder names must be unique')
+                if not isinstance(url, str) or not url.strip():
+                    raise BridgeError('Each repository needs a Git URL')
+                entries[folder] = url
+            with tempfile.TemporaryDirectory(prefix='.project-', dir=self.workspaces) as staging:
+                pending = Path(staging) / name
+                pending.mkdir(mode=0o700)
+                for folder, url in entries.items():
+                    self._create_project_at(pending / folder, folder, url, token)
+                (pending / REPOSITORY_MANIFEST).write_text(json.dumps(list(entries)), encoding='utf-8')
+                with self.lock:
+                    if target.exists() or target.is_symlink():
+                        raise BridgeError('Project already exists', 409)
+                    pending.rename(target)
+            return {'name': name, 'git': False, 'repositories': list(entries)}
+        self._create_project_at(target, name, git_url, token)
+        return {'name': name, 'git': (target / '.git').exists()}
+
+    def _create_project_at(self, target: Path, name: str, git_url: str, token: str):
         if git_url:
             clean_url = git_url.strip()
             # Normalize common URL variations
@@ -988,7 +1076,7 @@ class LocalCore:
             clean_url = clean_url.rstrip('/')
 
             u = urlparse(clean_url)
-            if u.scheme != 'https' or u.hostname != 'github.com' or u.username or u.password or u.port:
+            if u.scheme != 'https' or u.netloc.lower() != 'github.com':
                 raise BridgeError('Only credential-free https://github.com URLs are accepted')
             if not re.fullmatch(r'/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?', u.path):
                 raise BridgeError('Expected a GitHub repository URL')
@@ -1007,7 +1095,7 @@ class LocalCore:
                     raw_err = (res.stderr or res.stdout or '').strip()
                     shutil.rmtree(target, ignore_errors=True)
                     clean_err = REDACTION.sub('[REDACTED]', raw_err)
-                    if 'Repository not found' in clean_err:
+                    if 'Repository not found' in clean_err or (not gh_token and 'could not read Username' in clean_err):
                         if not gh_token:
                             raise BridgeError('Repository not found or private. Please connect your GitHub account in Settings to clone private repositories.', 404)
                         else:
@@ -1037,7 +1125,6 @@ class LocalCore:
                 gitignore.write_text('node_modules/\ndist/\n.next/\n.venv/\n__pycache__/\n.gradle/\n.env\n.env.*\n!.env.example\n', encoding='utf-8')
             if shutil.which('git'):
                 subprocess.run(['git', 'init', '-q', str(target)], capture_output=True, timeout=15)
-        return {'name': name, 'git': (target / '.git').exists()}
 
     def list_files(self, project: str, rel: str = '.') -> list[dict[str, Any]]:
         base = self._project(project)
@@ -1046,7 +1133,7 @@ class LocalCore:
             raise BridgeError('Not a folder')
         out = []
         for obj in sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.casefold()))[:150]:
-            if obj.name in {'.git', 'node_modules', '.next', '.gradle', '.venv'}:
+            if obj.name in {'.git', 'node_modules', '.next', '.gradle', '.venv', REPOSITORY_MANIFEST}:
                 continue
             try:
                 check = obj.resolve()
@@ -1411,11 +1498,19 @@ class LocalCore:
             q = self.task_queues.get(project)
             if not q:
                 return
+            multi_repo = bool(self._repository_names(self._project(project)))
             with self._db() as db:
-                busy = db.execute("SELECT id FROM tasks WHERE project=? AND status IN ('PLANNING','WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING') LIMIT 1", (project,)).fetchone()
+                busy = db.execute(
+                    "SELECT id FROM tasks WHERE project=? AND (? = 0 OR mode='build') "
+                    "AND status IN ('PLANNING','WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING') LIMIT 1",
+                    (project, multi_repo),
+                ).fetchone()
                 if busy:
                     return
-            next_task = q.pop(0)
+                next_task = q.pop(0)
+                if multi_repo:
+                    db.execute("UPDATE tasks SET status='EXECUTING', updated_at=? WHERE id=? AND status='QUEUED'",
+                               (time.time(), next_task['task_id']))
             if not q:
                 self.task_queues.pop(project, None)
         if next_task:
@@ -1988,7 +2083,9 @@ class LocalCore:
         return apks
 
     def start_task(self, project: str, prompt: str, mode: str = 'build', agent: str = 'codex', model: str = '', task_id: str | None = None, use_worktree: bool = False) -> dict[str, Any]:
-        self._project(project)
+        repositories = self._repository_names(self._project(project))
+        if repositories and use_worktree:
+            raise BridgeError('Project worktrees are unavailable for multiple repositories')
         if mode not in ALLOWED_MODES:
             raise BridgeError('Mode must be plan or build')
         if agent not in self.adapters:
@@ -2020,7 +2117,8 @@ class LocalCore:
                         "SELECT id FROM tasks WHERE project=? AND mode='build' AND status IN ('WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING') LIMIT 1",
                         (project,),
                     ).fetchone()
-                if busy_build and not clean_tid:
+                pending_build = mode == 'build' and repositories and self.task_queues.get(project)
+                if (busy_build or pending_build) and not clean_tid:
                     if use_worktree and shutil.which('git'):
                         clean_tid = str(uuid.uuid4())
                         self.create_worktree(project, clean_tid)
@@ -2029,7 +2127,7 @@ class LocalCore:
                         db.execute('INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', (clean_tid,project,prompt,agent,mode,'QUEUED',now,now))
                         queued_task = True
                         self.task_queues.setdefault(project, []).append({'task_id': clean_tid, 'model': model, 'turn_prompt': prompt})
-                elif busy_build and clean_tid:
+                elif (busy_build or pending_build) and clean_tid:
                     raise BridgeError('Another build turn is currently modifying this project; wait or use Plan mode in parallel', 409)
 
                 if not queued_task:
@@ -2067,6 +2165,8 @@ class LocalCore:
                     else:
                         clean_tid = str(uuid.uuid4())
                         db.execute('INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', (clean_tid,project,prompt,agent,mode,'QUEUED',now,now))
+                    if repositories and mode == 'build':
+                        db.execute("UPDATE tasks SET status='EXECUTING' WHERE id=?", (clean_tid,))
 
         if queued_task:
             self.append(clean_tid, 'status', 'QUEUED')
@@ -2659,10 +2759,17 @@ class LocalCore:
             if not adapter or not adapter.is_available():
                 self.set_status(task_id,'BLOCKED_SETUP', error=f'{adapter.display_name if adapter else agent_name} CLI not found in runtime PATH'); return
             mode=rec['mode']
+            repositories = self._repository_names(project_path)
             self.set_status(task_id, 'PLANNING' if mode=='plan' else 'EXECUTING')
             policy = ('Plan only. Do not edit files or run mutating commands. Provide concise steps and test strategy.'
                       if mode=='plan' else
                       'You may edit files under the current workspace. Keep changes scoped; run relevant tests. Never read or disclose .env files, keys, or credentials. Do not git push or deploy unless explicitly requested by the user. Explain what changed and tests actually executed.')
+            if repositories:
+                policy += (
+                    '\nThis project contains independent Git repositories in: ' + ', '.join(repositories) + '. '
+                    'Read the instructions in each repository before editing it. Run Git commands from the intended repository. '
+                    f'Keep implementation changes in those folders and preserve {REPOSITORY_MANIFEST}.'
+                )
             instructions = ''
             for ins_name in ['AGENTS.md', 'CLAUDE.md', '.agents.md']:
                 ins_p = project_path / ins_name
@@ -2690,7 +2797,11 @@ class LocalCore:
             else:
                 cmd = adapter.build_cmd(project_path, prompt_text, mode, thread, model)
 
-            pre_git_fp = self._git_fingerprint(project_path)
+            repo_states = {
+                folder: self._repository_fingerprint(self._repository_path(project_name, folder))
+                for folder in repositories
+            } if mode == 'build' else {}
+            pre_git_fp = None if repositories else self._git_fingerprint(project_path)
             if use_app_server and isinstance(adapter, CodexAdapter):
                 rc, output = self._run_codex_app_server(
                     task_id, adapter, project_path, prompt_text, mode, thread, model, sandbox_override=sandbox_override, timeout=1800
@@ -2751,6 +2862,9 @@ class LocalCore:
                         pass
                 self.set_status(task_id,'PLANNED',result=output);return
             self.set_status(task_id,'VERIFYING',result=output)
+            if repositories:
+                self._verify_repositories(task_id, project_name, repo_states)
+                return
             command, needs_install = self._detect_verify_command(project_path)
             if not command:
                 self.set_status(task_id,'NEEDS_VERIFICATION',verification='No supported npm/python build or test command found; do not claim verified success')
@@ -2815,6 +2929,71 @@ class LocalCore:
                 self._dispatch_next_queued_task(project_name)
             except Exception:
                 pass
+
+    @staticmethod
+    def _repository_fingerprint(folder: Path) -> tuple | None:
+        try:
+            head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=folder, capture_output=True, timeout=5)
+            status = subprocess.run(
+                ['git', '--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '-uall'],
+                cwd=folder, capture_output=True, timeout=10,
+            )
+            if status.returncode != 0:
+                return None
+            stamp = []
+            for entry in status.stdout.split(b'\0'):
+                if not entry:
+                    continue
+                path = folder / os.fsdecode(entry[3:])
+                if not path.parent.resolve().is_relative_to(folder.resolve()):
+                    return None
+                try:
+                    metadata = path.lstat()
+                    stamp.append((entry, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns))
+                except FileNotFoundError:
+                    stamp.append((entry,))
+            return head.stdout, tuple(stamp)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def _verify_repositories(self, task_id: str, project: str, before: dict[str, tuple | None]):
+        results = []
+        failures = False
+        missing = False
+        for folder, previous in before.items():
+            if self.task(task_id)['status'] == 'CANCELLED':
+                return
+            repo = self._repository_path(project, folder)
+            current = self._repository_fingerprint(repo)
+            if previous is not None and current == previous:
+                continue
+            command, needs_install = self._detect_verify_command(repo)
+            if not command:
+                missing = True
+                message = 'No supported build or test command found'
+            else:
+                steps = [command]
+                if needs_install:
+                    manager = command[0]
+                    steps.insert(0, [manager, 'install'] + (['--no-audit', '--no-fund'] if manager == 'npm' else []))
+                for step in steps:
+                    rc, output = self._run(task_id, step, repo, timeout=300, phase='verify')
+                    if self.task(task_id)['status'] == 'CANCELLED':
+                        return
+                    message = f'{" ".join(step)} exited with code {rc}'
+                    if output.strip():
+                        self.append(task_id, 'verification', f'{folder}: {message}\n{output[-1200:]}')
+                    if rc != 0:
+                        failures = True
+                        break
+            results.append(f'{folder}: {message}')
+            self.append(task_id, 'verification', results[-1])
+        if failures:
+            self.set_status(task_id, 'FAILED', error='Repository verification failed', verification='\n'.join(results))
+        elif missing or not results:
+            self.set_status(task_id, 'NEEDS_VERIFICATION', verification='\n'.join(results) or 'No repository changes detected; no verifier ran')
+        else:
+            self.set_status(task_id, 'COMPLETED', verification='\n'.join(results))
 
     @staticmethod
     def _git_fingerprint(project_path: Path) -> str | None:
@@ -2955,6 +3134,10 @@ class LocalCore:
         base=self._project(project)
         current=self.preview(project)
         if current['status']=='running':return current
+        if isinstance(project, RepositoryScope) and port is None:
+            with socket.socket() as available:
+                available.bind(('127.0.0.1', 0))
+                port = available.getsockname()[1]
         dev_cmd, cwd_path, resolved_port, stack = self._detect_preview_command(base, port)
         if not 1024<=resolved_port<=65535:raise BridgeError('Port must be 1024-65535')
         env=os.environ.copy();env.update({'PORT':str(resolved_port),'HOST':'127.0.0.1','HOSTNAME':'127.0.0.1'})
@@ -2973,10 +3156,11 @@ class LocalCore:
             if not p_obj.stdout:
                 return
             try:
-                for raw_line in iter(p_obj.stdout.readline, b''):
-                    text = raw_line.decode('utf-8', errors='replace').rstrip('\r\n')
-                    if text:
-                        buf.append(REDACTION.sub('[REDACTED]', text)[:1000])
+                with p_obj.stdout as stdout:
+                    for raw_line in iter(stdout.readline, b''):
+                        text = raw_line.decode('utf-8', errors='replace').rstrip('\r\n')
+                        if text:
+                            buf.append(REDACTION.sub('[REDACTED]', text)[:1000])
             except Exception:
                 pass
         threading.Thread(target=_drain_logs, args=(proc, log_buf), daemon=True).start()
@@ -2987,6 +3171,7 @@ class LocalCore:
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 with self.lock:self.previews.pop(project,None)
+                self._unregister_pid(f'preview:{project}')
                 err_tail = '\n'.join(list(log_buf)[-10:])
                 raise BridgeError(f'Preview server exited early (code {proc.returncode}): {err_tail[:300]}', 500)
             try:
@@ -3704,8 +3889,7 @@ class LocalCore:
 
     def delete_project(self, project: str) -> dict[str, Any]:
         base = self._project(project)
-        self.stop_preview(project)
-        self.terminal_stop(project)
+        self._stop_project_tools(project)
         shutil.rmtree(base)
         with self._db() as db:
             db.execute('DELETE FROM agent_threads WHERE project=?', (project,))
@@ -3719,13 +3903,19 @@ class LocalCore:
         target = self.workspaces / target_name
         if target.exists():
             raise BridgeError('Target project name already exists', 409)
-        self.stop_preview(project)
-        self.terminal_stop(project)
+        self._stop_project_tools(project)
         base.rename(target)
         with self._db() as db:
             db.execute('UPDATE tasks SET project=? WHERE project=?', (target_name, project))
             db.execute('UPDATE agent_threads SET project=? WHERE project=?', (target_name, project))
         return {'renamed': True, 'old_name': project, 'name': target_name}
+
+    def _stop_project_tools(self, project: str):
+        with self.lock:
+            scopes = {scope for scope in (*self.previews, *self.terminals) if scope.startswith(f'{project}~')}
+        for scope in scopes | {project}:
+            self.stop_preview(scope)
+            self.terminal_stop(scope)
 
     # ---- Phase 3: Full Interactive Linux PTY Terminal Manager ----
 
@@ -3760,11 +3950,16 @@ class LocalCore:
                         session['chunks'].append((session['seq'], text))
         finally:
             if master_fd is not None:
+                # The reader owns the PTY descriptor. Closing it in terminal_stop
+                # could race with this close after the OS reuses the descriptor.
+                with self.lock:
+                    session['master_fd'] = None
                 try:
                     os.close(master_fd)
                 except OSError:
                     pass
-                session['master_fd'] = None
+            elif proc is not None and proc.stdout is not None:
+                proc.stdout.close()
 
     def terminal_start(self, project: str, cols: int = 80, rows: int = 24) -> dict[str, Any]:
         base = self._project(project)
@@ -3880,12 +4075,6 @@ class LocalCore:
             session = self.terminals.pop(project, None)
         if session:
             self._kill(session['process'])
-            if session.get('master_fd') is not None:
-                try:
-                    os.close(session['master_fd'])
-                except OSError:
-                    pass
-                session['master_fd'] = None
         self._unregister_pid(f'terminal:{project}')
         return {'running': False}
 

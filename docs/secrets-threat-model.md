@@ -17,5 +17,7 @@
 - **No silent sandbox bypass:** `CodexAdapter` defaults to `--sandbox read-only` (Plan) and `--sandbox workspace-write` (Build). Because Android 12 + PRoot (`kernel 5.10.43`) blocks unprivileged `bubblewrap`/Landlock namespaces, passing `--sandbox danger-full-access` for Codex `Build` requires an explicit user opt-in in **Settings -> Security** (`codex_proot_sandbox_bypass`, `false` by default).
 
 ## 3. Known Residual Risks
+
+A multi-repository project shares one Agent sandbox and task history. Every repository listed at creation is in the task's workspace, so project members must be suitable for sharing with the same agent. Repository-scoped tools resolve only a registered immediate child folder and reject symlinked repository roots and Git directories. The project manifest stores folder names. Clone authentication uses the existing GitHub flow.
 - Executing third-party CLIs (`codex`, `claude`, `agy`) or `npm` lifecycle scripts inside PRoot runs under the same Android UID (`u0_a162`); prompt instructions and regex redaction reduce accidental leakage to logs/prompts, **not** OS-level secret isolation against arbitrary code run inside a build script.
 - Users should avoid placing production credentials inside untrusted repositories cloned onto the tablet.

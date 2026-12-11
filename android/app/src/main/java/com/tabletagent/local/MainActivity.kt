@@ -135,6 +135,14 @@ fun TabletAgentApp() {
     var online by remember { mutableStateOf(false) }
     var projects by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selectedProject by rememberSaveable { mutableStateOf("") }
+    val repositories = projects.firstOrNull { it.optString("name") == selectedProject }
+        ?.optJSONArray("repositories")
+        ?.let { names -> List(names.length()) { names.getString(it) } }
+        .orEmpty()
+    var repoSelection by remember(selectedProject) { mutableStateOf("") }
+    val repoFolder = repoSelection.takeIf { it in repositories } ?: repositories.firstOrNull().orEmpty()
+    val toolProject = if (repoFolder.isEmpty()) selectedProject else "$selectedProject~$repoFolder"
+    val activeToolProject by rememberUpdatedState(toolProject)
     var tasks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selectedTask by rememberSaveable { mutableStateOf("") }
     var events by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -334,7 +342,12 @@ fun TabletAgentApp() {
     val applyCodeHandler: (String, String) -> Unit = { path, code ->
         scope.launch {
             runCatching {
-                api.gitCheckpoint(selectedProject, "apply-to-file")
+                if (repositories.isEmpty()) {
+                    api.gitCheckpoint(selectedProject, "apply-to-file")
+                } else {
+                    val folder = path.substringBefore('/')
+                    if (folder in repositories) api.gitCheckpoint("$selectedProject~$folder", "apply-to-file")
+                }
                 api.saveFile(selectedProject, path, code, createDirs = true)
             }.onSuccess {
                 error = "Applied code to $path (Git checkpoint saved)"
@@ -526,21 +539,6 @@ fun TabletAgentApp() {
                             }
                         }
 
-                        if (pollTick % 3 == 0) {
-                            val p = api.previewStatus(selectedProject)
-                            val pState = p.optString("status", "stopped")
-                            val rawUrl = p.optString("url", "")
-                            val pUrl = if (pState == "running" && rawUrl.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
-                                "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(selectedProject, "UTF-8")}/"
-                            } else rawUrl
-                            val becameRunning = previewState != "running" && pState == "running"
-                            if (previewState != pState) previewState = pState
-                            if (previewUrl != pUrl) previewUrl = pUrl
-                            if (becameRunning && tab == 0 && autoOpenedPreviewProject != selectedProject) {
-                                autoOpenedPreviewProject = selectedProject
-                                tab = 1
-                            }
-                        }
                         if (selectedTask.isNotBlank()) {
                             var keepPaging = true
                             while (keepPaging) {
@@ -603,6 +601,43 @@ fun TabletAgentApp() {
             delay(if (hasRunningTask) 700L else 3200L)
         }
     }
+    fun updatePreview(target: String, response: JSONObject) {
+        if (target != activeToolProject) return
+        val previousState = previewState
+        previewState = response.optString("status", "stopped")
+        if (previousState != "running" && previewState == "running" && tab == 0 && autoOpenedPreviewProject != selectedProject) {
+            autoOpenedPreviewProject = selectedProject
+            tab = 1
+        }
+        val url = response.optString("url", "")
+        previewUrl = if (url.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
+            "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(target, "UTF-8")}/"
+        } else url
+        previewLogs = response.optJSONArray("logs")?.let { logs ->
+            List(logs.length()) { logs.getString(it) }
+        }.orEmpty()
+    }
+
+    fun changePreview(start: Boolean) {
+        val target = toolProject
+        scope.launch {
+            runCatching {
+                if (start) api.previewStart(target) else api.previewStop(target)
+            }.onSuccess { updatePreview(target, it) }.onFailure { notify(it) }
+        }
+    }
+
+    LaunchedEffect(toolProject, activeToken, remoteConfig, online) {
+        updatePreview(toolProject, JSONObject())
+        if (toolProject.isNotBlank() && activeToken.isNotBlank() && online) {
+            while (isActive) {
+                runCatching { api.previewStatus(toolProject) }
+                    .onSuccess { updatePreview(toolProject, it) }
+                delay(2500)
+            }
+        }
+    }
+
     LaunchedEffect(tab, selectedProject, fileDir) {
         if (tab == 3 && activeToken.isNotBlank() && selectedProject.isNotBlank()) {
             runCatching { api.files(selectedProject, fileDir).objects() }
@@ -707,6 +742,23 @@ fun TabletAgentApp() {
                         onViewMemory = doViewMemory
                     )
                     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        if (repositories.isNotEmpty()) {
+                            var repositoryMenu by remember { mutableStateOf(false) }
+                            Box {
+                                TextButton(onClick = { repositoryMenu = true }) { Text("Repository · $repoFolder") }
+                                DropdownMenu(expanded = repositoryMenu, onDismissRequest = { repositoryMenu = false }) {
+                                    repositories.forEach { folder ->
+                                        DropdownMenuItem(
+                                            text = { Text(folder) },
+                                            onClick = {
+                                                repoSelection = folder
+                                                repositoryMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         if (error.isNotBlank()) {
                             LaunchedEffect(error) {
                                 kotlinx.coroutines.delay(4500)
@@ -960,18 +1012,8 @@ fun TabletAgentApp() {
                                                 tab = 0
                                                 prompt = instr
                                             },
-                                            onStart = { scope.launch { runCatching {
-                                                val p = api.previewStart(selectedProject)
-                                                previewUrl = p.optString("url", "").let { rawU ->
-                                    if (rawU.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
-                                        "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(selectedProject, "UTF-8")}/"
-                                    } else rawU
-                                }
-                                                previewState = p.optString("status", "starting")
-                                                val arr = p.optJSONArray("logs")
-                                                if (arr != null) previewLogs = (0 until arr.length()).map { arr.getString(it) }
-                                            }.onFailure { notify(it) } } },
-                                            onStop = { scope.launch { runCatching { api.previewStop(selectedProject); previewState = "stopped"; previewUrl = ""; previewLogs = emptyList() }.onFailure { notify(it) } } },
+                                            onStart = { changePreview(true) },
+                                            onStop = { changePreview(false) },
                                             enabled = online && selectedProject.isNotBlank()
                                         )
                                     }
@@ -995,18 +1037,8 @@ fun TabletAgentApp() {
                                     tab = 0
                                     prompt = instr
                                 },
-                                onStart = { scope.launch { runCatching {
-                                    val p = api.previewStart(selectedProject)
-                                    previewUrl = p.optString("url", "").let { rawU ->
-                                    if (rawU.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
-                                        "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(selectedProject, "UTF-8")}/"
-                                    } else rawU
-                                }
-                                    previewState = p.optString("status", "starting")
-                                    val arr = p.optJSONArray("logs")
-                                    if (arr != null) previewLogs = (0 until arr.length()).map { arr.getString(it) }
-                                }.onFailure { notify(it) } } },
-                                onStop = { scope.launch { runCatching { api.previewStop(selectedProject); previewState = "stopped"; previewUrl = ""; previewLogs = emptyList() }.onFailure { notify(it) } } },
+                                onStart = { changePreview(true) },
+                                onStop = { changePreview(false) },
                                 enabled = online && selectedProject.isNotBlank()
                             )
                             3 -> FilesScreen(files, fileDir, fileName, fileBody,
@@ -1112,10 +1144,9 @@ fun TabletAgentApp() {
                     },
                     notify = notify
                 )
-                5 -> InteractivePtyTerminal(
-                    project = selectedProject,
-                    api = api
-                )
+                5 -> key(toolProject) {
+                    InteractivePtyTerminal(project = toolProject, api = api)
+                }
             }
                     }
                 }
@@ -1125,6 +1156,7 @@ fun TabletAgentApp() {
         var dialogTab by remember { mutableIntStateOf(0) }
         var name by remember { mutableStateOf("") }
         var gitUrl by remember { mutableStateOf("") }
+        var repositoriesInput by remember { mutableStateOf("") }
         var userRepos by remember { mutableStateOf<List<com.tabletagent.local.runtime.GitHubRepoItem>>(emptyList()) }
         var loadingRepos by remember { mutableStateOf(false) }
         var repoSearch by remember { mutableStateOf("") }
@@ -1288,6 +1320,16 @@ fun TabletAgentApp() {
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedTextField(
+                            value = repositoriesInput,
+                            onValueChange = { repositoriesInput = it; cloneError = "" },
+                            label = { Text("Multiple repositories (optional)") },
+                            placeholder = { Text("frontend owner/frontend\napi owner/api\nshared owner/shared") },
+                            supportingText = { Text("One folder and GitHub URL per line. Leave the single URL blank.") },
+                            minLines = 2,
+                            maxLines = 3,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
             },
@@ -1298,8 +1340,20 @@ fun TabletAgentApp() {
                             scope.launch {
                                 isCloning = true
                                 cloneError = ""
-                                val ghToken = SecureSecrets.getKey(context, SecureSecrets.KEY_GITHUB)
-                                runCatching { api.createProject(name.trim(), gitUrl.trim(), ghToken) }
+                                runCatching {
+                                    val lines = repositoriesInput.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                                    val clones = lines.map { line ->
+                                        val fields = line.split(Regex("\\s+"))
+                                        require(fields.size == 2) { "Enter one folder and Git URL per line." }
+                                        RepositoryClone(fields[0], fields[1])
+                                    }
+                                    require(clones.isEmpty() || (clones.size in 2..10 && gitUrl.isBlank())) {
+                                        "Enter 2–10 repositories and leave the single Git URL blank."
+                                    }
+                                    val ghToken = SecureSecrets.getKey(context, SecureSecrets.KEY_GITHUB)
+                                    if (clones.isEmpty()) api.createProject(name.trim(), gitUrl.trim(), ghToken)
+                                    else api.createMultiRepositoryProject(name.trim(), clones, ghToken)
+                                }
                                     .onSuccess {
                                         selectedProject = name.trim()
                                         createDialog = false
@@ -1544,17 +1598,19 @@ fun TabletAgentApp() {
         )
     }
     if (gitReviewDialog && selectedProject.isNotBlank()) {
-        GitReviewDialog(
-            project = selectedProject,
-            api = api,
-            onDismiss = { gitReviewDialog = false },
-            onCommitted = { error = "Changes committed locally" },
-            notify = notify,
-            onAutoFixPrompt = { fixPrompt ->
-                tab = 0
-                prompt = fixPrompt
-            }
-        )
+        key(toolProject) {
+            GitReviewDialog(
+                project = toolProject,
+                api = api,
+                onDismiss = { gitReviewDialog = false },
+                onCommitted = { error = "Changes committed locally" },
+                notify = notify,
+                onAutoFixPrompt = { fixPrompt ->
+                    tab = 0
+                    prompt = fixPrompt
+                }
+            )
+        }
     }
     if (showHermesMemoryDialog && selectedProject.isNotBlank()) {
         HermesMemoryDialog(
@@ -3596,7 +3652,7 @@ fun GitReviewDialog(
     var showDiscardAllConfirm by remember { mutableStateOf(false) }
     var originUrl by remember { mutableStateOf("") }
     var hasOriginRemote by remember { mutableStateOf(false) }
-    var newRepoName by remember(project) { mutableStateOf(project) }
+    var newRepoName by remember(project) { mutableStateOf(project.substringAfter('~')) }
     var isPrivateRepo by remember { mutableStateOf(true) }
     var newRepoDesc by remember(project) { mutableStateOf("Created with Tablet Agent Studio") }
     var createNewRepoMode by remember { mutableStateOf(false) }
@@ -3623,7 +3679,7 @@ fun GitReviewDialog(
                 val df = api.gitDiff(project)
                 val br = api.gitBranches(project)
                 val lg = api.gitLog(project, 40)
-                val wt = api.listWorktrees(project)
+                val wt = if ('~' in project) JSONArray() else api.listWorktrees(project)
                 statusObj = st
                 diffText = df.optString("diff", "")
                 currentBranch = br.optString("current", st.optString("branch", "HEAD"))
@@ -3723,7 +3779,7 @@ fun GitReviewDialog(
                             }
                         }
                     )
-                    Tab(
+                    if ('~' !in project) Tab(
                         selected = selectedTab == 3,
                         onClick = { selectedTab = 3 },
                         text = {

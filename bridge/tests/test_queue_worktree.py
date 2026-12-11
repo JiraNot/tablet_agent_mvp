@@ -21,18 +21,17 @@ class QueueAndWorktreeTests(unittest.TestCase):
 
     @patch('bridge.core.LocalCore._worker')
     def test_task_queue_fifo_execution(self, mock_worker):
-        # Fake an in-flight active task
-        t1 = self.core.start_task('queue_proj', 'Task 1 in progress', 'plan', agent='codex')
-        self.core.set_status(t1['id'], 'PLANNING')
+        # Only writing tasks contend for the project queue.
+        t1 = self.core.start_task('queue_proj', 'Task 1 in progress', 'build', agent='codex')
+        self.core.set_status(t1['id'], 'EXECUTING')
 
-        # Submit task 2 while task 1 is PLANNING
-        t2 = self.core.start_task('queue_proj', 'Task 2 waiting in queue', 'plan', agent='codex')
+        t2 = self.core.start_task('queue_proj', 'Task 2 waiting in queue', 'build', agent='codex')
         self.assertEqual(t2['status'], 'QUEUED')
         self.assertIn('queue_proj', self.core.task_queues)
         self.assertEqual(len(self.core.task_queues['queue_proj']), 1)
 
         # Complete task 1
-        self.core.set_status(t1['id'], 'PLANNED')
+        self.core.set_status(t1['id'], 'COMPLETED')
         self.core._dispatch_next_queued_task('queue_proj')
 
         # Task 2 should now be dispatched and queue empty
