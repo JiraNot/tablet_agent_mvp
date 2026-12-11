@@ -59,6 +59,26 @@ print('Build succeeded')
         calls=[json.loads(t) for t in (self.root/'agent_calls').read_text().splitlines()]
         self.assertEqual(len(calls),2)
         self.assertIn('resume',calls[1])
+
+    def test_build_runs_the_nested_bridge_suite(self):
+        project = self.core.workspaces / 'project'
+        (project / 'package.json').unlink()
+        test_dir = project / 'bridge' / 'tests'
+        test_dir.mkdir(parents=True)
+        (test_dir / 'test_download.py').write_text(
+            'from pathlib import Path\n'
+            'from unittest import TestCase\n\n'
+            'class DownloadTests(TestCase):\n'
+            '    def test_command_runs_from_project_root(self):\n'
+            '        self.assertTrue(Path("bridge/tests/test_download.py").exists())\n',
+            encoding='utf-8',
+        )
+        with patch.dict(os.environ, self.env):
+            task = self.core.start_task('project', 'Check Files', 'build')
+            self.assertEqual(self.until_terminal(task['id']), 'COMPLETED', self.core.task(task['id']))
+        verification = self.core.task(task['id'])['verification']
+        self.assertIn('-m unittest discover -s bridge/tests -v', verification)
+        self.assertIn('Ran 1 test', verification)
     def test_followup_reuses_session_id(self):
         with patch.dict(os.environ,self.env):
             first=self.core.start_task('project','First plan','plan')

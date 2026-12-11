@@ -34,6 +34,7 @@ MAX_LOG_CHARS = 6000
 MAX_FILE_BYTES = 256 * 1024
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 MAX_EVENTS_PER_TASK = 2500
+VERIFICATION_SETUP_MESSAGE = 'Add a build or test script in package.json, or Python tests, to enable automatic verification.'
 NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,69}$')
 REPOSITORY_MANIFEST = '.tablet-agent-repositories.json'
 INTERNAL_FILE_DIRS = {'.git', 'node_modules', '.next', '.gradle', '.venv'}
@@ -2397,6 +2398,8 @@ class LocalCore:
                 else:
                     self.append(task_id, 'error', 'Agent CLI did not report turn completion')
                     return 90, '\n'.join(lines)[-6000:]
+            if phase == 'verify' and proc.returncode == 0 and cmd[1:3] == ['-m', 'unittest'] and 'Ran 0 tests in' in '\n'.join(lines[-8:]):
+                return 1, 'Python unittest discovered no tests. Add runnable unittest cases or configure pytest.'
             return proc.returncode or 0, '\n'.join(lines)[-6000:]
         finally:
             done.set()
@@ -2930,7 +2933,8 @@ class LocalCore:
                 return
             command, needs_install = self._detect_verify_command(project_path)
             if not command:
-                self.set_status(task_id,'NEEDS_VERIFICATION',verification='No supported npm/python build or test command found; do not claim verified success')
+                self.append(task_id, 'verification', VERIFICATION_SETUP_MESSAGE)
+                self.set_status(task_id, 'NEEDS_VERIFICATION', verification=VERIFICATION_SETUP_MESSAGE)
                 return
             post_git_fp = self._git_fingerprint(project_path)
             if pre_git_fp is not None and post_git_fp == pre_git_fp:
@@ -3015,7 +3019,7 @@ class LocalCore:
                     stamp.append((entry, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns))
                 except FileNotFoundError:
                     stamp.append((entry,))
-            return head.stdout, tuple(stamp)
+            return head.stdout if head.returncode == 0 else b'', tuple(stamp)
         except (OSError, subprocess.TimeoutExpired):
             return None
 
@@ -3033,7 +3037,7 @@ class LocalCore:
             command, needs_install = self._detect_verify_command(repo)
             if not command:
                 missing = True
-                message = 'No supported build or test command found'
+                message = VERIFICATION_SETUP_MESSAGE
             else:
                 steps = [command]
                 if needs_install:
@@ -3059,18 +3063,11 @@ class LocalCore:
             self.set_status(task_id, 'COMPLETED', verification='\n'.join(results))
 
     @staticmethod
-    def _git_fingerprint(project_path: Path) -> str | None:
-        git_cmd = shutil.which('git')
-        if not git_cmd or not (project_path / '.git').exists():
+    def _git_fingerprint(project_path: Path) -> tuple | None:
+        if not (project_path / '.git').exists():
             return None
-        try:
-            head_res = subprocess.run([git_cmd, 'rev-parse', 'HEAD'], cwd=project_path, capture_output=True, text=True, timeout=5)
-            st_res = subprocess.run([git_cmd, 'status', '--porcelain'], cwd=project_path, capture_output=True, text=True, timeout=8)
-            if head_res.returncode != 0 or st_res.returncode != 0:
-                return None
-            return f"{head_res.stdout.strip()}\n{st_res.stdout}"
-        except Exception:
-            return None
+        fingerprint = LocalCore._repository_fingerprint(project_path)
+        return fingerprint if fingerprint and fingerprint[0] else None
 
     @staticmethod
     def _detect_js_runner(project_path: Path) -> str | None:
@@ -3115,14 +3112,18 @@ class LocalCore:
                     return ['npm', '--prefix', 'frontend', 'test'] if fe_runner == 'npm' else [fe_runner, '--cwd', 'frontend', 'test'], False
             except (ValueError, OSError):
                 pass
-        # Python fallback: pytest or unittest
         py_bin = shutil.which('python3') or shutil.which('python') or sys.executable
-        has_py_tests = (project_path / 'tests').is_dir() or any(project_path.glob('test_*.py'))
-        if has_py_tests:
-            if shutil.which('pytest'):
-                return ['pytest', '-q'], False
-            if py_bin:
-                return [py_bin, '-m', 'unittest', 'discover', '-v'], False
+        if any(path.is_file() for path in (project_path / 'bridge/tests').glob('test_*.py')):
+            return [py_bin, '-m', 'unittest', 'discover', '-s', 'bridge/tests', '-v'], False
+        test_dir = project_path / 'tests'
+        has_root_tests = any(path.is_file() for path in project_path.glob('test_*.py'))
+        has_directory_tests = any(path.is_file() for path in test_dir.rglob('test_*.py'))
+        if (has_root_tests or has_directory_tests) and shutil.which('pytest'):
+            return ['pytest', '-q'], False
+        if any(path.is_file() for path in test_dir.glob('test_*.py')):
+            return [py_bin, '-m', 'unittest', 'discover', '-s', 'tests', '-v'], False
+        if has_root_tests:
+            return [py_bin, '-m', 'unittest', 'discover', '-v'], False
         return None, False
 
     def preview(self, project: str):

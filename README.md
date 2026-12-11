@@ -111,6 +111,7 @@ For portability: the Termux backend currently must be copied into its private di
 
 ```bash
 python3 -m unittest discover -s bridge/tests -v
+node --test bridge/tests/test_webui_client.cjs
 python3 bridge/server.py    # try on a Linux test machine; Codex optional for API smoke tests
 ```
 

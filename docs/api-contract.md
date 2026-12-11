@@ -58,6 +58,8 @@ File downloads accept project-relative paths and stream regular files, including
 
 States: `QUEUED`, `PLANNING`, `WAITING_APPROVAL`, `EXECUTING`, `VERIFYING`, `REPAIRING`, `PLANNED`, `COMPLETED`, `NEEDS_VERIFICATION`, `FAILED`, `CANCELLED`, `BLOCKED_SETUP`, `INTERRUPTED`.
 
+Build verification detects package scripts and Python tests. Projects with `bridge/tests/test_*.py` use `python3 -m unittest discover -s bridge/tests -v`. When no supported verifier is found, the task reports `NEEDS_VERIFICATION` with instructions to add a build or test script or a Python suite.
+
 ## Endpoint Details
 
 ### 1. Binary Attachment Upload Pipeline

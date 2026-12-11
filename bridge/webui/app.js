@@ -17,7 +17,11 @@ const state = {
   afterSeq: 0,
   fileDir: '.',
   editingFile: '',
+  fileListRequest: 0,
+  fileReadRequest: 0,
   pendingAttachments: [],
+  uploadsInProgress: 0,
+  sendingPrompt: false,
   termSeq: 0,
   pollTimer: null,
   termTimer: null,
@@ -200,6 +204,7 @@ function updateModelsForAgent() {
 $('agentSelect').addEventListener('change', updateModelsForAgent);
 
 function renderProjects() {
+  renderAttachments();
   renderRepositories();
   $('projectCount').textContent = String(state.projects.length);
   const ul = $('projectList');
@@ -250,6 +255,10 @@ function renderRepositories() {
   if (projectChanged) {
     state.fileDir = '.';
     state.editingFile = '';
+    state.fileListRequest += 1;
+    state.fileReadRequest += 1;
+    $('fileList').textContent = '';
+    $('filesPathLabel').textContent = '.';
     $('editingFileLabel').textContent = '';
     $('fileEditor').value = '';
     $('btnSaveFile').disabled = true;
@@ -1002,93 +1011,125 @@ async function appendInlineModifiedFilesCard(feed) {
 
 $('composerForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!state.selectedProject) return showToast('Select or create a project first');
-  let prompt = $('promptInput').value.trim();
-  if (!prompt && !state.pendingAttachments.length) return;
+  const project = state.selectedProject;
+  if (!project) return showToast('Select or create a project first');
+  if (state.uploadsInProgress || state.sendingPrompt) return;
+  const draft = $('promptInput').value;
+  const task = state.selectedTask;
+  let prompt = draft.trim();
+  const attachments = state.pendingAttachments.filter((item) => item.project === project);
+  if (!prompt && !attachments.length) return;
 
-  if (state.pendingAttachments.length) {
-    const refs = state.pendingAttachments.map((p) => `[Attached: ${p}]`).join(' ');
+  if (attachments.length) {
+    const refs = attachments.map(({path}) => `[Attached: ${path}]`).join(' ');
     prompt = `${refs}\n${prompt}`.trim();
-    state.pendingAttachments = [];
-    renderAttachments();
   }
 
-  $('btnSend').disabled = true;
+  state.sendingPrompt = true;
+  renderAttachments();
   try {
     const res = await api('POST', '/v1/tasks', {
-      project: state.selectedProject,
+      project,
       prompt,
       mode: $('modeSelect').value,
       agent: $('agentSelect').value,
       model: $('modelSelect').value,
-      task_id: state.selectedTask,
+      task_id: task,
       use_worktree: $('worktreeCheck').checked,
     });
-    $('promptInput').value = '';
-    state.selectedTask = res.id;
-    localStorage.setItem('omnidev_task', res.id);
+    state.pendingAttachments = state.pendingAttachments.filter((item) => !attachments.includes(item));
+    if (state.selectedProject !== project) return;
+    if ($('promptInput').value === draft) $('promptInput').value = '';
+    if (state.selectedTask === task) {
+      state.selectedTask = res.id;
+      localStorage.setItem('omnidev_task', res.id);
+    }
     await loadProjectData();
   } catch (err) {
     showToast(err.message);
   } finally {
-    $('btnSend').disabled = false;
+    state.sendingPrompt = false;
+    renderAttachments();
   }
 });
 
-async function uploadAttachmentFile(file) {
-  if (!state.selectedProject) return showToast('Select a project first');
-  const b64 = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-  const ext = (file.type && file.type.split('/')[1]) ? file.type.split('/')[1].replace(/[^a-z0-9]/gi, '') : 'png';
-  const fname = file.name && file.name !== 'image.png' ? file.name : `paste_${Date.now()}.${ext || 'png'}`;
-  const res = await api('POST', `/v1/projects/${encodeURIComponent(state.selectedProject)}/attachments`, {
-    filename: fname,
-    data_b64: b64,
-  });
-  state.pendingAttachments.push(res.path);
-  renderAttachments();
-}
-
-$('fileAttachInput').addEventListener('change', async (e) => {
-  for (const file of e.target.files || []) {
-    await safeRun(() => uploadAttachmentFile(file));
-  }
+$('fileAttachInput').addEventListener('change', (e) => {
+  const files = Array.from(e.target.files || []);
   e.target.value = '';
+  return uploadAttachments(files);
 });
 
 $('promptInput').addEventListener('paste', (e) => {
-  const items = Array.from(e.clipboardData?.items || []);
-  const files = items.filter((it) => it.kind === 'file').map((it) => it.getAsFile()).filter(Boolean);
-  if (!files.length) return;
+  const clipboard = e.clipboardData;
+  const files = Array.from(clipboard?.files || []);
+  const attachments = files.length ? files : Array.from(clipboard?.items || [])
+    .filter((item) => item.kind === 'file').map((item) => item.getAsFile()).filter(Boolean);
+  if (!attachments.length) return;
   e.preventDefault();
-  safeRun(async () => {
-    for (const f of files) {
-      await uploadAttachmentFile(f);
-    }
-    showToast(`Attached ${files.length} pasted file(s)`);
-  });
+  return uploadAttachments(attachments, true);
 });
 
+async function uploadAttachments(files, fromClipboard = false) {
+  if (!files.length) return;
+  const project = state.selectedProject;
+  if (!project) return showToast('Select a project first');
+  state.uploadsInProgress += 1;
+  renderAttachments();
+  try {
+    for (const file of files) {
+      await safeRun(async () => {
+        if (file.size > 25 * 1024 * 1024) throw new Error('Attachment exceeds 25 MB limit');
+        const b64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+          reader.onerror = () => reject(new Error(`Could not read ${file.name || 'clipboard image'}`));
+          reader.readAsDataURL(file);
+        });
+        const name = file.name || (fromClipboard ? 'image.png' : 'attachment');
+        const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), (part) => part.toString(16).padStart(8, '0')).join('');
+        const filename = `${fromClipboard ? 'clipboard' : 'attachment'}-${id}-${name.slice(-160)}`;
+        const res = await api('POST', `/v1/projects/${encodeURIComponent(project)}/attachments`, {
+          filename,
+          data_b64: b64,
+        });
+        state.pendingAttachments.push({ project, path: res.path, name });
+        renderAttachments();
+      });
+    }
+  } finally {
+    state.uploadsInProgress -= 1;
+    renderAttachments();
+  }
+}
+
 function renderAttachments() {
+  $('btnSend').disabled = state.sendingPrompt || state.uploadsInProgress > 0;
+  const attachments = state.pendingAttachments.filter((item) => item.project === state.selectedProject);
   const row = $('attachmentsRow');
   row.textContent = '';
-  row.hidden = state.pendingAttachments.length === 0;
-  for (const p of state.pendingAttachments) {
+  row.hidden = attachments.length === 0;
+  for (const item of attachments) {
     const chip = document.createElement('span');
     chip.className = 'attach-thumb';
-    if (isImagePath(p)) {
-      const img = document.createElement('img');
-      img.src = buildImageUrl(p);
-      img.alt = p;
-      chip.appendChild(img);
+    if (isImagePath(item.path)) {
+      const preview = document.createElement('img');
+      preview.src = buildImageUrl(item.path);
+      preview.alt = '';
+      chip.appendChild(preview);
     }
-    const lbl = document.createElement('span');
-    lbl.textContent = p.split('/').pop();
-    chip.appendChild(lbl);
+    const label = document.createElement('span');
+    label.textContent = item.name;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'ghost-btn small';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', `Remove ${item.name}`);
+    remove.addEventListener('click', () => {
+      state.pendingAttachments = state.pendingAttachments.filter((attachment) => attachment !== item);
+      renderAttachments();
+    });
+    chip.appendChild(label);
+    chip.appendChild(remove);
     row.appendChild(chip);
   }
 }
@@ -1301,23 +1342,24 @@ $('newProjectForm').addEventListener('submit', async (e) => {
 async function loadFiles(dir = '.') {
   const project = state.selectedProject;
   if (!project) return;
+  const request = ++state.fileListRequest;
+  const res = await api('GET', `/v1/projects/${encodeURIComponent(project)}/files?path=${encodeURIComponent(dir)}`);
+  if (project !== state.selectedProject || request !== state.fileListRequest) return;
   state.fileDir = dir;
   $('filesPathLabel').textContent = dir;
-  const res = await api('GET', `/v1/projects/${encodeURIComponent(project)}/files?path=${encodeURIComponent(dir)}`);
-  if (project !== state.selectedProject) return;
   const ul = $('fileList');
   ul.textContent = '';
   for (const f of res.files || []) {
-    const isDir = Boolean(f.directory ?? f.is_dir);
     const li = document.createElement('li');
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'nav-item';
-    btn.textContent = isDir ? `📁 ${f.name}/` : `📄 ${f.name}`;
-    btn.addEventListener('click', () => safeRun(async () => {
-      const next = dir === '.' ? f.name : `${dir}/${f.name}`;
-      if (isDir) await loadFiles(next);
-      else await openFile(next);
+    const isDirectory = Boolean(f.directory ?? f.is_dir);
+    const path = f.path || (dir === '.' ? f.name : `${dir}/${f.name}`);
+    btn.textContent = isDirectory ? `📁 ${f.name}/` : `📄 ${f.name}`;
+    btn.addEventListener('click', () => safeRun(() => {
+      if (project !== state.selectedProject) return;
+      return isDirectory ? loadFiles(path) : openFile(path);
     }));
     li.appendChild(btn);
     if (f.downloadable) {
@@ -1326,7 +1368,7 @@ async function loadFiles(dir = '.') {
       download.className = 'chip-btn file-download';
       download.textContent = 'Download';
       download.setAttribute('aria-label', `Download ${f.name}`);
-      download.href = `/v1/projects/${encodeURIComponent(project)}/file/download?path=${encodeURIComponent(f.path)}`;
+      download.href = `/v1/projects/${encodeURIComponent(project)}/file/download?path=${encodeURIComponent(path)}`;
       download.download = f.name;
       li.appendChild(download);
     }
@@ -1334,11 +1376,10 @@ async function loadFiles(dir = '.') {
   }
 }
 
-$('btnFilesUp').addEventListener('click', () => {
+$('btnFilesUp').addEventListener('click', () => safeRun(() => {
   $('fileSearchInput').value = '';
-  if (state.fileDir === '.' || !state.fileDir.includes('/')) return loadFiles('.');
-  loadFiles(state.fileDir.split('/').slice(0, -1).join('/') || '.');
-});
+  return loadFiles(state.fileDir.split('/').slice(0, -1).join('/') || '.');
+}));
 
 $('btnNewFile').addEventListener('click', () => safeRun(async () => {
   if (!state.selectedProject) return showToast('Select a project first');
@@ -1432,8 +1473,10 @@ $('fileEditor').addEventListener('keydown', (e) => {
 
 async function openFile(rel) {
   const project = state.selectedProject;
+  if (!project) return;
+  const request = ++state.fileReadRequest;
   const res = await api('GET', `/v1/projects/${encodeURIComponent(project)}/file?path=${encodeURIComponent(rel)}`);
-  if (project !== state.selectedProject) return;
+  if (project !== state.selectedProject || request !== state.fileReadRequest) return;
   state.editingFile = rel;
   $('editingFileLabel').textContent = rel;
   $('fileEditor').value = res.content || '';
@@ -1442,12 +1485,14 @@ async function openFile(rel) {
 }
 
 $('btnSaveFile').addEventListener('click', async () => {
-  if (!state.editingFile) return;
+  const project = state.selectedProject;
+  const path = state.editingFile;
+  if (!project || !path) return;
   try {
-    await api('PUT', `/v1/projects/${encodeURIComponent(state.selectedProject)}/file?path=${encodeURIComponent(state.editingFile)}`, {
+    await api('PUT', `/v1/projects/${encodeURIComponent(project)}/file?path=${encodeURIComponent(path)}`, {
       content: $('fileEditor').value,
     });
-    showToast(`Saved ${state.editingFile}`);
+    if (project === state.selectedProject) showToast(`Saved ${path}`);
   } catch (err) {
     showToast(err.message);
   }

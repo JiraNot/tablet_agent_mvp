@@ -176,7 +176,7 @@ class MultiRepositoryTests(unittest.TestCase):
             second = self.core.start_task('shop', 'include shared', task_id=first['id'])
             missing = self.wait_for_task(second['id'])
             self.assertEqual(missing['status'], 'NEEDS_VERIFICATION', missing['error'])
-            self.assertIn('shared: No supported', missing['verification'])
+            self.assertIn('shared: Add a build or test script', missing['verification'])
             self.assertEqual(verifier_folders, ['frontend', 'api', 'api'])
             self.assertEqual(len(self.core.tasks('shop')), 1)
 
