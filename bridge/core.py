@@ -2239,6 +2239,89 @@ class LocalCore:
 
         return {'name': p_name, 'files_count': file_count, 'has_git': (dest / '.git').exists()}
 
+    @staticmethod
+    def _apk_version_fields(stream) -> dict[str, Any]:
+        """Read version attributes from the APK's compiled AndroidManifest.xml."""
+        try:
+            with zipfile.ZipFile(stream) as archive:
+                entry = archive.getinfo('AndroidManifest.xml')
+                if not 8 <= entry.file_size <= 1024 * 1024:
+                    return {}
+                data = archive.read(entry)
+            kind, header, length = struct.unpack_from('<HHI', data)
+            if kind != 3 or not 8 <= header <= length <= len(data):
+                return {}
+
+            strings = None
+
+            def read_length(offset, end, unit):
+                high_bit = 1 << (unit * 8 - 1)
+                if offset + unit > end:
+                    raise ValueError('Truncated manifest string')
+                value = int.from_bytes(data[offset:offset + unit], 'little')
+                offset += unit
+                if value & high_bit:
+                    if offset + unit > end:
+                        raise ValueError('Truncated manifest string')
+                    value = ((value & (high_bit - 1)) << (unit * 8)) | int.from_bytes(data[offset:offset + unit], 'little')
+                    offset += unit
+                return value, offset
+
+            def pool_string(index):
+                if strings is None:
+                    raise ValueError('Missing manifest string pool')
+                start, end, count, offsets, utf8 = strings
+                if index >= count:
+                    raise ValueError('Invalid manifest string index')
+                offset = start + struct.unpack_from('<I', data, offsets + 4 * index)[0]
+                units, offset = read_length(offset, end, 1 if utf8 else 2)
+                if utf8:
+                    size, offset = read_length(offset, end, 1)
+                else:
+                    size = units * 2
+                if offset + size > end:
+                    raise ValueError('Truncated manifest string')
+                return data[offset:offset + size].decode('utf-8' if utf8 else 'utf-16-le')
+
+            pos = header
+            while pos + 8 <= length:
+                kind, header, size = struct.unpack_from('<HHI', data, pos)
+                if not 8 <= header <= size <= length - pos:
+                    break
+                end = pos + size
+                if kind == 1 and header >= 28:
+                    count, _, flags, start, _ = struct.unpack_from('<IIIII', data, pos + 8)
+                    if header + 4 * count > start or start >= size:
+                        break
+                    strings = (pos + start, end, count, pos + header, bool(flags & 0x100))
+                elif kind == 0x0102 and header >= 16 and size >= header + 20:
+                    ext = pos + header
+                    _, tag, start, stride, count = struct.unpack_from('<IIHHH', data, ext)
+                    if pool_string(tag) != 'manifest' or start < 20 or stride < 20 or ext + start + count * stride > end:
+                        break
+                    fields = {}
+                    major = 0
+                    for i in range(count):
+                        ns, key, raw, _, _, value_type, value = struct.unpack_from('<IIIHBBI', data, ext + start + i * stride)
+                        if ns == 0xffffffff or pool_string(ns) != 'http://schemas.android.com/apk/res/android':
+                            continue
+                        name = pool_string(key)
+                        if name == 'versionName' and value_type == 3:
+                            fields['version_name'] = pool_string(value)[:120]
+                        elif name == 'versionName' and raw != 0xffffffff and value_type != 1:
+                            fields['version_name'] = pool_string(raw)[:120]
+                        elif name == 'versionCode' and value_type in (0x10, 0x11):
+                            fields['version_code'] = value
+                        elif name == 'versionCodeMajor' and value_type in (0x10, 0x11):
+                            major = value
+                    if 'version_code' in fields:
+                        fields['version_code'] |= major << 32
+                    return fields
+                pos = end
+        except (OSError, RuntimeError, ValueError, KeyError, struct.error, zipfile.BadZipFile):
+            pass
+        return {}
+
     def list_project_apks(self, project: str) -> list[dict[str, Any]]:
         base = self._project(project)
         apks = []
@@ -2250,11 +2333,19 @@ class LocalCore:
                     fp = Path(root) / f
                     try:
                         st = fp.stat()
+                        rel = str(fp.relative_to(base))
+                        version = {}
+                        try:
+                            with self.open_file_download(project, rel) as (stream, _, _):
+                                version = self._apk_version_fields(stream)
+                        except (BridgeError, OSError):
+                            pass
                         apks.append({
                             'name': f,
-                            'path': str(fp.relative_to(base)),
+                            'path': rel,
                             'size_bytes': st.st_size,
                             'updated_at': st.st_mtime,
+                            **version,
                         })
                     except OSError:
                         pass

@@ -1282,6 +1282,15 @@ private fun QuickAttachmentDialog(
     )
 }
 
+internal fun apkVersionLabel(apk: JSONObject): String {
+    val parts = buildList {
+        apk.optString("version_name", "").takeIf { !apk.isNull("version_name") && it.isNotBlank() }
+            ?.let { add("Version $it") }
+        apk.optLong("version_code", -1).takeIf { it >= 0 }?.let { add("Build $it") }
+    }
+    return parts.joinToString(" · ").ifEmpty { "APK version unavailable" }
+}
+
 @Composable
 fun AionClaudeAgentPane(
     prompt: String,
@@ -2130,7 +2139,7 @@ fun AionClaudeAgentPane(
                             Column(Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        "Android Build Ready: ${firstApk.optString("filename")}",
+                                        "Android Build Ready",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onTertiaryContainer
@@ -2148,6 +2157,7 @@ fun AionClaudeAgentPane(
                                             .padding(horizontal = 4.dp, vertical = 1.dp)
                                     )
                                 }
+                                Text(apkVersionLabel(firstApk), style = MaterialTheme.typography.labelMedium)
                                 val mb = String.format(java.util.Locale.US, "%.1f MB", firstApk.optLong("size_bytes", 0) / (1024.0 * 1024.0))
                                 Text(
                                     "${firstApk.optString("path")} · $mb",
@@ -2949,11 +2959,12 @@ fun AionClaudeAgentPane(
                         Spacer(Modifier.width(8.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
-                                "Android Build Ready: ${firstApk.optString("filename")}",
+                                "Android Build Ready",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )
+                            Text(apkVersionLabel(firstApk), style = MaterialTheme.typography.labelMedium)
                             val mb = String.format(java.util.Locale.US, "%.1f MB", firstApk.optLong("size_bytes", 0) / (1024.0 * 1024.0))
                             Text(
                                 "${firstApk.optString("path")} · $mb",

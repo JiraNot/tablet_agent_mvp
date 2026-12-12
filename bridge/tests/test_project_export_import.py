@@ -1,5 +1,6 @@
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 import tempfile
@@ -32,6 +33,45 @@ class ProjectExportImportTests(unittest.TestCase):
             [apk['path'] for apk in self.core.list_project_apks('exp_proj')],
             ['build/app-debug.apk', 'old.apk'],
         )
+
+    def test_apk_versions_come_from_each_artifact_manifest(self):
+        project = self.core.workspaces / 'exp_proj'
+        strings = [
+            'manifest', 'http://schemas.android.com/apk/res/android',
+            'versionName', 'versionCode', '1.2.3-beta',
+        ]
+
+        def manifest(utf8, code):
+            offsets = []
+            pool = bytearray()
+            for value in strings:
+                offsets.append(len(pool))
+                if utf8:
+                    encoded = value.encode('utf-8')
+                    pool.extend(bytes([len(value), len(encoded)]) + encoded + b'\0')
+                else:
+                    encoded = value.encode('utf-16-le')
+                    pool.extend(struct.pack('<H', len(value)) + encoded + b'\0\0')
+            start = 28 + 4 * len(offsets)
+            string_chunk = struct.pack('<HHIIIIII', 1, 28, start + len(pool),
+                                       len(offsets), 0, 0x100 if utf8 else 0, start, 0)
+            string_chunk += struct.pack(f'<{len(offsets)}I', *offsets) + pool
+            element = struct.pack('<HHIIIIIHHHHHH', 0x0102, 16, 76, 1, 0xffffffff,
+                                  0xffffffff, 0, 20, 20, 2, 0, 0, 0)
+            element += struct.pack('<IIIHBBI', 1, 2, 4, 8, 0, 3, 4)
+            element += struct.pack('<IIIHBBI', 1, 3, 0xffffffff, 8, 0, 0x10, code)
+            return struct.pack('<HHI', 3, 8, 8 + len(string_chunk) + len(element)) + string_chunk + element
+
+        for filename, utf8, code in [('utf8.apk', True, 12), ('utf16.apk', False, 13)]:
+            with zipfile.ZipFile(project / filename, 'w') as archive:
+                archive.writestr('AndroidManifest.xml', manifest(utf8, code))
+        (project / 'invalid.apk').write_bytes(b'not an apk')
+        apks = {apk['name']: apk for apk in self.core.list_project_apks('exp_proj')}
+        self.assertEqual(apks['utf8.apk']['version_code'], 12)
+        self.assertEqual(apks['utf16.apk']['version_code'], 13)
+        self.assertEqual(apks['utf8.apk']['version_name'], '1.2.3-beta')
+        self.assertEqual(apks['utf16.apk']['version_name'], '1.2.3-beta')
+        self.assertNotIn('version_name', apks['invalid.apk'])
 
     def test_export_and_import_project_zip(self):
         proj_dir = self.core._project('exp_proj')

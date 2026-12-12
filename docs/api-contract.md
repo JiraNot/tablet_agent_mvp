@@ -28,7 +28,7 @@
 | POST | `/v1/projects/{name}/export` | `{include_env?:bool}`, export workspace to standalone .zip archive |
 | POST | `/v1/projects/import` | `{zip_path, name?}`, import/restore workspace from .zip archive |
 | POST | `/v1/projects/{name}/attachments` | `{filename, data_b64}`, binary attachment streamer up to 25 MB |
-| GET | `/v1/projects/{name}/apks` | list discovered `.apk` builds in workspace, newest modification time first |
+| GET | `/v1/projects/{name}/apks` | list discovered `.apk` builds in workspace, newest modification time first. Entries include `version_name` and/or `version_code` when readable in the APK manifest |
 | GET | `/v1/projects/{name}/memory` | read Hermes episodic memory ledger (`.agents/memory.md`) |
 | DELETE | `/v1/projects/{name}` | safely stop preview/terminal and delete workspace |
 | POST | `/v1/projects/{name}/rename` | `{new_name}`, rename project and update task history |

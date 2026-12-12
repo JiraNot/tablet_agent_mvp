@@ -318,13 +318,17 @@ fun TabletAgentApp() {
     }
 
     fun downloadAndInstallApk(project: String, apkPath: String) {
+        val advertisedApk = detectedApks.firstOrNull { it.optString("path") == apkPath }
         downloadingApk = true
         scope.launch {
             try {
                 val currentApks = api.listApks(project).objects().sortedByDescending { it.optDouble("updated_at", 0.0) }
                 if (project == selectedProject) detectedApks = currentApks
                 val latestApk = currentApks.firstOrNull()
-                if (latestApk == null || latestApk.optString("path") != apkPath) {
+                val versionChanged = advertisedApk != null && listOf("version_name", "version_code").any { field ->
+                    !advertisedApk.isNull(field) && advertisedApk.optString(field) != latestApk?.optString(field)
+                }
+                if (latestApk == null || latestApk.optString("path") != apkPath || versionChanged) {
                     throw java.io.IOException("The available APK changed. Select Install APK again after the list refreshes.")
                 }
                 val expectedSize = latestApk.optLong("size_bytes").takeIf { it > 0 }
@@ -334,8 +338,14 @@ fun TabletAgentApp() {
                     val latest = java.io.File(context.cacheDir, "install_latest.apk")
                     try {
                         api.downloadFile(project, apkPath, expectedSize) { pending.outputStream() }
-                        if (context.packageManager.getPackageArchiveInfo(pending.path, 0) == null) {
-                            throw java.io.IOException("Android could not read this APK. Rebuild the app and try again.")
+                        val packageInfo = context.packageManager.getPackageArchiveInfo(pending.path, 0)
+                            ?: throw java.io.IOException("Android could not read this APK. Rebuild the app and try again.")
+                        val expectedCode = latestApk.optLong("version_code", -1)
+                        val expectedName = latestApk.optString("version_name", "")
+                        if ((expectedCode >= 0 && androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(packageInfo) != expectedCode)
+                            || (expectedName.isNotBlank() && !latestApk.isNull("version_name") && packageInfo.versionName != expectedName)
+                        ) {
+                            throw java.io.IOException("The APK version changed during download. Refresh and try again.")
                         }
                         if (!pending.renameTo(latest)) throw java.io.IOException("Could not save the downloaded APK")
                         context.cacheDir.listFiles()?.forEach { file ->
@@ -3117,6 +3127,10 @@ private fun SettingsScreen(
 
     val settingsScroll = key(section) { rememberScrollState() }
     Column(Modifier.fillMaxSize().verticalScroll(settingsScroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "OmniDev Tablet ${BuildConfig.VERSION_NAME} · Build ${BuildConfig.VERSION_CODE}",
+            style = MaterialTheme.typography.labelMedium
+        )
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -3159,7 +3173,7 @@ private fun SettingsScreen(
         HorizontalDivider()
 
         when (section) {
-            5 -> DevOpsPanel(api, online, latestApk?.optString("path").orEmpty(), downloadingApk, onInstallApk)
+            5 -> DevOpsPanel(api, online, latestApk, downloadingApk, onInstallApk)
             0 -> {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,

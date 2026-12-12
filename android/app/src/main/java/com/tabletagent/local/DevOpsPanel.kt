@@ -12,12 +12,13 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import com.tabletagent.local.ui.apkVersionLabel
 
 @Composable
 internal fun DevOpsPanel(
     api: LocalApi?,
     online: Boolean,
-    apkPath: String,
+    apk: JSONObject?,
     downloadingApk: Boolean,
     onInstallApk: (String) -> Unit,
 ) {
@@ -85,8 +86,10 @@ internal fun DevOpsPanel(
                 Text("${device.optString("model").ifBlank { device.optString("serial") }} · ${device.optString("state")}")
             }
         }
-        if (apkPath.isNotBlank()) {
+        val apkPath = apk?.optString("path").orEmpty()
+        if (apk != null && apkPath.isNotBlank()) {
             Text(apkPath.substringAfterLast('/'))
+            Text(apkVersionLabel(apk))
             Button(enabled = online && !downloadingApk, onClick = { onInstallApk(apkPath) }) {
                 Text(if (downloadingApk) "Downloading…" else "Install APK on this device")
             }
