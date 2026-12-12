@@ -302,6 +302,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        if seg==['v1','diagnostics','device']:
+            if method=='GET':
+                return self.reply(200,{'report':self.core.latest_device_diagnostics()})
+            if method=='POST':
+                return self.reply(201,{'report':self.core.save_device_diagnostics(self._body(max_bytes=2048))})
         if seg==['v1','projects']:
             if method=='GET':return self.reply(200,{'projects':self.core.projects()})
             if method=='POST':
@@ -380,6 +385,9 @@ class Handler(BaseHTTPRequestHandler):
                 obj=self._body()
                 decision=str(obj.get('decision','deny'))
                 return self.reply(200,self.core.resolve_approval(tid,aid,decision))
+            if len(seg)==5 and seg[3:]==['browser','continue'] and method=='POST':
+                obj=self._body()
+                return self.reply(202,self.core.continue_browser_request(tid,obj.get('request_seq')))
             if len(seg)==4 and seg[3]=='cancel' and method=='POST':
                 return self.reply(200,self.core.cancel(tid))
         if len(seg)>=3 and seg[:2]==['v1','projects']:

@@ -1383,3 +1383,14 @@ dialog.wide-dialog {
 .project-clone-fields:not([hidden]) { display: flex; flex-direction: column; gap: 10px; }
 #newProjLocalList { margin-block-start: 8px; max-height: 12rem; overflow-y: auto; }
 .local-project-choice { display: flex; align-items: center; gap: 8px; }
+
+.browser-request {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.browser-request > span { color: var(--muted); }
+.browser-request > p { margin: 0; }
+.browser-request-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.browser-request-actions > a { text-decoration: none; }

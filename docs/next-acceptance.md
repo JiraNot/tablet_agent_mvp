@@ -13,6 +13,14 @@
 - [ ] Verify no secret exposure in agent logs or webview when preview JS reads localhost origin.
 - [ ] Test large projects, disk full, storage permissions, crash recovery and cancellation.
 
+## Android chat acceptance with a remote Bridge
+
+- [ ] Confirm Settings shows APK 0.1.7 (Build 8) or later. Connect to a test Bridge that includes Codex image input support.
+- [ ] Interrupt a photo upload and restore the connection. Confirm Retry reuses the selected photo, keeps the prompt draft, and changes the attachment to Uploaded. Confirm a Bridge without advertised image input shows the compatibility message.
+- [ ] Send a PNG with a distinct visible detail and ask Codex to describe it. Confirm that the sent bubble shows the image. Reopen the conversation and check that the image still loads.
+- [ ] Tap a plain HTTPS URL and a Markdown link. Confirm each opens the expected page and returning to the app retains the conversation.
+- [ ] Long-press both a prompt and a response, drag the selection handles, then paste the copied text into the composer to check the selected range.
+
 ## Required for proper product
 - [ ] Replace Termux external dependency with a bundled native runtime, or keep it as a clearly documented platform dependency.
 - [ ] Move agent adapter to structured app-server with approval UI and reliable persistence/replay.

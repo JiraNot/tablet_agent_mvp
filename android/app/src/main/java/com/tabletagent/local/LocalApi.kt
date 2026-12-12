@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.net.HttpURLConnection
@@ -92,6 +93,8 @@ class LocalApi(
         JSONObject().put("project", project).put("prompt", prompt).put("mode", mode).put("agent", agent).put("model", model).put("task_id", taskId).put("use_worktree", useWorktree))
     suspend fun eventsPage(taskId: String, after: Int): JSONObject = request("GET", "/v1/tasks/${encode(taskId)}/events?after=$after")
     suspend fun events(taskId: String, after: Int): JSONArray = eventsPage(taskId, after).getJSONArray("events")
+    suspend fun sendDeviceDiagnostics(report: JSONObject): JSONObject =
+        request("POST", "/v1/diagnostics/device", report).getJSONObject("report")
     suspend fun settings(): JSONObject = request("GET", "/v1/settings")
     suspend fun updateSettings(codexProotBypass: Boolean): JSONObject = request("PUT", "/v1/settings",
         JSONObject().put("codex_proot_sandbox_bypass", codexProotBypass))
@@ -99,10 +102,21 @@ class LocalApi(
     suspend fun respondApproval(taskId: String, approvalId: String, allow: Boolean): JSONObject = request("POST",
         "/v1/tasks/${encode(taskId)}/approvals/${encode(approvalId)}",
         JSONObject().put("decision", if (allow) "allow" else "deny"))
+    suspend fun continueBrowserRequest(taskId: String, sequence: Long) =
+        request("POST", "/v1/tasks/${encode(taskId)}/browser/continue", JSONObject().put("request_seq", sequence))
     suspend fun cancelTask(taskId: String) = request("POST", "/v1/tasks/${encode(taskId)}/cancel", JSONObject())
     suspend fun files(project: String, dir: String = "."): JSONArray = request("GET", "/v1/projects/${encode(project)}/files?path=${encode(dir)}").getJSONArray("files")
     suspend fun file(project: String, path: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/file?path=${encode(path)}")
-    suspend fun downloadFile(project: String, path: String, expectedSize: Long? = null, openOutput: () -> OutputStream) =
+    suspend fun readWorkspaceImage(project: String, path: String, limit: Long): ByteArray {
+        val output = ByteArrayOutputStream()
+        downloadFile(project, path, maxSize = limit) { output }
+        return output.toByteArray()
+    }
+
+    suspend fun downloadFile(
+        project: String, path: String, expectedSize: Long? = null, maxSize: Long = Long.MAX_VALUE,
+        openOutput: () -> OutputStream,
+    ) =
         withContext(Dispatchers.IO) {
             val url = "$host/v1/projects/${encode(project)}/file/download?path=${encode(path)}"
             val conn = URL(url).openConnection() as HttpURLConnection
@@ -126,6 +140,7 @@ class LocalApi(
                 if (size == null || size < 0 || conn.getHeaderField("Content-Disposition")?.startsWith("attachment;") != true) {
                     throw IOException("Bridge did not return a file attachment")
                 }
+                if (size > maxSize) throw IOException("File exceeds the download limit")
                 if (contentLength != null && contentLength != size) {
                     throw IOException("File size changed before download. Refresh and try again.")
                 }

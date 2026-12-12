@@ -105,6 +105,9 @@ class AdapterTests(unittest.TestCase):
         names = [a['name'] for a in data['agents']]
         self.assertIn('codex', names)
         self.assertIn('claude', names)
+        by_name = {agent['name']: agent for agent in data['agents']}
+        self.assertIs(by_name['codex']['supports_image_input'], True)
+        self.assertIs(by_name['claude']['supports_image_input'], False)
 
     def test_stream_json_parsing_for_claude_and_agy(self):
         import sys as _sys

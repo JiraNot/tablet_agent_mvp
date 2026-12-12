@@ -25,13 +25,16 @@ import androidx.compose.ui.semantics.semantics
 internal fun WorkspaceContextMenu(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
+    touchMenu: Boolean = true,
     menu: @Composable (() -> Unit) -> Unit,
     content: @Composable BoxScope.() -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val openMenu = { expanded = true }
     val currentOpenMenu by rememberUpdatedState(openMenu)
-    val primaryGesture = if (onClick != null) {
+    val primaryGesture = if (!touchMenu) {
+        Modifier
+    } else if (onClick != null) {
         Modifier.combinedClickable(onClick = onClick, onLongClickLabel = "Show actions", onLongClick = openMenu)
     } else {
         Modifier

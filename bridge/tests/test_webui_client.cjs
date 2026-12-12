@@ -20,6 +20,7 @@ function createClient(request) {
       addEventListener(name, handler) { this.handlers[name] = handler; },
       setAttribute(name, value) { this[name] = value; },
       appendChild(child) { this.children.push(child); },
+      append(...children) { this.children.push(...children); },
     };
   }
   function element(id) {
@@ -33,6 +34,7 @@ function createClient(request) {
     setTimeout() {}, clearTimeout() {}, setInterval() {},
     fetch: () => new Promise(() => {}),
     crypto: webcrypto,
+    URL,
     FileReader: class {
       readAsDataURL(file) {
         this.result = `data:${file.type};base64,${file.data}`;
@@ -195,4 +197,34 @@ test('a late plan response is ignored after starting a new session', async () =>
   await oldLoad;
   assert.equal(element('planReadyBar').hidden, true);
   assert.equal(element('activeTaskTitle').textContent, 'New Session');
+});
+
+test('browser handoff confirms the exact request and keeps the prompt draft', async () => {
+  let received;
+  const { element, run } = createClient(async (method, path, body) => {
+    assert.equal(method, 'POST');
+    assert.equal(path, '/v1/tasks/task-1/browser/continue');
+    received = body.request_seq;
+    return { id: 'task-1', status: 'QUEUED' };
+  });
+  run(`
+    state.selectedTask = 'task-1';
+    state.sendingPrompt = true;
+    state.events = [{ seq: 9, kind: 'browser.request', message: JSON.stringify({
+      host: 'example.com', url: 'https://example.com/login'
+    }) }];
+  `);
+  const card = run("renderBrowserRequest('NEEDS_VERIFICATION')");
+  const [link, button] = card.children.at(-1).children;
+  assert.equal(link.rel, 'noopener noreferrer');
+  assert.equal(button.disabled, false);
+  await button.handlers.click();
+  assert.equal(received, undefined);
+  element('promptInput').value = 'Keep this draft';
+  run('state.sendingPrompt = false');
+  await button.handlers.click();
+  assert.equal(received, 9);
+  assert.equal(element('promptInput').value, 'Keep this draft');
+  run("state.events.push({ kind: 'user' });");
+  assert.equal(run("renderBrowserRequest('NEEDS_VERIFICATION')"), null);
 });

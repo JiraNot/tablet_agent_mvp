@@ -1,16 +1,29 @@
+import base64
 import json
 import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
+from http.server import ThreadingHTTPServer
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from bridge.core import LocalCore
+from bridge.server import Handler
+
+
+TEST_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+    "/x8AAwMCAO+aD1sAAAAASUVORK5CYII="
+)
 
 
 FAKE_CODEX_APP_SERVER = """#!/usr/bin/env python3
+import base64
 import json
 import os
 import pathlib
@@ -34,6 +47,10 @@ for raw in sys.stdin:
     if not line:
         continue
     msg = json.loads(line)
+    if msg.get("method") == "turn/start":
+        for item in msg["params"]["input"]:
+            if item["type"] == "localImage":
+                item["received_data_b64"] = base64.b64encode(pathlib.Path(item["path"]).read_bytes()).decode()
     with calls_file.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(msg) + "\\n")
 
@@ -320,6 +337,105 @@ class CodexAppServerHarnessTests(unittest.TestCase):
         self.assertIn("thread/resume", methods)
         resume_call = next(c for c in calls if c.get("method") == "thread/resume")
         self.assertEqual(resume_call["params"]["threadId"], "thread-appserver-123456")
+
+    def test_exec_passes_image_bytes_and_keeps_prompt_separate_on_resume(self):
+        self.core.update_settings({"codex_use_app_server": False})
+        image_data = b"\x89PNG\r\n\x1a\nfixture"
+        self.core.save_attachment("app_proj", "screenshot.png", base64.b64encode(image_data).decode())
+        commands = []
+
+        def run(task_id, command, *args, **kwargs):
+            commands.append(command)
+            image_path = Path(command[command.index("--image") + 1])
+            self.assertEqual(image_path.read_bytes(), image_data)
+            self.core.thread_candidates[task_id] = "example-thread"
+            return 0, ""
+
+        with patch.dict(os.environ, self.env), patch.object(self.core, "_run", side_effect=run):
+            first = self.core.start_task("app_proj", "[Attachment Image: screenshot.png]", "plan")
+            self.assertEqual(self.until_terminal(first["id"]), "PLANNED")
+            followup = self.core.start_task(
+                "app_proj", "Again\n[Attachment Image: screenshot.png]", "plan", task_id=first["id"]
+            )
+            self.assertEqual(self.until_terminal(followup["id"]), "PLANNED")
+
+        self.assertNotIn("resume", commands[0])
+        self.assertEqual(commands[1][commands[1].index("resume") + 1], "example-thread")
+        for command in commands:
+            self.assertEqual(command[-2], "--")
+            self.assertIn("[Attachment Image: screenshot.png]", command[-1])
+
+    def test_image_attachments_reach_new_and_resumed_app_server_turns(self):
+        image = self.core.save_attachment("app_proj", "รูป test.png", TEST_PNG)["path"]
+        with patch.dict(os.environ, self.env):
+            first = self.core.start_task("app_proj", "Describe this\n[Attachment Image: รูป test.png]", "plan")
+            self.assertEqual(self.until_terminal(first["id"]), "PLANNED")
+            followup = self.core.start_task(
+                "app_proj", f"Look again\n[Attached: {image}]", "plan", task_id=first["id"]
+            )
+            self.assertEqual(self.until_terminal(followup["id"]), "PLANNED")
+            text_only = self.core.start_task("app_proj", "Thanks", "plan", task_id=first["id"])
+            self.assertEqual(self.until_terminal(text_only["id"]), "PLANNED")
+        turns = [call["params"]["input"] for call in self.read_rpc_calls() if call.get("method") == "turn/start"]
+        for inputs in turns[:2]:
+            self.assertEqual([item["type"] for item in inputs], ["text", "localImage"])
+            self.assertEqual(inputs[1]["received_data_b64"], TEST_PNG)
+        self.assertEqual([item["type"] for item in turns[2]], ["text"])
+
+    def test_android_chat_image_upload_download_and_task_over_http(self):
+        class TestHandler(Handler):
+            core = self.core
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), TestHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}"
+            headers = {"Authorization": "Bearer " + self.core.token, "Content-Type": "application/json"}
+
+            def post(path, payload, expected_status):
+                request = Request(url + path, json.dumps(payload).encode(), headers, method="POST")
+                with urlopen(request, timeout=4) as response:
+                    self.assertEqual(response.status, expected_status)
+                    return json.load(response)
+
+            try:
+                project_url = "/v1/projects/app_proj"
+                uploaded = post(project_url + "/attachments", {"filename": "capture.png", "data_b64": TEST_PNG}, 201)
+                path = uploaded["path"]
+                preview_url = url + project_url + "/file/download?path=" + quote(path, safe="")
+                with urlopen(Request(preview_url, headers=headers), timeout=4) as preview:
+                    self.assertTrue(preview.headers["Content-Disposition"].startswith("attachment;"))
+                    self.assertEqual(preview.read(), base64.b64decode(TEST_PNG))
+
+                prompt = f"Describe this capture.\n\n[Attachment Image: {path}]"
+                with patch.dict(os.environ, self.env):
+                    task = post("/v1/tasks", {"project": "app_proj", "prompt": prompt, "mode": "plan"}, 202)
+                    self.assertEqual(self.until_terminal(task["id"]), "PLANNED")
+
+                task_url = url + f"/v1/tasks/{task['id']}"
+                with urlopen(Request(task_url, headers=headers), timeout=4) as persisted:
+                    self.assertEqual(json.load(persisted)["prompt"], prompt)
+                turn = next(call for call in self.read_rpc_calls() if call.get("method") == "turn/start")
+                text_input, image_input = turn["params"]["input"]
+                self.assertEqual(text_input["type"], "text")
+                self.assertEqual(image_input["type"], "localImage")
+                self.assertEqual(image_input["received_data_b64"], TEST_PNG)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_invalid_image_attachments_do_not_reach_codex(self):
+        project = self.core.workspaces / "app_proj"
+        self.core.save_attachment("app_proj", "bad.png", base64.b64encode(b"not an image").decode())
+        (project / "other.png").write_bytes(b"outside the attachments directory")
+        (project / ".agents/attachments/link.png").symlink_to("../../other.png")
+        references = ("../../other.png", "link.png", "bad.png", "missing.png")
+        with patch.dict(os.environ, self.env):
+            for reference in references:
+                with self.subTest(reference=reference):
+                    task = self.core.start_task("app_proj", f"[Attachment Image: {reference}]", "plan")
+                    self.assertEqual(self.until_terminal(task["id"]), "FAILED")
+        self.assertEqual(self.read_rpc_calls(), [])
 
     def test_app_server_approval_allow_and_deny(self):
         env_allow = {**self.env, "FAKE_APP_SERVER_SCENARIO": "approval"}

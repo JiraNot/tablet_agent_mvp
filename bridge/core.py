@@ -24,7 +24,7 @@ import zipfile
 from collections import deque
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any
 from urllib.parse import urlparse
 
@@ -33,6 +33,9 @@ TERMINAL = {'PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED', 'CANCELLED',
 MAX_LOG_CHARS = 6000
 MAX_FILE_BYTES = 256 * 1024
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+ATTACHMENT_DIR = '.agents/attachments/'
+IMAGE_MARKER = re.compile(r'\[(Attachment Image|Attached):[ \t]*([^\]\r\n]+)\]')
+IMAGE_SUFFIXES = {'.jpg', '.jpeg', '.png', '.gif', '.webp'}
 MAX_EVENTS_PER_TASK = 2500
 VERIFICATION_SETUP_MESSAGE = 'Add a build or test script in package.json, or Python tests, to enable automatic verification.'
 NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,69}$')
@@ -170,6 +173,7 @@ class AgentCapabilities:
     can_plan: bool
     can_build: bool
     supports_resume: bool
+    supports_image_input: bool = False
     models: list[str] = field(default_factory=list)
     permission_scopes: list[str] = field(default_factory=lambda: ['plan-only', 'workspace-write', 'confirm-destructive'])
 
@@ -217,6 +221,8 @@ class AgentError:
     recoverable: bool = False
 
 class BaseAgentAdapter:
+    supports_image_input = False
+
     def __init__(self, name: str, display_name: str, binary: str, can_plan: bool, can_build: bool, supports_resume: bool, models: list[str]):
         self.name = name
         self.display_name = display_name
@@ -234,6 +240,7 @@ class BaseAgentAdapter:
             can_plan=self.can_plan,
             can_build=self.can_build,
             supports_resume=self.supports_resume,
+            supports_image_input=self.supports_image_input,
             models=list(self.models),
         )
 
@@ -269,6 +276,8 @@ class BaseAgentAdapter:
         raise NotImplementedError
 
 class CodexAdapter(BaseAgentAdapter):
+    supports_image_input = True
+
     def __init__(self):
         super().__init__(
             name='codex',
@@ -299,7 +308,10 @@ class CodexAdapter(BaseAgentAdapter):
             return 'danger-full-access'
         return 'workspace-write'
 
-    def build_cmd(self, project_path: Path, prompt: str, mode: str, thread_id: str | None = None, model: str = '', sandbox_override: str | None = None) -> list[str]:
+    def build_cmd(
+        self, project_path: Path, prompt: str, mode: str, thread_id: str | None = None,
+        model: str = '', sandbox_override: str | None = None, *, images: tuple[Path, ...] = (),
+    ) -> list[str]:
         bin_cmd = self._resolve_binary(project_path)
         sandbox = self.sandbox_for_mode(mode, sandbox_override)
         cmd = bin_cmd + ['exec', '--json', '--sandbox', sandbox, '--skip-git-repo-check']
@@ -307,6 +319,10 @@ class CodexAdapter(BaseAgentAdapter):
             cmd += ['resume', thread_id]
         if model and model != 'default':
             cmd += ['--model', model]
+        for path in images:
+            cmd += ['--image', str(path)]
+        if images:
+            cmd.append('--')
         cmd.append(prompt)
         return cmd
 
@@ -349,14 +365,18 @@ class CodexAdapter(BaseAgentAdapter):
             thread_req,
         ]
 
-    def build_turn_start_request(self, thread_id: str, prompt: str, req_id: int = 3) -> dict[str, Any]:
+    def build_turn_start_request(
+        self, thread_id: str, prompt: str, req_id: int = 3, *, images: tuple[Path, ...] = (),
+    ) -> dict[str, Any]:
+        inputs = [{'type': 'text', 'text': prompt, 'text_elements': []}]
+        inputs.extend({'type': 'localImage', 'path': str(path)} for path in images)
         return {
             'jsonrpc': '2.0',
             'id': req_id,
             'method': 'turn/start',
             'params': {
                 'threadId': thread_id,
-                'input': [{'type': 'text', 'text': prompt, 'text_elements': []}],
+                'input': inputs,
             },
         }
 
@@ -719,6 +739,32 @@ class LocalCore:
             db.execute('DELETE FROM process_pids')
             db.execute("UPDATE tasks SET status='INTERRUPTED', error='Bridge restarted; CLI process status unknown', updated_at=? WHERE status NOT IN ('PLANNED','COMPLETED','NEEDS_VERIFICATION','FAILED','CANCELLED','BLOCKED_SETUP','INTERRUPTED')", (now,))
             db.execute("UPDATE approvals SET status='DENIED', resolved_at=? WHERE status='PENDING'", (now,))
+
+    def latest_device_diagnostics(self) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='device_diagnostics_latest'").fetchone()
+        return json.loads(row['value']) if row else None
+
+    def save_device_diagnostics(self, report: dict[str, Any]) -> dict[str, Any]:
+        check_names = {'bridge', 'authenticated_api', 'task_events', 'browser_return', 'split_typing', 'apk_install'}
+        if set(report) != {'version_name', 'version_code', 'android_api', 'checks'}:
+            raise BridgeError('Unexpected Android diagnostic report fields')
+        name, code, sdk, checks = (report[key] for key in ('version_name', 'version_code', 'android_api', 'checks'))
+        if (not isinstance(name, str) or len(name) > 48
+                or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?', name)
+                or type(code) is not int or not 1 <= code <= 2_100_000_000
+                or type(sdk) is not int or not 26 <= sdk <= 999):
+            raise BridgeError('Invalid Android build metadata')
+        states = ('pass', 'fail', 'not_tested')
+        if not isinstance(checks, dict) or set(checks) != check_names or any(value not in states for value in checks.values()):
+            raise BridgeError('Invalid Android diagnostic checks')
+        stored = {**report, 'report_id': str(uuid.uuid4()), 'received_at': time.time()}
+        with self._db() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('device_diagnostics_latest',?)",
+                (json.dumps(stored),),
+            )
+        return stored
 
     def get_settings(self) -> dict[str, Any]:
         with self._db() as db:
@@ -1279,11 +1325,13 @@ class LocalCore:
         )
 
     @contextmanager
-    def open_file_download(self, project: str, rel: str):
+    def open_file_download(self, project: str, rel: str, *, allow_symlinks: bool = True):
         requested = Path(rel)
         if not self._download_allowed(requested):
             raise BridgeError('Downloading environment or credential files is blocked', 403)
         path = self._file(project, rel)
+        if not allow_symlinks and path != self.workspaces / project / requested:
+            raise BridgeError('Image attachments must be regular files in the attachment folder', 403)
         if not self._download_allowed(path.relative_to(self.workspaces / project)):
             raise BridgeError('Downloading environment or credential files is blocked', 403)
         flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
@@ -1316,6 +1364,59 @@ class LocalCore:
                 yield stream, info.st_size, requested.name
         finally:
             os.close(fd)
+
+    @contextmanager
+    def _stage_codex_images(self, project: str, prompt: str):
+        names = []
+        for marker, reference in IMAGE_MARKER.findall(prompt):
+            reference = reference.strip()
+            if marker == 'Attached' and (
+                not reference.startswith(ATTACHMENT_DIR) or Path(reference).suffix.lower() not in IMAGE_SUFFIXES
+            ):
+                continue
+            name = reference.removeprefix(ATTACHMENT_DIR)
+            if name == reference and '/' not in name and '\\' not in name:
+                # Older Android builds sent the display name before upload sanitization.
+                name = re.sub(r'[^a-zA-Z0-9_.-]', '_', name)
+            if not re.fullmatch(r'[a-zA-Z0-9_.-]{1,255}', name) or name in {'.', '..'}:
+                raise BridgeError('Images must be uploaded to the project attachment folder')
+            if name not in names:
+                names.append(name)
+        if not names:
+            yield ()
+            return
+
+        # Give Codex private snapshots so a workspace edit cannot swap the files after validation.
+        with tempfile.TemporaryDirectory(prefix='tablet-agent-images-') as directory:
+            images = []
+            remaining = MAX_ATTACHMENT_BYTES
+            for name in names:
+                try:
+                    with self.open_file_download(project, ATTACHMENT_DIR + name, allow_symlinks=False) as (stream, size, _):
+                        if os.fstat(stream.fileno()).st_nlink != 1:
+                            raise BridgeError('Linked image attachments are unavailable', 403)
+                        if size > remaining:
+                            raise BridgeError('Image attachments exceed the 25 MB total limit', 413)
+                        data = stream.read(remaining + 1)
+                except BridgeError as exc:
+                    raise BridgeError(f'Could not attach image: {exc}', exc.status) from exc
+                if len(data) > remaining:
+                    raise BridgeError('Image attachments exceed the 25 MB total limit', 413)
+                if data.startswith(b'\x89PNG\r\n\x1a\n'):
+                    suffix = '.png'
+                elif data.startswith(b'\xff\xd8\xff'):
+                    suffix = '.jpg'
+                elif data.startswith((b'GIF87a', b'GIF89a')):
+                    suffix = '.gif'
+                elif data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+                    suffix = '.webp'
+                else:
+                    raise BridgeError('Unsupported image attachment. Use PNG, JPEG, GIF, or WebP.')
+                path = Path(directory) / f'image-{len(images) + 1}{suffix}'
+                path.write_bytes(data)
+                images.append(path)
+                remaining -= len(data)
+            yield tuple(images)
 
     def read_file(self, project: str, rel: str) -> dict[str, Any]:
         p = self._file(project, rel)
@@ -1383,20 +1484,76 @@ class LocalCore:
             'filename': safe_name
         }
 
+    @staticmethod
+    def _browser_request_details(text: str) -> tuple[str, dict[str, str] | None]:
+        # An explicit final line is an action request, while normal Markdown links remain links.
+        text = text.rstrip()
+        line = text.rsplit('\n', 1)[-1]
+        request = None
+        match = re.fullmatch(r'BROWSER_REQUEST: https://([a-z0-9.-]{1,253})(/[a-zA-Z0-9/_.~-]{0,200})?', line)
+        if match:
+            host = match.group(1)
+            labels = host.split('.')
+            if (len(labels) > 1 and re.fullmatch(r'[a-z]{2,63}', labels[-1])
+                    and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)):
+                request = {'url': f'https://{host}{match.group(2) or "/"}', 'host': host}
+        # Do not store the raw directive, including rejected URLs with query strings.
+        clean = re.sub(r'(?m)^BROWSER_REQUEST:[^\n]*(?:\n|$)', '', text).rstrip()
+        return clean, request
+
     def append(self, task: str, kind: str, message: str):
-        msg = REDACTION.sub('[REDACTED]', str(message))[:MAX_LOG_CHARS]
+        msg = str(message)
+        request = None
+        if kind == 'message':
+            msg, request = self._browser_request_details(msg)
+        msg = REDACTION.sub('[REDACTED]', msg)[:MAX_LOG_CHARS]
         with self._db() as db:
             db.execute('INSERT INTO events(task_id,timestamp,kind,message) VALUES(?,?,?,?)', (task, time.time(), kind, msg))
+            if request:
+                db.execute('INSERT INTO events(task_id,timestamp,kind,message) VALUES(?,?,?,?)',
+                           (task, time.time(), 'browser.request', json.dumps(request)))
             db.execute(
                 "DELETE FROM events WHERE task_id=? AND kind NOT IN ('user','message','thought','error') "
                 "AND seq NOT IN (SELECT seq FROM events WHERE task_id=? ORDER BY seq DESC LIMIT ?)",
                 (task, task, MAX_EVENTS_PER_TASK)
             )
 
+    def _pending_browser_request(self, task_id: str):
+        with self._db() as db:
+            latest = db.execute(
+                "SELECT seq,message,kind FROM events WHERE task_id=? AND kind IN ('browser.request','user') ORDER BY seq DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return latest if latest is not None and latest['kind'] == 'browser.request' else None
+
+    def _wait_for_browser_request(self, task_id: str, output: str) -> bool:
+        if self._pending_browser_request(task_id) is None:
+            return False
+        self.set_status(task_id, 'NEEDS_VERIFICATION', result=output, verification='Waiting for the user to complete a browser step.')
+        return True
+
+    def continue_browser_request(self, task_id: str, request_seq: Any) -> dict[str, Any]:
+        if type(request_seq) is not int or not 0 < request_seq < (1 << 63):
+            raise BridgeError('A valid browser request sequence is required')
+        with self.lock:
+            task = self.task(task_id)
+            if task['status'] not in {'PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED', 'BLOCKED_SETUP'}:
+                raise BridgeError('Wait for the current turn to finish before continuing', 409)
+            latest = self._pending_browser_request(task_id)
+            if latest is None or latest['seq'] != request_seq:
+                raise BridgeError('This browser request is no longer current', 409)
+            host = json.loads(latest['message'])['host']
+            prompt = (f'The user reports completing the browser step at {host}. '
+                      'Continue the original task only if the needed access can be verified independently. '
+                      'The tablet browser session is not available to the agent.')
+            return self.start_task(task['project'], prompt, task['mode'], task['agent'], task_id=task_id, browser_resume=True)
+
     def set_status(self, task: str, status: str, *, error: str | None = None, result: str | None = None, verification: str | None = None):
         cols = ['status=?', 'updated_at=?']; vals: list[Any] = [status, time.time()]
         for k,v in [('error',error),('result',result),('verification',verification)]:
             if v is not None:
+                if k == 'result':
+                    v, _ = self._browser_request_details(v)
                 cols.append(f'{k}=?'); vals.append(REDACTION.sub('[REDACTED]',v)[:6000])
         vals.append(task)
         with self._db() as db:
@@ -2351,7 +2508,7 @@ class LocalCore:
                         pass
         return sorted(apks, key=lambda apk: (-apk['updated_at'], apk['path']))
 
-    def start_task(self, project: str, prompt: str, mode: str = 'build', agent: str = 'codex', model: str = '', task_id: str | None = None, use_worktree: bool = False) -> dict[str, Any]:
+    def start_task(self, project: str, prompt: str, mode: str = 'build', agent: str = 'codex', model: str = '', task_id: str | None = None, use_worktree: bool = False, *, browser_resume: bool = False) -> dict[str, Any]:
         if mode not in ALLOWED_MODES:
             raise BridgeError('Mode must be plan or build')
         if agent not in self.adapters:
@@ -2445,7 +2602,9 @@ class LocalCore:
         if is_followup:
             self.append(clean_tid, 'user', prompt)
         self.append(clean_tid, 'status', 'QUEUED')
-        threading.Thread(target=self._worker, args=(clean_tid, model, turn_prompt_to_use), daemon=True, name=f'task-{clean_tid[:8]}').start()
+        worker_options = {'browser_resume': True} if browser_resume else {}
+        threading.Thread(target=self._worker, args=(clean_tid, model, turn_prompt_to_use),
+                         kwargs=worker_options, daemon=True, name=f'task-{clean_tid[:8]}').start()
         return self.task(clean_tid)
 
     def _run(self, task_id: str, cmd: list[str], cwd: Path, timeout: float, phase: str) -> tuple[int,str]:
@@ -2624,6 +2783,7 @@ class LocalCore:
         model: str = '',
         sandbox_override: str | None = None,
         timeout: float = 1800,
+        *, images: tuple[Path, ...] = (),
     ) -> tuple[int, str]:
         cmd = adapter.build_app_server_cmd(project_path)
         self.append(task_id, 'log', f'Starting agent (app-server JSON-RPC): {cmd[0]} (arguments hidden)')
@@ -2736,7 +2896,7 @@ class LocalCore:
                         self.append(task_id, 'thread', tid)
                         with self.lock:
                             self.app_server_turns[task_id] = (proc, active_thread_id, active_turn_id)
-                        send_rpc(adapter.build_turn_start_request(tid, prompt, req_id=3))
+                        send_rpc(adapter.build_turn_start_request(tid, prompt, req_id=3, images=images))
                     continue
 
                 if rpc_id == 3:
@@ -3018,12 +3178,13 @@ class LocalCore:
         with self._db() as db:
             db.execute('INSERT INTO agent_threads(project,agent,session_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(project) DO UPDATE SET session_id=excluded.session_id, updated_at=excluded.updated_at', (project,agent,thread_id,time.time()))
 
-    def _worker(self, task_id: str, model: str = '', turn_prompt: str | None = None):
+    def _worker(self, task_id: str, model: str = '', turn_prompt: str | None = None, *, browser_resume: bool = False):
         rec=self.task(task_id)
         project_name = rec['project']
         with self.lock:
             project_path = self.active_worktrees.get(task_id) or self._project(project_name)
         if self.task(task_id)['status']=='CANCELLED': return
+        image_files = ExitStack()
         try:
             agent_name = rec['agent']
             adapter = self.adapters.get(agent_name)
@@ -3056,17 +3217,34 @@ class LocalCore:
             coolify_ctx = self._build_coolify_context_for_project(project_name)
             web_qa_ctx = self._build_web_qa_context()
             os.environ['TABLET_PROJECT'] = project_name
-            thread = self._thread_for_project(project_name, agent_name)
             effective_prompt = turn_prompt if (turn_prompt and turn_prompt.strip()) else rec['prompt']
+            if browser_resume:
+                with self._db() as db:
+                    thread_event = db.execute(
+                        "SELECT message FROM events WHERE task_id=? AND kind='thread' ORDER BY seq DESC LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                thread = thread_event['message'] if thread_event else None
+                if thread is None:
+                    effective_prompt = f"Original task:\n{rec['prompt']}\n\nFollow-up:\n{effective_prompt}"
+            else:
+                thread = self._thread_for_project(project_name, agent_name)
             skills_ctx = self._build_skills_context(project_name, effective_prompt)
-            prompt_text = f'{policy}{instructions}{memory_ctx}{coolify_ctx}{web_qa_ctx}{skills_ctx}\n\nUser task:\n{effective_prompt}'
+            browser_policy = (
+                '\nIf the user must personally sign in or approve a step on a website, explain why, then end your reply '
+                'with one separate line: BROWSER_REQUEST: https://example.com/login using the actual public HTTPS login page. '
+                'Omit queries, fragments, credentials, and codes. Wait for user confirmation before dependent actions.\n'
+            )
+            prompt_text = f'{policy}{browser_policy}{instructions}{memory_ctx}{coolify_ctx}{web_qa_ctx}{skills_ctx}\n\nUser task:\n{effective_prompt}'
             settings = self.get_settings()
             sandbox_override = 'danger-full-access' if (agent_name == 'codex' and mode == 'build' and settings.get('codex_proot_sandbox_bypass')) else None
             use_app_server = bool(agent_name == 'codex' and isinstance(adapter, CodexAdapter) and settings.get('codex_use_app_server'))
-            if sandbox_override:
-                cmd = adapter.build_cmd(project_path, prompt_text, mode, thread, model, sandbox_override=sandbox_override)
-            else:
-                cmd = adapter.build_cmd(project_path, prompt_text, mode, thread, model)
+            images = image_files.enter_context(
+                self._stage_codex_images(project_name, turn_prompt or rec['prompt'])
+            ) if isinstance(adapter, CodexAdapter) else ()
+            image_options = {'images': images} if images else {}
+            command_options = {'sandbox_override': sandbox_override} if sandbox_override else {}
+            cmd = adapter.build_cmd(project_path, prompt_text, mode, thread, model, **command_options, **image_options)
 
             repo_states = {
                 folder: self._repository_fingerprint(self._repository_path(project_name, folder))
@@ -3075,14 +3253,15 @@ class LocalCore:
             pre_git_fp = None if repositories else self._git_fingerprint(project_path)
             if use_app_server and isinstance(adapter, CodexAdapter):
                 rc, output = self._run_codex_app_server(
-                    task_id, adapter, project_path, prompt_text, mode, thread, model, sandbox_override=sandbox_override, timeout=1800
+                    task_id, adapter, project_path, prompt_text, mode, thread, model,
+                    sandbox_override=sandbox_override, timeout=1800, **image_options,
                 )
             else:
                 rc, output=self._run(task_id,cmd,project_path,timeout=1800,phase='agent')
             if self.task(task_id)['status']=='CANCELLED': return
 
             # Aion Orchestrator: Auto-Quota Failover
-            if rc != 0 and QUOTA_ERROR_RE.search(output):
+            if rc != 0 and not images and QUOTA_ERROR_RE.search(output):
                 fallback = None
                 for cand_name in ['codex', 'antigravity', 'claude', 'opencode']:
                     cand = self.adapters.get(cand_name)
@@ -3095,15 +3274,20 @@ class LocalCore:
                         db.execute('UPDATE tasks SET agent=? WHERE id=?', (fallback.name, task_id))
                     agent_name = fallback.name
                     adapter = fallback
-                    fb_thread = self._thread_for_project(project_name, agent_name)
+                    fb_thread = None if browser_resume else self._thread_for_project(project_name, agent_name)
                     fb_prompt = f"[Aion Quota Failover from {rec['agent']} to {agent_name}]\n{prompt_text}"
+                    fb_images = image_files.enter_context(
+                        self._stage_codex_images(project_name, turn_prompt or rec['prompt'])
+                    ) if isinstance(adapter, CodexAdapter) else ()
+                    fb_image_options = {'images': fb_images} if fb_images else {}
                     use_fb_app_server = bool(agent_name == 'codex' and isinstance(adapter, CodexAdapter) and settings.get('codex_use_app_server'))
                     if use_fb_app_server and isinstance(adapter, CodexAdapter):
                         rc, output = self._run_codex_app_server(
-                            task_id, adapter, project_path, fb_prompt, mode, fb_thread, model, sandbox_override=sandbox_override, timeout=1800
+                            task_id, adapter, project_path, fb_prompt, mode, fb_thread, model,
+                            sandbox_override=sandbox_override, timeout=1800, **fb_image_options,
                         )
                     else:
-                        fb_cmd = adapter.build_cmd(project_path, fb_prompt, mode, fb_thread, model)
+                        fb_cmd = adapter.build_cmd(project_path, fb_prompt, mode, fb_thread, model, **fb_image_options)
                         rc, output = self._run(task_id, fb_cmd, project_path, timeout=1800, phase='agent')
                     if self.task(task_id)['status']=='CANCELLED': return
 
@@ -3112,6 +3296,8 @@ class LocalCore:
             if rc!=0:
                 self.set_status(task_id,'FAILED',error=f'{adapter.display_name} exited with status {rc}',result=output);return
             self._remember_thread(project_name,task_id, agent_name)
+            if self._wait_for_browser_request(task_id, output):
+                return
             if mode=='plan':
                 if output and output.strip():
                     try:
@@ -3184,6 +3370,9 @@ class LocalCore:
                 if rc:
                     HermesMemoryLedger.record_pitfall(project_path, f"Repair failed on {' '.join(command)}: {verify_output[:120]}")
                     self.set_status(task_id,'FAILED',error='Agent repair attempt failed',verification=verify_output,result=repair_output);return
+                if self._wait_for_browser_request(task_id, repair_output):
+                    self._remember_thread(project_name, task_id, agent_name)
+                    return
                 HermesMemoryLedger.record_fix(project_path, verify_output, repair_output)
                 self._remember_thread(project_name,task_id, agent_name)
                 self.set_status(task_id,'VERIFYING')
@@ -3194,6 +3383,10 @@ class LocalCore:
             except Exception:
                 pass
         finally:
+            try:
+                image_files.close()
+            except OSError:
+                pass
             try:
                 with self.lock:
                     self.live_streams.pop(task_id, None)

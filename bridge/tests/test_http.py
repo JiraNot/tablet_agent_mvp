@@ -18,6 +18,44 @@ class ApiTests(unittest.TestCase):
         body=None if obj is None else json.dumps(obj).encode()
         r=Request(self.base+path,data=body,headers={'Authorization':'Bearer '+self.core.token,'Content-Type':'application/json'},method=method)
         with urlopen(r,timeout=4) as resp:return resp.status,json.loads(resp.read())
+    def test_device_diagnostics_accepts_only_fixed_fields_and_saves_latest(self):
+        route = '/v1/diagnostics/device'
+        self.assertEqual(self.call('GET', route), (200, {'report': None}))
+        report = {
+            'version_name': '0.1.4', 'version_code': 5, 'android_api': 32,
+            'checks': {
+                'bridge': 'pass', 'authenticated_api': 'pass', 'task_events': 'not_tested',
+                'browser_return': 'pass', 'split_typing': 'pass', 'apk_install': 'fail',
+            },
+        }
+        for method in ('GET', 'POST'):
+            body = json.dumps(report).encode() if method == 'POST' else None
+            with self.assertRaises(HTTPError) as unauthenticated:
+                urlopen(Request(self.base + route, body, method=method), timeout=4)
+            self.assertEqual(unauthenticated.exception.code, 401)
+            unauthenticated.exception.close()
+
+        status, response = self.call('POST', route, report)
+        self.assertEqual(status, 201)
+        first = response['report']
+        self.assertEqual(first['checks'], report['checks'])
+        self.assertEqual(self.call('GET', route), (200, response))
+        for malformed in (
+            {**report, 'device_id': 'unexpected'},
+            {**report, 'version_name': 'https://example.invalid'},
+            {**report, 'version_code': True},
+            {**report, 'checks': {**report['checks'], 'browser_return': 'custom free text'}},
+        ):
+            with self.assertRaises(HTTPError) as rejected:
+                self.call('POST', route, malformed)
+            self.assertEqual(rejected.exception.code, 400)
+            rejected.exception.close()
+        self.assertEqual(self.call('GET', route), (200, response))
+        report['checks']['apk_install'] = 'pass'
+        _, second = self.call('POST', route, report)
+        self.assertNotEqual(first['report_id'], second['report']['report_id'])
+        self.assertEqual(self.call('GET', route), (200, second))
+
     def test_create_file_task_workflow(self):
         status,proj=self.call('POST','/v1/projects',{'name':'tablet-demo'})
         self.assertEqual(status,201)

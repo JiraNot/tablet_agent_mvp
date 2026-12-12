@@ -21,7 +21,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -134,52 +137,46 @@ fun parseMarkdownNodes(markdown: String): List<MarkdownNode> {
     return nodes
 }
 
+private val inlineMarkdownTokens = Regex(
+    """\*\*[^*]+\*\*|`[^`]+`|\[([^\]]+)\]\(([^)]+)\)|https?://[^\s<>\[\]]+"""
+)
+
 fun formatInlineMarkdown(
     text: String,
     linkColor: Color,
     codeBg: Color
-): AnnotatedString {
-    val tokenRegex = Regex("""(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))""")
-    return buildAnnotatedString {
-        var last = 0
-        for (m in tokenRegex.findAll(text)) {
-            if (m.range.first > last) append(text.substring(last, m.range.first))
-            val tok = m.value
-            when {
-                tok.startsWith("**") && tok.endsWith("**") && tok.length > 4 -> {
-                    val start = length
-                    append(tok.substring(2, tok.length - 2))
-                    addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, length)
-                }
-                tok.startsWith("`") && tok.endsWith("`") && tok.length > 2 -> {
-                    val start = length
-                    append(tok.substring(1, tok.length - 1))
-                    addStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg), start, length)
-                }
-                tok.startsWith("[") -> {
-                    val lm = Regex("""^\[([^\]]+)\]\(([^)]+)\)$""").find(tok)
-                    if (lm != null) {
-                        val start = length
-                        append(lm.groupValues[1])
-                        addStyle(
-                            SpanStyle(
-                                color = linkColor,
-                                fontWeight = FontWeight.Medium,
-                                textDecoration = TextDecoration.Underline
-                            ),
-                            start,
-                            length
-                        )
-                    } else {
-                        append(tok)
-                    }
-                }
-                else -> append(tok)
-            }
-            last = m.range.last + 1
-        }
-        if (last < text.length) append(text.substring(last))
+): AnnotatedString = buildAnnotatedString {
+    val linkStyle = TextLinkStyles(style = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+    fun appendLink(label: String, target: String) {
+        val url = chatWebUrl(target)
+        if (url == null) append(label) else withLink(LinkAnnotation.Url(url.toString(), linkStyle)) { append(label) }
     }
+
+    var last = 0
+    for (match in inlineMarkdownTokens.findAll(text)) {
+        append(text.substring(last, match.range.first))
+        val token = match.value
+        when {
+            token.startsWith("**") -> {
+                val start = length
+                append(token.substring(2, token.length - 2))
+                addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, length)
+            }
+            token.startsWith("`") -> {
+                val start = length
+                append(token.substring(1, token.length - 1))
+                addStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg), start, length)
+            }
+            token.startsWith("[") -> appendLink(match.groupValues[1], match.groupValues[2])
+            else -> {
+                val target = token.trimEnd('.', ',', ';', '!', ')')
+                appendLink(target, target)
+                append(token.substring(target.length))
+            }
+        }
+        last = match.range.last + 1
+    }
+    append(text.substring(last))
 }
 
 fun highlightSyntax(code: String, language: String): AnnotatedString {
@@ -259,7 +256,8 @@ fun highlightSyntax(code: String, language: String): AnnotatedString {
 fun MarkdownAssistantContent(
     markdown: String,
     modifier: Modifier = Modifier,
-    onApplyCode: ((filename: String, code: String) -> Unit)? = null
+    onApplyCode: ((filename: String, code: String) -> Unit)? = null,
+    loadWorkspaceImage: suspend (String) -> ByteArray,
 ) {
     val nodes = remember(markdown) { parseMarkdownNodes(markdown) }
     val context = LocalContext.current
@@ -274,7 +272,7 @@ fun MarkdownAssistantContent(
                         else -> 14.sp
                     }
                     Text(
-                        text = node.text,
+                        text = formatInlineMarkdown(node.text, MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceVariant),
                         fontSize = fontSize,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -446,16 +444,7 @@ fun MarkdownAssistantContent(
                     }
                 }
                 is MarkdownNode.Paragraph -> {
-                    Text(
-                        text = formatInlineMarkdown(
-                            node.text,
-                            MaterialTheme.colorScheme.primary,
-                            MaterialTheme.colorScheme.surfaceVariant
-                        ),
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        lineHeight = 18.sp
-                    )
+                    ChatMediaText(node.text, MaterialTheme.colorScheme.onSurface, MaterialTheme.colorScheme.primary, loadWorkspaceImage)
                 }
             }
         }
@@ -531,4 +520,29 @@ fun ApplyToFileConfirmDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+}
+
+@Composable
+internal fun ChatMediaText(
+    message: String,
+    color: Color,
+    linkColor: Color,
+    loadWorkspaceImage: suspend (String) -> ByteArray,
+) {
+    val parts = remember(message) { splitChatMedia(message) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        parts.forEach { part ->
+            when (part) {
+                is ChatContent.Text -> {
+                    val text = part.value.trim('\n')
+                    if (text.isNotBlank()) Text(
+                        text = formatInlineMarkdown(text, linkColor, MaterialTheme.colorScheme.surfaceVariant),
+                        color = color,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                is ChatContent.Image -> ChatImage(part, loadWorkspaceImage)
+            }
+        }
+    }
 }

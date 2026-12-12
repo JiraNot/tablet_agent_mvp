@@ -782,6 +782,70 @@ function renderMarkdownInto(container, markdown) {
   }
 }
 
+function renderBrowserRequest(taskStatus) {
+  const event = [...state.events].reverse().find(({kind}) => kind === 'browser.request' || kind === 'user');
+  const task = state.selectedTask;
+  const project = state.selectedProject;
+  if (!task || event?.kind !== 'browser.request') return null;
+  let request;
+  let url;
+  try {
+    request = JSON.parse(event.message);
+    url = new URL(request.url);
+    if (url.protocol !== 'https:' || url.host !== request.host || url.username || url.password || url.search || url.hash) return null;
+  } catch {
+    return null;
+  }
+
+  const card = document.createElement('section');
+  card.className = 'msg-assistant-card browser-request';
+  const title = document.createElement('strong');
+  title.textContent = 'Action on website';
+  const host = document.createElement('span');
+  host.textContent = request.host;
+  const detail = document.createElement('p');
+  detail.textContent = 'Complete the website step, then return to continue. Your browser session stays on this device.';
+  const buttons = document.createElement('div');
+  buttons.className = 'browser-request-actions';
+  const open = document.createElement('a');
+  open.className = 'primary-btn';
+  open.href = url.href;
+  open.target = '_blank';
+  open.rel = 'noopener noreferrer';
+  open.textContent = 'Open website';
+  const done = document.createElement('button');
+  done.className = 'ghost-btn';
+  done.type = 'button';
+  done.textContent = 'Done · Continue';
+  const ready = ['PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED', 'BLOCKED_SETUP'].includes(taskStatus);
+  done.disabled = !ready;
+  done.addEventListener('click', async () => {
+    if (!ready || state.sendingPrompt || state.selectedTask !== task || state.selectedProject !== project) return;
+    state.sendingPrompt = true;
+    done.disabled = true;
+    renderPlanActions();
+    renderAttachments();
+    try {
+      const resumed = await api('POST', `/v1/tasks/${encodeURIComponent(task)}/browser/continue`, { request_seq: event.seq });
+      if (state.selectedProject === project && state.selectedTask === task) {
+        state.taskLoadRequest += 1;
+        state.activeTaskObj = resumed;
+        await loadProjectData();
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.sendingPrompt = false;
+      done.disabled = !ready;
+      renderPlanActions();
+      renderAttachments();
+    }
+  });
+  buttons.append(open, done);
+  card.append(title, host, detail, buttons);
+  return card;
+}
+
 function renderChat() {
   const feed = $('chatFeed');
   feed.textContent = '';
@@ -929,6 +993,8 @@ function renderChat() {
       renderMarkdownInto(body, text);
       card.append(head, body);
       feed.appendChild(card);
+    } else if (kind === 'browser.request') {
+      flushTrace();
     } else if (kind === 'thought' || kind === 'reasoning') {
       flushTrace();
       const det = document.createElement('details');
@@ -944,6 +1010,8 @@ function renderChat() {
     }
   }
   flushTrace();
+  const browserRequest = renderBrowserRequest(stName);
+  if (browserRequest) feed.appendChild(browserRequest);
   if (!isActive && state.selectedProject && ['COMPLETED', 'NEEDS_VERIFICATION', 'FAILED'].includes(stName)) {
     appendInlineModifiedFilesCard(feed).catch(() => {});
   }

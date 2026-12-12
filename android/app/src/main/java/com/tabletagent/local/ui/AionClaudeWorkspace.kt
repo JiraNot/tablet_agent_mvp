@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -39,6 +41,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.tabletagent.local.runtime.AllCliAuthStatus
 import com.tabletagent.local.runtime.GitHubRepoItem
 import android.app.Activity
+import android.graphics.Bitmap
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -69,13 +74,21 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import org.json.JSONObject
 
-data class AttachmentItem(
+private sealed interface AttachmentSource {
+    data class PickedFile(val uri: Uri) : AttachmentSource
+    data class PastedText(val text: String) : AttachmentSource
+}
+
+private data class AttachmentItem(
     val name: String,
-    val path: String,
-    val type: String, // "image", "video", "document", "workspace"
-    val sizeBytes: Long = 0,
-    val uriString: String? = null
+    val type: String,
+    val upload: AttachmentUpload,
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val source: AttachmentSource? = null,
+    val thumbnail: Bitmap? = null,
 )
+
+private class AttachmentReadError(message: String) : Exception(message)
 
 fun aionClaudeLightScheme(): ColorScheme = lightColorScheme(
     primary = Color(0xFF2563EB),
@@ -1073,61 +1086,99 @@ private fun getFileNameFromUri(context: Context, uri: Uri): String {
     return result ?: "attachment_${System.currentTimeMillis()}"
 }
 
+private fun readAttachment(context: Context, uri: Uri): ByteArray {
+    val stream = context.contentResolver.openInputStream(uri) ?: throw AttachmentReadError("Cannot open file")
+    return stream.use { input ->
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var count = input.read(buffer)
+        while (count != -1) {
+            if (output.size() + count > MAX_CHAT_IMAGE_BYTES) throw AttachmentReadError("File exceeds 25 MB")
+            output.write(buffer, 0, count)
+            count = input.read(buffer)
+        }
+        output.toByteArray()
+    }
+}
+
 @Composable
 private fun AttachmentChipsRow(
     attachments: List<AttachmentItem>,
+    imageInputSupported: Boolean?,
+    onRetry: (AttachmentItem) -> Unit,
     onRemove: (AttachmentItem) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
 ) {
     if (attachments.isEmpty()) return
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        attachments.forEach { item ->
-            val icon = when (item.type) {
-                "image" -> Icons.Default.Image
-                "video" -> Icons.Default.VideoLibrary
-                "document" -> Icons.Default.Description
-                else -> Icons.Default.FolderOpen
-            }
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+    Column(modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            attachments.forEach { item ->
+                val icon = when (item.type) {
+                    "image" -> Icons.Default.Image
+                    "video" -> Icons.Default.VideoLibrary
+                    "document" -> Icons.Default.Description
+                    else -> Icons.Default.FolderOpen
+                }
+                val error = item.upload as? AttachmentUpload.Failed
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
-                    Icon(
-                        icon,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        item.name,
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 140.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Icon(
-                        Icons.Default.Close,
-                        contentDescription = "Remove",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier
-                            .size(14.dp)
-                            .clickable { onRemove(item) }
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(start = 8.dp),
+                    ) {
+                        val thumbnail = item.thumbnail
+                        if (thumbnail != null) {
+                            Image(
+                                bitmap = thumbnail.asImageBitmap(), contentDescription = null,
+                                modifier = Modifier.size(34.dp).clip(RoundedCornerShape(6.dp)),
+                                contentScale = ContentScale.Crop,
+                            )
+                        } else {
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+                        }
+                        Column(Modifier.widthIn(max = 150.dp)) {
+                            Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                when (item.upload) {
+                                    AttachmentUpload.Uploading -> "Uploading…"
+                                    is AttachmentUpload.Ready -> if (item.source == null && item.type == "workspace") "Workspace file" else "Uploaded"
+                                    is AttachmentUpload.Failed -> item.upload.message
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (error != null) {
+                            IconButton(onClick = { onRetry(item) }) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Retry upload for ${item.name}")
+                            }
+                        }
+                        IconButton(onClick = { onRemove(item) }) {
+                            Icon(Icons.Default.Close, contentDescription = "Remove ${item.name}", modifier = Modifier.size(18.dp))
+                        }
+                    }
                 }
             }
+        }
+        if (attachments.any { it.type == "image" }) {
+            val message = when (imageInputSupported) {
+                null -> "This Bridge has not confirmed image input support. Update Bridge to send images to the agent."
+                false -> "This agent receives the image as a file reference. Select Codex for image input."
+                true -> null
+            }
+            if (message != null) Text(
+                message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
         }
     }
 }
@@ -1320,7 +1371,6 @@ fun AionClaudeAgentPane(
     events: List<JSONObject>,
     approvals: List<JSONObject>,
     canRun: Boolean,
-    onSend: () -> Unit,
     onCancel: () -> Unit,
     onApprove: (String) -> Unit,
     onDeny: (String) -> Unit,
@@ -1333,13 +1383,16 @@ fun AionClaudeAgentPane(
     onExportProject: () -> Unit = {},
     onViewMemory: () -> Unit = {},
     onUploadAttachment: (suspend (String, String) -> String?)? = null,
+    loadWorkspaceImage: suspend (String) -> ByteArray,
     onApplyCode: ((filename: String, code: String) -> Unit)? = null,
     liveStream: JSONObject? = null,
     onRetryLastPrompt: (() -> Unit)? = null,
     onOpenFileInWorkspace: ((String) -> Unit)? = null,
     onProceedPlan: (() -> Unit)? = null,
+    onBrowserContinue: (Long) -> Unit = {},
+    continuingBrowserRequest: Boolean = false,
     loadSkills: suspend (String) -> List<JSONObject>,
-    onSendPrompt: ((String) -> Unit)? = null
+    onSendPrompt: suspend (String) -> Boolean
 ) {
     val rawAgents = if (agents.isNotEmpty()) agents.map {
         Triple(it.optString("name"), it.optString("display_name"), it.optBoolean("available", true))
@@ -1383,7 +1436,13 @@ fun AionClaudeAgentPane(
         onPrompt(draft)
         composerFocus.requestFocus()
     }
-    var attachments by remember { mutableStateOf<List<AttachmentItem>>(emptyList()) }
+    var attachments by remember(selectedProject) { mutableStateOf<List<AttachmentItem>>(emptyList()) }
+    var sendingPrompt by remember(selectedProject) { mutableStateOf(false) }
+    val imageInputSupported = agents.firstOrNull { it.optString("name") == selectedAgent }
+        ?.opt("supports_image_input") as? Boolean
+    val readyPrompt = remember(prompt, attachments) {
+        attachmentPrompt(prompt, attachments.map { it.type to it.upload })
+    }
     var showQuickAttachDialog by remember { mutableStateOf(false) }
     var showWorkspaceFileDialog by remember { mutableStateOf(false) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
@@ -1392,34 +1451,57 @@ fun AionClaudeAgentPane(
     var applyCodeData by remember { mutableStateOf<Pair<String, String>?>(null) }
     val scope = rememberCoroutineScope()
 
-    val processAndUploadUri: (Uri, String) -> Unit = { uri, type ->
-        val name = getFileNameFromUri(context, uri)
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+    fun updateAttachment(id: String, update: (AttachmentItem) -> AttachmentItem) {
+        attachments = attachments.map { if (it.id == id) update(it) else it }
+    }
+
+    fun uploadAttachment(item: AttachmentItem) {
+        val source = item.source ?: return
+        updateAttachment(item.id) { it.copy(upload = AttachmentUpload.Uploading) }
+        scope.launch {
             try {
-                val stream = context.contentResolver.openInputStream(uri)
-                val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
-                if (bytes.size > 25 * 1024 * 1024) {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        Toast.makeText(context, "Attachment exceeds 25 MB limit", Toast.LENGTH_SHORT).show()
+                val bytes = withContext(Dispatchers.IO) {
+                    when (source) {
+                        is AttachmentSource.PastedText -> source.text.toByteArray(Charsets.UTF_8)
+                        is AttachmentSource.PickedFile -> readAttachment(context, source.uri)
+                    }.also {
+                        if (it.isEmpty()) throw AttachmentReadError("File is empty")
+                        if (it.size > MAX_CHAT_IMAGE_BYTES) throw AttachmentReadError("File exceeds 25 MB")
                     }
-                    return@launch
                 }
-                val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                val targetPath = if (onUploadAttachment != null) {
-                    onUploadAttachment(name, b64) ?: ".agents/attachments/$name"
-                } else {
-                    ".agents/attachments/$name"
+                if (item.type == "image" && item.thumbnail == null) {
+                    val thumbnail = withContext(Dispatchers.Default) {
+                        runCatching { decodeChatImage(bytes, maxSide = 128) }.getOrNull()
+                    }
+                    updateAttachment(item.id) { it.copy(thumbnail = thumbnail) }
                 }
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    attachments = attachments + AttachmentItem(name = name, path = targetPath, type = type, sizeBytes = bytes.size.toLong(), uriString = uri.toString())
-                    Toast.makeText(context, "Attached: $name", Toast.LENGTH_SHORT).show()
+                if (attachments.none { it.id == item.id }) return@launch
+                val base64 = withContext(Dispatchers.Default) {
+                    android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
                 }
+                val uploadName = "${item.id}-${item.name.takeLast(180)}"
+                val path = checkNotNull(onUploadAttachment?.invoke(uploadName, base64))
+                updateAttachment(item.id) { it.copy(upload = AttachmentUpload.Ready(path), source = null) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    Toast.makeText(context, "Upload failed: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
+                val message = (e as? AttachmentReadError)?.message ?: "Upload failed"
+                updateAttachment(item.id) { it.copy(upload = AttachmentUpload.Failed(message)) }
             }
         }
+    }
+
+    val processAndUploadUri: (Uri, String) -> Unit = { uri, type ->
+        val name = runCatching { getFileNameFromUri(context, uri) }.getOrDefault("Attachment")
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val item = AttachmentItem(
+            name = name,
+            type = if (mime?.startsWith("image/") == true) "image" else type,
+            upload = AttachmentUpload.Uploading,
+            source = AttachmentSource.PickedFile(uri),
+        )
+        attachments = attachments + item
+        uploadAttachment(item)
     }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
@@ -1461,56 +1543,31 @@ fun AionClaudeAgentPane(
 
     val uploadTextAsAttachment: (String) -> Unit = { rawText ->
         val ts = java.text.SimpleDateFormat("HHmmss", Locale.US).format(java.util.Date())
-        val filename = "pasted_$ts.txt"
-        val bytes = rawText.toByteArray(Charsets.UTF_8)
-        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                val targetPath = if (onUploadAttachment != null) {
-                    onUploadAttachment(filename, b64) ?: ".agents/attachments/$filename"
-                } else {
-                    ".agents/attachments/$filename"
-                }
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    attachments = attachments + AttachmentItem(
-                        name = filename,
-                        path = targetPath,
-                        type = "document",
-                        sizeBytes = bytes.size.toLong(),
-                        uriString = ""
-                    )
-                    Toast.makeText(context, "Long text converted to $filename", Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: Exception) {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    Toast.makeText(context, "Failed to attach text: ${e.message}", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
+        val item = AttachmentItem(
+            name = "pasted_$ts.txt",
+            type = "document",
+            upload = AttachmentUpload.Uploading,
+            source = AttachmentSource.PastedText(rawText),
+        )
+        attachments = attachments + item
+        uploadAttachment(item)
     }
 
     val doSendWithAttachments = {
-        var finalPrompt = prompt.trim()
-        if (attachments.isNotEmpty()) {
-            val linesList = attachments.map {
-                when (it.type) {
-                    "image" -> "[Attachment Image: ${it.name}]"
-                    "video" -> "[Attachment Video: ${it.name}]"
-                    "document" -> "[Attachment File: ${it.path}]"
-                    else -> "[Attachment File: ${it.path}]"
+        val finalPrompt = readyPrompt
+        if (!sendingPrompt && !finalPrompt.isNullOrBlank()) {
+            val submitted = attachments
+            sendingPrompt = true
+            scope.launch {
+                try {
+                    if (onSendPrompt(finalPrompt)) {
+                        val sentIds = submitted.mapTo(mutableSetOf()) { it.id }
+                        attachments = attachments.filterNot { it.id in sentIds }
+                    }
+                } finally {
+                    sendingPrompt = false
                 }
             }
-            val attStr = linesList.joinToString("\n")
-            if (!finalPrompt.contains("[Attachment")) {
-                finalPrompt = if (finalPrompt.isBlank()) attStr else "$finalPrompt\n\n$attStr"
-            }
-            attachments = emptyList()
-        }
-        if (onSendPrompt != null) {
-            onSendPrompt(finalPrompt)
-        } else {
-            onPrompt(finalPrompt)
-            onSend()
         }
     }
 
@@ -1547,7 +1604,7 @@ fun AionClaudeAgentPane(
                         listOf("package.json", "README.md", "src/App.tsx", "src/index.ts").forEach { quickFile ->
                             Surface(
                                 onClick = {
-                                    attachments = attachments + AttachmentItem(name = quickFile.substringAfterLast('/'), path = quickFile, type = "workspace")
+                                    attachments = attachments + AttachmentItem(name = quickFile.substringAfterLast('/'), type = "workspace", upload = AttachmentUpload.Ready(quickFile))
                                     showWorkspaceFileDialog = false
                                 },
                                 shape = RoundedCornerShape(8.dp),
@@ -1569,7 +1626,7 @@ fun AionClaudeAgentPane(
                 TextButton(onClick = {
                     val p = tempPath.trim()
                     if (p.isNotBlank()) {
-                        attachments = attachments + AttachmentItem(name = p.substringAfterLast('/'), path = p, type = "workspace")
+                        attachments = attachments + AttachmentItem(name = p.substringAfterLast('/'), type = "workspace", upload = AttachmentUpload.Ready(p))
                     }
                     showWorkspaceFileDialog = false
                 }) { Text("Confirm Attachment") }
@@ -2219,6 +2276,8 @@ fun AionClaudeAgentPane(
 
                         AttachmentChipsRow(
                             attachments = attachments,
+                            imageInputSupported = imageInputSupported,
+                            onRetry = ::uploadAttachment,
                             onRemove = { att -> attachments = attachments - att }
                         )
 
@@ -2458,7 +2517,7 @@ fun AionClaudeAgentPane(
                             Spacer(Modifier.width(6.dp))
 
                             // Circular Send Button
-                            val sendEnabled = canRun && (prompt.isNotBlank() || attachments.isNotEmpty()) && isSelectedVisible
+                            val sendEnabled = canRun && !sendingPrompt && !readyPrompt.isNullOrBlank() && isSelectedVisible
                             IconButton(
                                 onClick = { doSendWithAttachments() },
                                 enabled = sendEnabled,
@@ -2575,6 +2634,16 @@ fun AionClaudeAgentPane(
                     gitStatus = gitStatus
                 )
 
+                val browserEvent = events.lastOrNull { it.optString("kind") in setOf("browser.request", "user") }
+                if (browserEvent?.optString("kind") == "browser.request") {
+                    val canContinue = currentTaskStatus in setOf("PLANNED", "COMPLETED", "NEEDS_VERIFICATION", "FAILED", "BLOCKED_SETUP")
+                    BrowserRequestCard(
+                        browserEvent,
+                        enabled = canContinue && !continuingBrowserRequest && canRun,
+                        onContinue = onBrowserContinue,
+                    )
+                }
+
                 if (pendingApproval != null) {
                     Spacer(Modifier.height(6.dp))
                     Surface(
@@ -2657,7 +2726,7 @@ fun AionClaudeAgentPane(
                             shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
                             modifier = Modifier.widthIn(max = 520.dp)
                         ) {
-                            UserMessageContent(taskPrompt, taskMode, taskAgent)
+                            UserMessageContent(taskPrompt, taskMode, taskAgent, loadWorkspaceImage)
                         }
                         Spacer(Modifier.width(8.dp))
                         Surface(
@@ -2716,7 +2785,7 @@ fun AionClaudeAgentPane(
                                     modifier = Modifier
                                         .widthIn(max = 520.dp)
                                 ) {
-                                    UserMessageContent(turn.text, taskMode, taskAgent)
+                                    UserMessageContent(turn.text, taskMode, taskAgent, loadWorkspaceImage)
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Box(
@@ -2742,6 +2811,7 @@ fun AionClaudeAgentPane(
                                 agentInitial = agentInitial,
                                 agentTitle = agentTitle,
                                 isLatestAndRunning = isRunning && turn == groupedTurns.lastOrNull(),
+                                loadWorkspaceImage = loadWorkspaceImage,
                                 onApplyCode = { fname, code -> applyCodeData = Pair(fname, code) }
                             )
                         }
@@ -2816,6 +2886,7 @@ fun AionClaudeAgentPane(
                                 agentInitial = taskAgent.firstOrNull()?.uppercase() ?: "A",
                                 agentTitle = taskAgent.replaceFirstChar { it.uppercase() },
                                 isLatestAndRunning = false,
+                                loadWorkspaceImage = loadWorkspaceImage,
                                 onApplyCode = null
                             )
                         }
@@ -3001,6 +3072,8 @@ fun AionClaudeAgentPane(
                     if (attachments.isNotEmpty()) {
                         AttachmentChipsRow(
                             attachments = attachments,
+                            imageInputSupported = imageInputSupported,
+                            onRetry = ::uploadAttachment,
                             onRemove = { att -> attachments = attachments - att },
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
                         )
@@ -3249,7 +3322,7 @@ fun AionClaudeAgentPane(
                                 }
                                 Spacer(Modifier.width(4.dp))
 
-                                val sendEnabled = canRun && (prompt.isNotBlank() || attachments.isNotEmpty()) && isSelectedVisible
+                                val sendEnabled = canRun && !sendingPrompt && !readyPrompt.isNullOrBlank() && isSelectedVisible
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
@@ -3610,19 +3683,21 @@ private fun MessageContextMenu(
     content: @Composable () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
-    WorkspaceContextMenu(modifier = modifier, menu = { dismiss ->
+    WorkspaceContextMenu(modifier = modifier, touchMenu = false, menu = { dismiss ->
         DropdownMenuItem(text = { Text("Copy message") }, enabled = text.isNotBlank(), onClick = {
             clipboard.setText(AnnotatedString(text))
             dismiss()
         })
-    }) { content() }
+    }) { SelectionContainer { content() } }
 }
 
 @Composable
-private fun UserMessageContent(text: String, mode: String, agent: String) {
+private fun UserMessageContent(
+    text: String, mode: String, agent: String, loadWorkspaceImage: suspend (String) -> ByteArray,
+) {
     MessageContextMenu(text) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onPrimary)
+            ChatMediaText(text, MaterialTheme.colorScheme.onPrimary, MaterialTheme.colorScheme.onPrimary, loadWorkspaceImage)
             Spacer(Modifier.height(4.dp))
             Text(
                 "${mode.uppercase()} · $agent",
@@ -3640,6 +3715,7 @@ private fun StreamingAssistantMessageCard(
     agentInitial: String,
     agentTitle: String,
     isLatestAndRunning: Boolean,
+    loadWorkspaceImage: suspend (String) -> ByteArray,
     onApplyCode: ((filename: String, code: String) -> Unit)? = null
 ) {
     val fullText = turn.text
@@ -3659,7 +3735,9 @@ private fun StreamingAssistantMessageCard(
     }
     val displayText = if (revealedLength >= fullText.length) fullText else fullText.substring(0, revealedLength) + " ▍"
     val isLongText = fullText.length > 520 || turn.lineCount > 10
-    var expandedText by rememberSaveable(turn.seq) { mutableStateOf(false) }
+    var expandedText by rememberSaveable(turn.seq) {
+        mutableStateOf(splitChatMedia(fullText).any { it is ChatContent.Image })
+    }
 
     Column(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3746,17 +3824,13 @@ private fun StreamingAssistantMessageCard(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                } else if (!isLongText || expandedText) {
-                    MarkdownAssistantContent(
-                        markdown = displayText,
-                        onApplyCode = onApplyCode
-                    )
                 } else {
-                    Text(
-                        displayText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis
+                    val collapsed = isLongText && !expandedText
+                    val markdown = if (collapsed) displayText.lineSequence().take(8).joinToString("\n").take(900) else displayText
+                    MarkdownAssistantContent(
+                        markdown = markdown,
+                        onApplyCode = if (collapsed) null else onApplyCode,
+                        loadWorkspaceImage = loadWorkspaceImage,
                     )
                 }
                 if (isLongText && !isLatestAndRunning) {

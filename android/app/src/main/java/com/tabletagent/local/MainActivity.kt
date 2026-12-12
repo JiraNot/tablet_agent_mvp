@@ -180,6 +180,7 @@ fun TabletAgentApp() {
     var isLaunchingTemplate by remember { mutableStateOf(false) }
     val isInternetConnected by NetworkMonitor.isOnline.collectAsState()
     var previousCloudAgent by rememberSaveable { mutableStateOf("codex") }
+    val deviceDiagnostics = remember(api) { DeviceDiagnosticsState() }
     var settingsSection by rememberSaveable { mutableIntStateOf(0) }
     var gitReviewInitialTab by remember { mutableIntStateOf(0) }
     var gitRevision by remember { mutableIntStateOf(0) }
@@ -433,14 +434,15 @@ fun TabletAgentApp() {
         }
     }
 
-    val uploadAttachmentHandler: suspend (String, String) -> String? = { fname, b64 ->
-        try {
-            val res = api.uploadAttachment(selectedProject, fname, b64)
-            res.optString("path", ".agents/attachments/$fname")
-        } catch (e: Exception) {
-            notify(e)
-            null
+    val imageProject = selectedProject
+    val uploadAttachmentHandler: suspend (String, String) -> String? = remember(api, imageProject) {
+        { fname, base64 ->
+            api.uploadAttachment(imageProject, fname, base64).optString("path").takeIf(String::isNotBlank)
         }
+    }
+
+    val loadWorkspaceImage: suspend (String) -> ByteArray = remember(api, imageProject) {
+        { path -> api.readWorkspaceImage(imageProject, path, 25L * 1024L * 1024L) }
     }
 
     val applyCodeHandler: (String, String) -> Unit = { path, code ->
@@ -471,27 +473,59 @@ fun TabletAgentApp() {
         }
     }
 
-    val sendPromptHandler: (String) -> Unit = { textToSend ->
+    val sendPromptHandler: suspend (String) -> Boolean = send@{ textToSend ->
         val cleanText = textToSend.trim()
-        if (cleanText.isNotBlank() && online && activeToken.isNotBlank() && selectedProject.isNotBlank()) {
+        val project = selectedProject
+        if (cleanText.isBlank() || !online || activeToken.isBlank() || project.isBlank()) return@send false
+
+        val originalDraft = prompt
+        val originalConversation = selectedTask
+        val taskMode = mode
+        val taskId = try {
+            api.startTask(
+                project, cleanText, taskMode, selectedAgent,
+                if (selectedModel == "default") "" else selectedModel,
+                if (isNewChatMode) "" else originalConversation,
+            ).getString("id")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            notify(e)
+            return@send false
+        }
+
+        if (selectedProject == project && selectedTask == originalConversation) {
+            selectedTask = taskId
+            isNewChatMode = false
+            if (prompt == originalDraft) prompt = ""
+            error = ""
+        }
+        runCatching { AgentForegroundService.start(context, taskId, project, taskMode.uppercase(), cleanText) }
+            .onFailure { notify(it) }
+        scope.launch {
+            runCatching { api.tasks(project).objects() }.onSuccess { refreshed ->
+                if (selectedProject == project) tasks = refreshed
+            }.onFailure { notify(it) }
+        }
+        true
+    }
+
+    var continuingBrowserRequest by remember { mutableStateOf(false) }
+    val onBrowserContinue: (Long) -> Unit = { seq ->
+        if (online && selectedTask.isNotBlank() && !continuingBrowserRequest) {
+            val taskId = selectedTask
+            val project = selectedProject
+            continuingBrowserRequest = true
             scope.launch {
                 try {
-                    val continueTid = if (isNewChatMode) "" else selectedTask
-                    val t = api.startTask(
-                        selectedProject,
-                        cleanText,
-                        mode,
-                        selectedAgent,
-                        if (selectedModel == "default") "" else selectedModel,
-                        continueTid
-                    )
-                    val taskId = t.getString("id")
-                    selectedTask = taskId
-                    isNewChatMode = false
-                    AgentForegroundService.start(context, taskId, selectedProject, mode.uppercase(), cleanText)
-                    prompt = ""; error = ""
-                    tasks = api.tasks(selectedProject).objects()
-                } catch (e: Exception) { notify(e) }
+                    val task = api.continueBrowserRequest(taskId, seq)
+                    AgentForegroundService.start(context, taskId, project, task.optString("mode").uppercase(), "Continue after browser step")
+                    if (selectedProject == project) tasks = api.tasks(project).objects()
+                } catch (e: Exception) {
+                    notify(e)
+                } finally {
+                    continuingBrowserRequest = false
+                }
             }
         }
     }
@@ -586,7 +620,10 @@ fun TabletAgentApp() {
                     if (availableAgents.isEmpty() || pollTick % 10 == 0) {
                         runCatching {
                             val arr = api.agents()
-                            if (availableAgents.size != arr.length()) availableAgents = arr.objects()
+                            val refreshed = arr.objects()
+                            if (availableAgents.map { it.toString() } != refreshed.map { it.toString() }) {
+                                availableAgents = refreshed
+                            }
                         }
                     }
                     if (projects.isEmpty() || pollTick % 6 == 0) {
@@ -979,20 +1016,6 @@ fun TabletAgentApp() {
                                 events = events, approvals = approvals,
                                 liveStream = liveStream,
                                 canRun = online && activeToken.isNotBlank() && selectedProject.isNotBlank(),
-                                onSend = {
-                                    scope.launch {
-                                        try {
-                                            val continueTid = if (isNewChatMode) "" else selectedTask
-                                            val t = api.startTask(selectedProject, prompt, mode, selectedAgent, if (selectedModel == "default") "" else selectedModel, continueTid)
-                                            val taskId = t.getString("id")
-                                            selectedTask = taskId
-                                            isNewChatMode = false
-                                            AgentForegroundService.start(context, taskId, selectedProject, mode.uppercase(), prompt)
-                                            prompt = ""; error = ""
-                                            tasks = api.tasks(selectedProject).objects()
-                                        } catch (e: Exception) { notify(e) }
-                                    }
-                                },
                                 onCancel = {
                                     scope.launch {
                                         runCatching {
@@ -1027,10 +1050,13 @@ fun TabletAgentApp() {
                                 onExportProject = doExportProject,
                                 onViewMemory = doViewMemory,
                                 onUploadAttachment = uploadAttachmentHandler,
+                                loadWorkspaceImage = loadWorkspaceImage,
                                 onApplyCode = applyCodeHandler,
                                 onRetryLastPrompt = retryLastPromptHandler,
                                 onOpenFileInWorkspace = openFileInWorkspaceHandler,
                                 onProceedPlan = proceedPlanHandler,
+                                onBrowserContinue = onBrowserContinue,
+                                continuingBrowserRequest = continuingBrowserRequest,
                                 loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
                                 onSendPrompt = sendPromptHandler
                             )
@@ -1072,20 +1098,6 @@ fun TabletAgentApp() {
                                             events = events, approvals = approvals,
                                             liveStream = liveStream,
                                             canRun = online && activeToken.isNotBlank() && selectedProject.isNotBlank(),
-                                            onSend = {
-                                                scope.launch {
-                                                    try {
-                                                        val continueTid = if (isNewChatMode) "" else selectedTask
-                                                        val t = api.startTask(selectedProject, prompt, mode, selectedAgent, if (selectedModel == "default") "" else selectedModel, continueTid)
-                                                        val taskId = t.getString("id")
-                                                        selectedTask = taskId
-                                                        isNewChatMode = false
-                                                        AgentForegroundService.start(context, taskId, selectedProject, mode.uppercase(), prompt)
-                                                        prompt = ""; error = ""
-                                                        tasks = api.tasks(selectedProject).objects()
-                                                    } catch (e: Exception) { notify(e) }
-                                                }
-                                            },
                                             onCancel = {
                                                 scope.launch {
                                                     runCatching {
@@ -1120,10 +1132,13 @@ fun TabletAgentApp() {
                                             onExportProject = doExportProject,
                                             onViewMemory = doViewMemory,
                                             onUploadAttachment = uploadAttachmentHandler,
+                                            loadWorkspaceImage = loadWorkspaceImage,
                                             onApplyCode = applyCodeHandler,
                                             onRetryLastPrompt = retryLastPromptHandler,
                                             onOpenFileInWorkspace = openFileInWorkspaceHandler,
                                             onProceedPlan = proceedPlanHandler,
+                                            onBrowserContinue = onBrowserContinue,
+                                            continuingBrowserRequest = continuingBrowserRequest,
                                             loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
                                             onSendPrompt = sendPromptHandler
                                         )
@@ -1217,6 +1232,8 @@ fun TabletAgentApp() {
                                     .onFailure { notify(it) } } })
                             4 -> SettingsScreen(
                     section = settingsSection,
+                    deviceDiagnostics = deviceDiagnostics,
+                    diagnosticTask = selectedTask,
                     onSelectSection = { settingsSection = it },
                     latestApk = detectedApks.firstOrNull(),
                     onInstallApk = launchInstallApk,
@@ -3070,6 +3087,8 @@ private fun FilesScreen(
 @Composable
 private fun SettingsScreen(
     section: Int,
+    deviceDiagnostics: DeviceDiagnosticsState,
+    diagnosticTask: String,
     onSelectSection: (Int) -> Unit,
     latestApk: JSONObject?,
     onInstallApk: (String) -> Unit,
@@ -3170,9 +3189,17 @@ private fun SettingsScreen(
                 Text("Dev Ops")
             }
         }
+        if (section != 6) {
+            OutlinedButton(onClick = { onSelectSection(6) }) {
+                Icon(Icons.Default.PhoneAndroid, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Check this device")
+            }
+        }
         HorizontalDivider()
 
         when (section) {
+            6 -> DeviceDiagnosticsPanel(deviceDiagnostics, api, diagnosticTask, remoteConfig.remoteUrl)
             5 -> DevOpsPanel(api, online, latestApk, downloadingApk, onInstallApk)
             0 -> {
                 Surface(

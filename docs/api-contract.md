@@ -18,7 +18,10 @@
 | GET | `/v1/tasks/{uuid}/events?after=N` | next 120 ordered events + `{has_more, gap_detected, min_seq}` |
 | GET | `/v1/tasks/{uuid}/approvals` | pending and resolved tool approvals |
 | POST | `/v1/tasks/{uuid}/approvals/{id}` | `{decision:"allow|deny"}`, resolve approval |
+| POST | `/v1/tasks/{uuid}/browser/continue` | `{request_seq:int}`, acknowledge a browser request as the user and submit a follow-up to the same conversation |
 | POST | `/v1/tasks/{uuid}/cancel` | stop process, terminal task state |
+| GET | `/v1/diagnostics/device` | latest submitted Android client report, or `{"report":null}` |
+| POST | `/v1/diagnostics/device` | replace the latest Android client report after the user opts to send it |
 | GET | `/v1/settings` | runtime opt-in flags (`{codex_proot_sandbox_bypass, codex_use_app_server}`) |
 | PUT | `/v1/settings` | update runtime opt-in flags (`{codex_proot_sandbox_bypass?:bool, codex_use_app_server?:bool}`) |
 | GET | `/v1/settings/secrets` | masked server-side secret status (`{keys:{KEY:{configured,hint}}, github_user, github_email, coolify_url}`, never returns raw secrets) |
@@ -68,6 +71,10 @@ Build verification detects package scripts and Python tests. Projects with `brid
   - **Constraints:** Up to 25 MB decoded binary payload (36 MB base64). Path traversal blocked.
   - **Destination:** `.agents/attachments/<filename>`
   - **Response:** `{"ok": true, "path": ".agents/attachments/<filename>", "size": <bytes>}`
+
+The authenticated `GET /v1/agents` response includes `supports_image_input` per agent. Codex reports `true`. Other adapters report `false`. A missing field means the Bridge has not advertised this capability. This describes Bridge routing support for the adapter, independently of model or CLI availability.
+
+Codex chat accepts `[Attachment Image: .agents/attachments/<filename>]` from Android and the existing `[Attached: .agents/attachments/<filename>]` from the browser for JPEG, PNG, GIF and WebP. Legacy Android image markers may supply just the uploaded filename. Only uploaded image files in the current project's attachment folder are accepted as image inputs. Codex receives the images on the current turn in both execution modes. Missing or invalid image attachments fail the turn with an error. Image inputs are limited to 25 MiB total per turn.
 
 ### 2. Interactive Linux PTY Terminal
 - **`POST /v1/projects/{name}/terminal/start`**: Spawns `/bin/sh` or `/bin/bash` with genuine Linux PTY (`pty.openpty()`, `termios`). Payload: `{"cols": 100, "rows": 30}`.
@@ -126,3 +133,13 @@ Build verification detects package scripts and Python tests. Projects with `brid
 - `GET /v1/projects` and the create response include `repositories` (an array of folder names) for these projects. Files, attachments, tasks and chat history still use the project name. File paths to repositories are relative to the project, for example `frontend/src/index.js`.
 - Use `/v1/projects/{project}/repos/{folder}/git/...`, `/terminal/...`, and `/preview/...` for repository tools. Their requests and responses follow the existing tool contracts. Git file paths are relative to that repository. Calling a tool on the project root without naming a repository returns `400`. Remote preview URLs use `/preview/{project}~{folder}/` with existing preview authentication.
 - Agent tasks run from the project root under the configured agent permissions, with one writing task at a time. A build records verification results by changed repository. Failed verifiers return `FAILED` with the repository and exit status for a follow-up. If any changed repository lacks a supported verifier, a build with no verifier failures returns `NEEDS_VERIFICATION`. Worktrees for the whole project are unavailable because each clone has its own Git root.
+
+### Browser requests in conversations
+
+An assistant message ending in `BROWSER_REQUEST: https://example.com/login` can emit a `browser.request` event. Its message is JSON containing `url` and `host`. This feature accepts HTTPS domains and plain paths without query parameters, fragments, or user information. The client displays the destination and opens it only when asked by the user. The Bridge does not visit the page.
+
+Once the turn finishes, an explicit user confirmation can resume the same conversation with the existing agent and mode. The follow-up records that the user reported completing the step. It carries no browser session data. Requests from earlier turns and repeated confirmations return `409`. Closing the browser makes no change to the task and does not approve any pending tool action.
+
+### Android client diagnostics
+
+`POST /v1/diagnostics/device` accepts exactly `version_name`, `version_code`, `android_api` and `checks`. The check keys are `bridge`, `authenticated_api`, `task_events`, `browser_return`, `split_typing` and `apk_install`, each with `pass`, `fail` or `not_tested`. The last three checks are explicitly marked by the user. The Bridge adds a `report_id` and `received_at` and keeps only the latest report. The payload has no project details, task output, URLs, free-form notes, or device identifiers. Both routes require bearer authorization.
