@@ -110,6 +110,24 @@ class MultiRepositoryTests(unittest.TestCase):
         self.request(base + '/repos/api/preview/start', 'POST', {})
         self.assertEqual(self.request('/preview/shop~api/'), b'api')
 
+    def test_tracking_status_is_scoped_to_each_repository(self):
+        self.start_server()
+        self.existing_checkouts()
+        self.core.group_projects('shop', list(self.folders))
+        frontend = self.core.workspaces / 'shop' / 'frontend'
+        remote = self.root / 'frontend-remote.git'
+        self.git(frontend, 'init', '--bare', str(remote))
+        self.git(frontend, 'remote', 'add', 'origin', str(remote))
+        self.git(frontend, 'push', '-u', 'origin', 'HEAD')
+        self.git(frontend, 'commit', '--allow-empty', '-qm', 'Ahead only in frontend')
+
+        statuses = [
+            json.loads(self.request(f'/v1/projects/shop/repos/{name}/git/status'))
+            for name in ('frontend', 'api')
+        ]
+        self.assertEqual([status['ahead'] for status in statuses], [1, None])
+        self.assertEqual([status['can_push_to_upstream'] for status in statuses], [True, False])
+
     def test_group_rejects_busy_invalid_and_unauthenticated_requests(self):
         self.start_server()
         self.existing_checkouts()

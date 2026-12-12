@@ -180,6 +180,26 @@ fun TabletAgentApp() {
     var isLaunchingTemplate by remember { mutableStateOf(false) }
     val isInternetConnected by NetworkMonitor.isOnline.collectAsState()
     var previousCloudAgent by rememberSaveable { mutableStateOf("codex") }
+    var settingsSection by rememberSaveable { mutableIntStateOf(0) }
+    var gitReviewInitialTab by remember { mutableIntStateOf(0) }
+    var gitRevision by remember { mutableIntStateOf(0) }
+    var commitStatus by remember(api, toolProject, online, selectedTask) { mutableStateOf<JSONObject?>(null) }
+    val taskStatusForGit = tasks.firstOrNull { it.optString("id") == selectedTask }?.optString("status")
+    LaunchedEffect(api, toolProject, online, selectedTask, taskStatusForGit, gitRevision) {
+        commitStatus = null
+        if (online && toolProject.isNotBlank() && taskStatusForGit == "COMPLETED") {
+            while (isActive) {
+                commitStatus = try {
+                    api.gitStatus(toolProject)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                delay(5_000)
+            }
+        }
+    }
     var gitReviewDialog by remember { mutableStateOf(false) }
     var showCoolifyDialog by remember { mutableStateOf(false) }
     var showSkillsDialog by remember { mutableStateOf(false) }
@@ -833,7 +853,7 @@ fun TabletAgentApp() {
                         },
                         darkTheme = darkTheme,
                         onToggleTheme = { darkTheme = !darkTheme },
-                        onOpenSettings = { tab = 4 }
+                        onOpenSettings = { settingsSection = 0; tab = 4 }
                     )
                 }
                 Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -851,7 +871,8 @@ fun TabletAgentApp() {
                             tab = nextView
                             if (nextView == 2) sidebarOpen = false
                         },
-                        onOpenGit = { gitReviewDialog = true },
+                        onOpenGit = { gitReviewInitialTab = 0; gitReviewDialog = true },
+                        onOpenDevOps = { settingsSection = 5; tab = 4 },
                         onOpenCoolify = { showCoolifyDialog = true },
                         onOpenSkills = { showSkillsDialog = true },
                         onOpenMcp = { showMcpDialog = true },
@@ -941,7 +962,7 @@ fun TabletAgentApp() {
                                     }
                                 },
                                 cloningProject = cloningProject,
-                                onOpenSettings = { tab = 4 },
+                                onOpenSettings = { settingsSection = 0; tab = 4 },
                                 tasks = tasks, selectedTask = selectedTask,
                                 isNewChatMode = isNewChatMode,
                                 onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
@@ -987,7 +1008,9 @@ fun TabletAgentApp() {
                                         }.onFailure { notify(it) }
                                     }
                                 },
-                                onCommitClick = { gitReviewDialog = true },
+                                gitStatus = commitStatus,
+                                onCommitClick = { gitReviewInitialTab = 0; gitReviewDialog = true },
+                                onPushClick = { gitReviewInitialTab = 1; gitReviewDialog = true },
                                 apks = detectedApks,
                                 downloadingApk = downloadingApk,
                                 onInstallApk = launchInstallApk,
@@ -1032,7 +1055,7 @@ fun TabletAgentApp() {
                                                 }
                                             },
                                             cloningProject = cloningProject,
-                                            onOpenSettings = { tab = 4 },
+                                            onOpenSettings = { settingsSection = 0; tab = 4 },
                                             tasks = tasks, selectedTask = selectedTask,
                                             isNewChatMode = isNewChatMode,
                                             onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
@@ -1078,7 +1101,9 @@ fun TabletAgentApp() {
                                                     }.onFailure { notify(it) }
                                                 }
                                             },
-                                            onCommitClick = { gitReviewDialog = true },
+                                            gitStatus = commitStatus,
+                                            onCommitClick = { gitReviewInitialTab = 0; gitReviewDialog = true },
+                                            onPushClick = { gitReviewInitialTab = 1; gitReviewDialog = true },
                                             apks = detectedApks,
                                             downloadingApk = downloadingApk,
                                             onInstallApk = launchInstallApk,
@@ -1181,6 +1206,11 @@ fun TabletAgentApp() {
                                     .onSuccess { error = "Saved $fileName" }
                                     .onFailure { notify(it) } } })
                             4 -> SettingsScreen(
+                    section = settingsSection,
+                    onSelectSection = { settingsSection = it },
+                    latestApk = detectedApks.firstOrNull(),
+                    onInstallApk = launchInstallApk,
+                    downloadingApk = downloadingApk,
                     tokenEntry = tokenEntry,
                     onToken = { tokenEntry = it },
                     onSave = {
@@ -1757,7 +1787,9 @@ fun TabletAgentApp() {
             GitReviewDialog(
                 project = toolProject,
                 api = api,
-                onDismiss = { gitReviewDialog = false },
+                onDismiss = { gitReviewDialog = false; gitRevision += 1 },
+                initialTab = gitReviewInitialTab,
+                onStatusChanged = { gitRevision += 1 },
                 onCommitted = { error = "Changes committed locally" },
                 notify = notify,
                 onAutoFixPrompt = { fixPrompt ->
@@ -3027,6 +3059,11 @@ private fun FilesScreen(
 
 @Composable
 private fun SettingsScreen(
+    section: Int,
+    onSelectSection: (Int) -> Unit,
+    latestApk: JSONObject?,
+    onInstallApk: (String) -> Unit,
+    downloadingApk: Boolean,
     tokenEntry: String,
     onToken: (String) -> Unit,
     onSave: () -> Unit,
@@ -3053,7 +3090,6 @@ private fun SettingsScreen(
     notify: (Throwable) -> Unit = {}
 ) {
     val context = LocalContext.current
-    var section by rememberSaveable { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     var instructionContent by remember { mutableStateOf("") }
     var instructionFile by remember { mutableStateOf("AGENTS.md") }
@@ -3079,7 +3115,8 @@ private fun SettingsScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val settingsScroll = key(section) { rememberScrollState() }
+    Column(Modifier.fillMaxSize().verticalScroll(settingsScroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -3103,7 +3140,7 @@ private fun SettingsScreen(
                 ).forEach { (label, icon, idx) ->
                     FilterChip(
                         selected = section == idx,
-                        onClick = { section = idx },
+                        onClick = { onSelectSection(idx) },
                         label = { Text(label, style = MaterialTheme.typography.labelSmall) },
                         leadingIcon = { Icon(icon, null, Modifier.size(14.dp)) },
                         modifier = Modifier.height(30.dp)
@@ -3112,9 +3149,17 @@ private fun SettingsScreen(
             }
         }
 
+        if (section != 5) {
+            OutlinedButton(onClick = { onSelectSection(5) }) {
+                Icon(Icons.Default.Bolt, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Dev Ops")
+            }
+        }
         HorizontalDivider()
 
         when (section) {
+            5 -> DevOpsPanel(api, online, latestApk?.optString("path").orEmpty(), downloadingApk, onInstallApk)
             0 -> {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
@@ -3562,137 +3607,6 @@ private fun SettingsScreen(
                         }
                     }
 
-                    // Server Ops & Self-Deploy Card
-                    if (api != null) {
-                        var opsData by remember { mutableStateOf<JSONObject?>(null) }
-                        var opsBusy by remember { mutableStateOf(false) }
-                        var opsMsg by remember { mutableStateOf("") }
-                        LaunchedEffect(online, section) {
-                            if (online && section == 1) {
-                                runCatching { api.serverOps() }.onSuccess { opsData = it }
-                            }
-                        }
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.Bolt, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("Server Ops & Self-Deploy", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                }
-                                if (opsData != null) {
-                                    val repoDir = opsData?.optString("repo_dir", "") ?: ""
-                                    val branch = opsData?.optString("branch", "") ?: ""
-                                    val sha = opsData?.optString("head", "") ?: ""
-                                    val svc = opsData?.optString("service_state", "") ?: ""
-                                    val clisObj = opsData?.optJSONObject("clis")
-                                    val cliSummary = if (clisObj != null) {
-                                        listOf("codex", "claude", "agy", "cline", "router")
-                                            .joinToString(" · ") { k -> "$k ${if (clisObj.optBoolean(k)) "✓" else "✗"}" }
-                                    } else ""
-                                    val adbArr = opsData?.optJSONArray("adb_devices")
-                                    val adbSummary = if (adbArr != null && adbArr.length() > 0) {
-                                        (0 until adbArr.length()).joinToString(", ") { i ->
-                                            val d = adbArr.getJSONObject(i)
-                                            val lbl = d.optString("model").ifBlank { d.optString("serial") }
-                                            "$lbl (${d.optString("state")})"
-                                        }
-                                    } else if (opsData?.optBoolean("adb_available") == true) "0 devices" else "adb not found"
-                                    Text(
-                                        "Repo: $repoDir ($branch @ $sha) · Service: $svc",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    if (cliSummary.isNotBlank()) {
-                                        Text(
-                                            "CLIs: $cliSummary",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Text(
-                                        "ADB Devices: $adbSummary",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Button(
-                                        enabled = !opsBusy && online,
-                                        onClick = {
-                                            opsBusy = true
-                                            opsMsg = "Pulling updates..."
-                                            scope.launch {
-                                                runCatching { api.serverOpsPull() }
-                                                    .onSuccess { res ->
-                                                        opsMsg = res.optString("output", "Pulled")
-                                                        runCatching { api.serverOps() }.onSuccess { opsData = it }
-                                                    }
-                                                    .onFailure { opsMsg = it.message ?: "Pull failed" }
-                                                opsBusy = false
-                                            }
-                                        }
-                                    ) { Text("Git Pull") }
-                                    FilledTonalButton(
-                                        enabled = !opsBusy && online,
-                                        onClick = {
-                                            opsBusy = true
-                                            opsMsg = "Restarting bridge service..."
-                                            scope.launch {
-                                                runCatching { api.serverOpsRestart() }
-                                                    .onSuccess { opsMsg = "Restart scheduled (reconnect in ~3s)" }
-                                                    .onFailure { opsMsg = it.message ?: "Restart failed" }
-                                                opsBusy = false
-                                            }
-                                        }
-                                    ) { Text("Restart Bridge") }
-                                    OutlinedButton(
-                                        enabled = !opsBusy && online,
-                                        onClick = {
-                                            opsBusy = true
-                                            opsMsg = "Starting JDK 17 + Android SDK setup..."
-                                            scope.launch {
-                                                runCatching { api.serverOpsInstallToolchain() }
-                                                    .onSuccess { opsMsg = "Toolchain setup started on server" }
-                                                    .onFailure { opsMsg = it.message ?: "Setup failed" }
-                                                opsBusy = false
-                                            }
-                                        }
-                                    ) { Text("Install JDK+SDK") }
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    listOf("codex", "claude", "agy", "cline", "router").forEach { cliId ->
-                                        OutlinedButton(
-                                            enabled = !opsBusy && online,
-                                            onClick = {
-                                                opsBusy = true
-                                                opsMsg = "Installing $cliId CLI..."
-                                                scope.launch {
-                                                    runCatching { api.serverOpsInstallCli(cliId) }
-                                                        .onSuccess { opsMsg = "Install job started for $cliId" }
-                                                        .onFailure { opsMsg = it.message ?: "Install failed" }
-                                                    opsBusy = false
-                                                }
-                                            }
-                                        ) { Text("+ $cliId") }
-                                    }
-                                }
-                                if (opsMsg.isNotBlank()) {
-                                    Text(opsMsg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
-                        }
-                    }
-
                     if (agents.isNotEmpty()) {
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -3880,11 +3794,13 @@ fun GitReviewDialog(
     onDismiss: () -> Unit,
     onCommitted: () -> Unit,
     notify: (Throwable) -> Unit,
-    onAutoFixPrompt: ((String) -> Unit)? = null
+    onAutoFixPrompt: ((String) -> Unit)? = null,
+    initialTab: Int = 0,
+    onStatusChanged: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val dialogCtx = LocalContext.current
-    var selectedTab by remember { mutableStateOf(0) } // 0: Changes, 1: Branches & Sync, 2: History, 3: Worktrees
+    var selectedTab by remember { mutableStateOf(initialTab) } // 0: Changes, 1: Branches & Sync, 2: History, 3: Worktrees
     var loading by remember { mutableStateOf(true) }
     var statusObj by remember { mutableStateOf<JSONObject?>(null) }
     var diffText by remember { mutableStateOf("") }
@@ -4636,6 +4552,7 @@ fun GitReviewDialog(
                                     gitBanner = true to if (sha.isNotBlank()) "✅ Committed ($sha): ${commitMessage.trim()}" else "✅ Committed changes successfully!"
                                     commitMessage = ""
                                     refresh()
+                                    onStatusChanged()
                                     onCommitted()
                                 } catch (e: Exception) {
                                     HapticFeedbackHelper.vibrateError(dialogCtx)
@@ -4886,6 +4803,7 @@ fun GitReviewDialog(
                                     val ghEmail = SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB_EMAIL)
                                     val res = api.gitCreateAndPush(project, newRepoName, isPrivateRepo, newRepoDesc, ghToken, ghUser, ghEmail)
                                     showPushDialog = false
+                                    onStatusChanged()
                                     refresh()
                                     HapticFeedbackHelper.vibrateSuccess(ctx)
                                     val urlMsg = res.optString("html_url", res.optString("repo_name"))
@@ -4894,6 +4812,7 @@ fun GitReviewDialog(
                                 } else {
                                     val res = api.gitPush(project, "origin", currentBranch, token = ghToken)
                                     showPushDialog = false
+                                    onStatusChanged()
                                     refresh()
                                     HapticFeedbackHelper.vibrateSuccess(ctx)
                                     val br = res.optString("branch", currentBranch)

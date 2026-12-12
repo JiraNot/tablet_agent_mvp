@@ -675,6 +675,7 @@ fun ClaudeCodeTopBar(
     workspaceView: Int,
     onSelectWorkspaceView: (Int) -> Unit,
     onOpenGit: () -> Unit,
+    onOpenDevOps: () -> Unit = {},
     onOpenCoolify: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
     onOpenMcp: () -> Unit = {},
@@ -833,6 +834,11 @@ fun ClaudeCodeTopBar(
                                     }
                                 )
                             }
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Default.Bolt, null, Modifier.size(16.dp)) },
+                                text = { Text("Dev Ops") },
+                                onClick = { viewMenuExpanded = false; onOpenDevOps() }
+                            )
                         }
                     }
 
@@ -1310,6 +1316,8 @@ fun AionClaudeAgentPane(
     onApprove: (String) -> Unit,
     onDeny: (String) -> Unit,
     onCommitClick: () -> Unit,
+    onPushClick: () -> Unit = {},
+    gitStatus: JSONObject? = null,
     apks: List<JSONObject> = emptyList(),
     downloadingApk: Boolean = false,
     onInstallApk: (String) -> Unit = {},
@@ -2552,7 +2560,9 @@ fun AionClaudeAgentPane(
             Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
                 PhaseStepperBar(
                     state = currentTaskStatus,
-                    onCommitClick = onCommitClick
+                    onCommitClick = onCommitClick,
+                    onPushClick = onPushClick,
+                    gitStatus = gitStatus
                 )
 
                 if (pendingApproval != null) {

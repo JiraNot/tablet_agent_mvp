@@ -3389,6 +3389,7 @@ class LocalCore:
                                          cwd=base, capture_output=True, text=True, timeout=5)
             conflicted_files = [f.strip() for f in unmerged_res.stdout.splitlines() if f.strip()] if unmerged_res.returncode == 0 else []
 
+            tracking = self._git_tracking_status(git_cmd, base, branch)
             return {
                 'is_git': True,
                 'branch': branch,
@@ -3396,10 +3397,38 @@ class LocalCore:
                 'clean': len(files) == 0,
                 'uncommitted_count': len(files),
                 'has_conflicts': len(conflicted_files) > 0,
-                'conflicted_files': conflicted_files
+                'conflicted_files': conflicted_files,
+                **tracking,
             }
         except Exception as e:
             return {'is_git': False, 'branch': '', 'files': [], 'clean': True, 'error': str(e), 'has_conflicts': False, 'conflicted_files': []}
+
+    @staticmethod
+    def _git_tracking_status(git_cmd: str, base: Path, branch: str) -> dict[str, Any]:
+        status = {'upstream': None, 'ahead': None, 'behind': None, 'can_push_to_upstream': False}
+        if branch == 'HEAD':
+            return status
+        try:
+            refs = subprocess.run(
+                [git_cmd, 'for-each-ref', '--format=%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)',
+                 f'refs/heads/{branch}'],
+                cwd=base, capture_output=True, text=True, timeout=5,
+            )
+            upstream, remote, remote_ref = refs.stdout.strip().split('\0')
+            if refs.returncode != 0 or not upstream:
+                return status
+            status['upstream'] = upstream
+            counts = subprocess.run(
+                [git_cmd, 'rev-list', '--left-right', '--count', 'HEAD...@{upstream}'],
+                cwd=base, capture_output=True, text=True, timeout=5,
+            )
+            if counts.returncode == 0:
+                ahead, behind = map(int, counts.stdout.split())
+                status.update(ahead=ahead, behind=behind,
+                              can_push_to_upstream=remote == 'origin' and remote_ref == f'refs/heads/{branch}')
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return status
 
     def git_diff(self, project: str) -> dict[str, Any]:
         base = self._project(project)

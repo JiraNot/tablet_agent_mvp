@@ -48,6 +48,35 @@ class GitTests(unittest.TestCase):
         self.assertTrue(diff_res['has_changes'])
         self.assertIn('Modified content', diff_res['diff'])
 
+    def test_git_status_tracks_dirty_ahead_and_pushed_states(self):
+        def git(*args):
+            return subprocess.run(['git', *args], cwd=self.proj_path, capture_output=True, check=True, text=True).stdout.strip()
+
+        self.assertIsNone(self.core.git_status('testgit')['upstream'])
+        self.assertIsNone(self.core.git_status('testgit')['ahead'])
+        remote = self.root / 'remote.git'
+        git('init', '--bare', str(remote))
+        git('remote', 'add', 'origin', str(remote))
+        git('push', '-u', 'origin', 'HEAD')
+        (self.proj_path / 'work.txt').write_text('updated')
+        dirty = self.core.git_status('testgit')
+        self.assertFalse(dirty['clean'])
+        self.assertEqual((dirty['ahead'], dirty['behind']), (0, 0))
+
+        git('add', 'work.txt')
+        git('commit', '-m', 'Work')
+        ahead = self.core.git_status('testgit')
+        self.assertTrue(ahead['clean'])
+        self.assertEqual((ahead['ahead'], ahead['behind']), (1, 0))
+        self.assertTrue(ahead['can_push_to_upstream'])
+
+        git('push', 'origin', 'HEAD')
+        current = self.core.git_status('testgit')
+        self.assertTrue(current['clean'])
+        self.assertEqual((current['ahead'], current['behind']), (0, 0))
+        git('checkout', '--detach', 'HEAD')
+        self.assertIsNone(self.core.git_status('testgit')['upstream'])
+
     def test_git_commit_flow(self):
         # Empty commit message should fail
         with self.assertRaises(BridgeError):

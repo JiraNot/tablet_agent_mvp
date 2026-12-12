@@ -15,6 +15,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
 
 enum class PhaseStep(val id: Int, val title: String, val icon: ImageVector) {
     PLAN(1, "Plan", Icons.Default.Description),
@@ -28,7 +29,9 @@ enum class PhaseStep(val id: Int, val title: String, val icon: ImageVector) {
 fun PhaseStepperBar(
     state: String,
     modifier: Modifier = Modifier,
-    onCommitClick: () -> Unit = {}
+    onCommitClick: () -> Unit = {},
+    onPushClick: () -> Unit = {},
+    gitStatus: JSONObject? = null
 ) {
     val normalizedState = state.uppercase().trim()
     if (normalizedState.isBlank()) return
@@ -41,7 +44,7 @@ fun PhaseStepperBar(
         "VERIFYING" -> Triple(3, "Step 3/5 · Verifying build & tests", Icons.Default.Verified)
         "REPAIRING" -> Triple(4, "Step 4/5 · Auto-repairing errors", Icons.Default.Build)
         "PLANNED" -> Triple(5, "Plan Ready · Review steps below", Icons.Default.CheckCircle)
-        "COMPLETED" -> Triple(5, "Verified · Ready to Commit", Icons.Default.CheckCircle)
+        "COMPLETED" -> Triple(5, "Verified", Icons.Default.CheckCircle)
         "NEEDS_VERIFICATION" -> Triple(3, "Done · Manual verification needed", Icons.Default.Info)
         "FAILED" -> Triple(3, "Task Failed · Inspect error below", Icons.Default.Error)
         "CANCELLED" -> Triple(0, "Cancelled by user", Icons.Default.Cancel)
@@ -49,6 +52,7 @@ fun PhaseStepperBar(
         else -> Triple(1, normalizedState, Icons.Default.Info)
     }
 
+    val git = if (normalizedState == "COMPLETED") verifiedGitStatus(gitStatus) else null
     val isSuccess = normalizedState in listOf("COMPLETED", "PLANNED")
     val isError = normalizedState in listOf("FAILED", "CANCELLED", "INTERRUPTED", "BLOCKED_SETUP")
     val isRunning = normalizedState in listOf("QUEUED", "PLANNING", "WAITING_APPROVAL", "EXECUTING", "VERIFYING", "REPAIRING")
@@ -94,14 +98,17 @@ fun PhaseStepperBar(
 
             Spacer(Modifier.width(8.dp))
 
-            Text(
-                phaseLabel,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f),
-                maxLines = 1
-            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    phaseLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                git?.let {
+                    Text(it.label, style = MaterialTheme.typography.labelSmall)
+                }
+            }
 
             // 5 mini progress pills showing workflow position without text overflow
             Row(
@@ -128,10 +135,10 @@ fun PhaseStepperBar(
 
             Spacer(Modifier.width(4.dp))
 
-            // If COMPLETED, provide a direct clickable "Commit" action chip right on the bar
-            if (normalizedState == "COMPLETED") {
+            val action = git?.action
+            if (action != null) {
                 Surface(
-                    onClick = onCommitClick,
+                    onClick = if (action == GitAction.COMMIT) onCommitClick else onPushClick,
                     color = MaterialTheme.colorScheme.tertiary,
                     shape = RoundedCornerShape(6.dp)
                 ) {
@@ -140,14 +147,14 @@ fun PhaseStepperBar(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Icon(
-                            Icons.Default.Commit,
-                            contentDescription = "Commit",
+                            if (action == GitAction.COMMIT) Icons.Default.Commit else Icons.Default.Upload,
+                            contentDescription = null,
                             tint = MaterialTheme.colorScheme.onTertiary,
                             modifier = Modifier.size(12.dp)
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            "Commit",
+                            action.label,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onTertiary
@@ -169,5 +176,28 @@ fun PhaseStepperBar(
                 }
             }
         }
+    }
+}
+
+private enum class GitAction(val label: String) { COMMIT("Commit"), PUSH("Push") }
+
+private data class VerifiedGitStatus(val label: String, val action: GitAction? = null)
+
+private fun verifiedGitStatus(status: JSONObject?): VerifiedGitStatus {
+    if (status == null || !status.optBoolean("is_git") || !status.has("clean")) {
+        return VerifiedGitStatus("Git status unavailable")
+    }
+    if (status.optBoolean("has_conflicts")) return VerifiedGitStatus("Resolve Git conflicts")
+    if (!status.optBoolean("clean")) return VerifiedGitStatus("Uncommitted changes", GitAction.COMMIT)
+    if (!status.has("upstream")) return VerifiedGitStatus("Upstream status unavailable")
+    if (status.isNull("upstream")) return VerifiedGitStatus("No upstream branch")
+    val ahead = status.optInt("ahead", -1)
+    val behind = status.optInt("behind", -1)
+    return when {
+        ahead < 0 || behind < 0 -> VerifiedGitStatus("Upstream status unavailable")
+        ahead > 0 && behind > 0 -> VerifiedGitStatus("Ahead $ahead · Behind $behind")
+        behind > 0 -> VerifiedGitStatus("Behind upstream by $behind")
+        ahead > 0 -> VerifiedGitStatus("$ahead commit(s) to push", GitAction.PUSH.takeIf { status.optBoolean("can_push_to_upstream") })
+        else -> VerifiedGitStatus("Up to date with tracking branch")
     }
 }
