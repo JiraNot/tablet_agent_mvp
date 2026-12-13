@@ -1622,3 +1622,12 @@ dialog.wide-dialog {
 .run-service fieldset label { display: inline-flex; margin-right: 12px; gap: 4px; }
 #sharedPreviewFrame:not([hidden]) { display: block; inline-size: 100%; max-block-size: 60dvh; object-fit: contain; cursor: crosshair; }
 #sharedPreviewFrame { aspect-ratio: 3 / 2; }
+
+#dlgProjectPreviewLink {
+  inline-size: min(1100px, calc(100% - 20px));
+  max-inline-size: none;
+  padding: 0;
+}
+.preview-link-panel { display: flex; flex-direction: column; block-size: min(88dvh, 850px); }
+.preview-link-panel h1 { margin: 0; font-size: 1rem; }
+#previewLinkFrame { flex: 1; min-block-size: 0; inline-size: 100%; border: 0; background: var(--surface); }

@@ -351,15 +351,16 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         runCatching {
             val ops = api.serverOps()
             val clis = ops.optJSONObject("clis") ?: JSONObject()
-            val codexReady = clis.optBoolean("codex", false) || availableAgents.any { it.optString("name") == "codex" && it.optBoolean("available") }
-            val agyReady = clis.optBoolean("agy", false) || availableAgents.any { it.optString("name") in listOf("agy", "antigravity") && it.optBoolean("available") }
-            val claudeReady = clis.optBoolean("claude", false) || availableAgents.any { it.optString("name") == "claude" && it.optBoolean("available") }
-            val gitVer = ops.optString("git_version", "").ifBlank { "git" }
+            val details = ops.optJSONObject("cli_details")
+            fun installed(name: String): String? = if (clis.optBoolean(name)) {
+                details?.optJSONObject(name)?.optString("version").orEmpty()
+                    .ifBlank { "Installed on server · version unavailable" }
+            } else null
             cliVersions = CliVersions(
-                git = gitVer,
-                codex = if (codexReady) "Installed on server" else null,
-                agy = if (agyReady) "Installed on server" else null,
-                claude = if (claudeReady) "Installed on server" else null
+                git = ops.optString("git_version").ifBlank { "Git" },
+                codex = installed("codex"),
+                agy = installed("agy"),
+                claude = installed("claude"),
             )
         }
     }
@@ -547,6 +548,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                 if (selectedModel == "default") "" else selectedModel,
                 if (isNewChatMode) "" else originalConversation,
                 queueIfBusy = !checkCoolify && originalConversation.isNotBlank(),
+                previewRepository = repoFolder,
             )
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -619,6 +621,16 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     var showRunProfiles by rememberSaveable { mutableStateOf(false) }
     var sharedPreviewSequence by rememberSaveable { mutableLongStateOf(0) }
     var sharedPreviewTask by rememberSaveable { mutableStateOf("") }
+    val previewLinkTask by rememberUpdatedState(selectedTask)
+    var previewLinkUrl by remember(selectedTask) { mutableStateOf("") }
+    val openPreviewLink: (Long) -> Unit = { sequence ->
+        val task = selectedTask
+        scope.launch {
+            runCatching { api.openPreviewLink(task, sequence) }
+                .onSuccess { if (previewLinkTask == task) previewLinkUrl = it }
+                .onFailure { if (previewLinkTask == task) notify(it) }
+        }
+    }
     val onSharedPreview: (Long) -> Unit = { seq ->
         sharedPreviewTask = selectedTask
         sharedPreviewSequence = seq
@@ -1248,6 +1260,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 onProceedPlan = proceedPlanHandler,
                                 onBrowserContinue = onBrowserContinue,
                                 onSharedPreview = onSharedPreview,
+                                onPreviewLink = openPreviewLink,
                                 continuingBrowserRequest = continuingBrowserRequest,
                                 onAnswerQuestion = onAnswerQuestion,
                                 answeringQuestion = answeringQuestion,
@@ -1323,6 +1336,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                             onProceedPlan = proceedPlanHandler,
                                             onBrowserContinue = onBrowserContinue,
                                             onSharedPreview = onSharedPreview,
+                                            onPreviewLink = openPreviewLink,
                                             continuingBrowserRequest = continuingBrowserRequest,
                                             onAnswerQuestion = onAnswerQuestion,
                                             answeringQuestion = answeringQuestion,
@@ -1553,6 +1567,20 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             showRunProfiles = false
             tab = 2
         })
+    }
+    if (previewLinkUrl.isNotBlank()) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = { previewLinkUrl = "" },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(Modifier.fillMaxWidth(0.98f).fillMaxHeight(0.96f), shape = MaterialTheme.shapes.large) {
+                Column {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Project Preview", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = { previewLinkUrl = "" }) { Text("Back to chat") }
+                    }
+                    key(previewLinkUrl) { LocalPreview(previewLinkUrl, Modifier.fillMaxWidth().weight(1f)) }
+                }
+            }
+        }
     }
     if (sharedPreviewSequence > 0 && sharedPreviewTask == selectedTask) {
         SharedPreviewDialog(api, sharedPreviewTask, sharedPreviewSequence, onClose = { sharedPreviewSequence = 0 })

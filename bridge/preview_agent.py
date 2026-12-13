@@ -9,7 +9,7 @@ import socket
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=('open', 'frame', 'tap', 'text', 'key', 'scroll'))
+    parser.add_argument('action', choices=('start', 'open', 'frame', 'tap', 'text', 'key', 'scroll'))
     parser.add_argument('args', nargs='*')
     parser.add_argument('--out', type=Path)
     options = parser.parse_args()
@@ -17,6 +17,8 @@ def main():
     action = options.action
     request = {'action': action, 'event': {'kind': 'frame' if action == 'open' else action}}
     try:
+        if action == 'start':
+            request['repository'], = args
         if action == 'open':
             request['repository'], request['path'] = args
         if action == 'tap':
@@ -26,7 +28,7 @@ def main():
             request['event'][action] = ' '.join(args)
         if action == 'scroll':
             request['event'].update(x=0.5, y=0.5, dy=int(args[0]))
-        if options.out and (options.out.suffix.lower() not in {'.jpg', '.jpeg'}
+        if options.out and (action == 'start' or options.out.suffix.lower() not in {'.jpg', '.jpeg'}
                             or not options.out.resolve().is_relative_to(Path.cwd())):
             parser.error('Use a workspace-relative .jpg or .jpeg output path')
         endpoint = os.environ['TABLET_PREVIEW_SOCKET']
@@ -39,7 +41,9 @@ def main():
                 reply = json.loads(stream.readline(2 * 1024 * 1024))
         if reply.get('error'):
             parser.exit(1, reply['error'] + '\n')
-        if options.out:
+        if action == 'start':
+            print('Managed project preview: ' + reply['status'])
+        elif options.out:
             options.out.parent.mkdir(parents=True, exist_ok=True)
             # Use exclusive creation so an existing file or symlink cannot be overwritten.
             with options.out.open('xb') as target:

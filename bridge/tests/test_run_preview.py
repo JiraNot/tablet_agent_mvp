@@ -76,6 +76,23 @@ class RunPreviewTests(unittest.TestCase):
                 self.assertEqual(result['services']['frontend'], 'blocked' if fail else 'ready')
                 self.assertEqual(frontend_calls, [] if fail else ['frontend'])
 
+    def test_agent_starts_project_repo_before_any_preview_is_running(self):
+        manager = self.core.preview_handoffs
+        with self.core._db() as db:
+            db.execute("INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) "
+                       "VALUES('fixture','demo','Preview','codex','build','EXECUTING',0,0)")
+        manager.grants['fixture'] = 'test-grant'
+        data = {'action': 'start', 'task': 'fixture', 'grant': 'test-grant', 'repository': 'frontend'}
+        self.core.start_preview = Mock(return_value={'status': 'running'})
+        self.assertEqual(manager._agent_command(data), {'status': 'running'})
+        self.core.start_preview.assert_called_once_with('demo~frontend')
+        with self.assertRaises(BridgeError):
+            manager._agent_command(data | {'repository': 'other'})
+        with self.core._db() as db:
+            db.execute("UPDATE tasks SET mode='plan' WHERE id='fixture'")
+        with self.assertRaisesRegex(BridgeError, 'Build turn'):
+            manager._agent_command(data)
+
     def test_same_tab_stays_in_user_control_until_return(self):
         self.core.preview = Mock(return_value={'status': 'running', 'url': 'http://127.0.0.1:3000'})
         manager = self.core.preview_handoffs

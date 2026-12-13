@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import errno
 import json
+import ipaddress
 import os
 import re
 import secrets
@@ -28,6 +29,8 @@ from pathlib import Path
 from contextlib import ExitStack, contextmanager
 from typing import Any
 from urllib.parse import urlparse
+
+import dev_tools
 
 ALLOWED_MODES = {'plan', 'build'}
 COOLIFY_REPORT_PROMPTS = {
@@ -256,11 +259,9 @@ class BaseAgentAdapter:
         return 'plan-only' if mode == 'plan' else 'workspace-write'
 
     def _resolve_binary(self, project_path: Path | None = None) -> list[str]:
-        if shutil.which(self.binary):
-            return [self.binary]
-        user_bin = Path.home() / '.local' / 'bin' / self.binary
-        if user_bin.is_file() and os.access(user_bin, os.X_OK):
-            return [str(user_bin)]
+        binary = dev_tools.executable(self.binary)
+        if binary:
+            return [binary]
         proot_deb_bin = Path('/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/.local/bin') / self.binary
         if proot_deb_bin.is_file() and shutil.which('proot-distro'):
             prefix = ['proot-distro', 'login', 'debian']
@@ -270,10 +271,7 @@ class BaseAgentAdapter:
         return [self.binary]
 
     def is_available(self) -> bool:
-        if shutil.which(self.binary):
-            return True
-        user_bin = Path.home() / '.local' / 'bin' / self.binary
-        if user_bin.is_file() and os.access(user_bin, os.X_OK):
+        if dev_tools.executable(self.binary):
             return True
         proot_deb_bin = Path('/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs/root/.local/bin') / self.binary
         if proot_deb_bin.is_file() and shutil.which('proot-distro'):
@@ -577,6 +575,7 @@ class LocalCore:
         self.toolchain_lock = threading.Lock()
         self.toolchain_job: dict[str, Any] = {'running': False, 'ok': None, 'logs': []}
         self.cli_job_lock = threading.Lock()
+        self.cli_inventory_cache = {}
         self.cli_job: dict[str, Any] = {'running': False, 'ok': None, 'logs': []}
         self.coolify_context_cache: dict[str, str] = {}
         self._coolify_runtime_url: str = ''
@@ -694,6 +693,8 @@ class LocalCore:
                 updated_at REAL NOT NULL
             );
             ''')
+            if not any(column['name'] == 'preview_repository' for column in db.execute('PRAGMA table_info(chat_queue)')):
+                db.execute("ALTER TABLE chat_queue ADD COLUMN preview_repository TEXT NOT NULL DEFAULT ''")
             if not any(column['name'] == 'archived_at' for column in db.execute('PRAGMA table_info(tasks)')):
                 db.execute('ALTER TABLE tasks ADD COLUMN archived_at REAL')
 
@@ -967,12 +968,13 @@ class LocalCore:
     def server_auth_status(self) -> dict[str, Any]:
         codex_ok = (Path.home() / '.codex' / 'auth.json').is_file() or bool(os.environ.get('OPENAI_API_KEY'))
         claude_ok = (Path.home() / '.claude' / '.credentials.json').is_file() or bool(os.environ.get('ANTHROPIC_API_KEY'))
-        agy_ok = (Path.home() / '.gemini' / 'oauth_creds.json').is_file() or bool(os.environ.get('GEMINI_API_KEY'))
+        agy_ok = bool(os.environ.get('GEMINI_API_KEY'))
         gh_ok = bool(os.environ.get('GITHUB_TOKEN', '').strip())
         return {
             'codex': {'signed_in': codex_ok, 'detail': 'auth.json or OPENAI_API_KEY' if codex_ok else 'Run codex login in Terminal or set OPENAI_API_KEY'},
             'claude': {'signed_in': claude_ok, 'detail': 'credentials or ANTHROPIC_API_KEY' if claude_ok else 'Run claude in Terminal or set ANTHROPIC_API_KEY'},
-            'agy': {'signed_in': agy_ok, 'detail': 'oauth_creds or GEMINI_API_KEY' if agy_ok else 'Set GEMINI_API_KEY or run agy login'},
+            'agy': {'signed_in': agy_ok, 'label': 'API key configured' if agy_ok else 'Sign-in unverified',
+                    'detail': 'Gemini API key configured' if agy_ok else 'Open agy to check its account.'},
             'github': {'signed_in': gh_ok, 'detail': os.environ.get('GITHUB_USER', '') or ('GITHUB_TOKEN set' if gh_ok else 'Set GITHUB_TOKEN in Agents & Git')},
         }
 
@@ -1593,14 +1595,20 @@ class LocalCore:
         request = None
         question = None
         handoff = None
+        preview_link = None
         handoff_seq = None
         if kind == 'message':
-            if msg.rstrip().rsplit('\n', 1)[-1].startswith('PREVIEW_HANDOFF: '):
+            directive = msg.rstrip().rsplit('\n', 1)[-1]
+            if directive.startswith(('PREVIEW_HANDOFF: ', 'PREVIEW_LINK: ')):
                 try:
-                    handoff = self.preview_handoffs.offer(task, msg)
+                    offer = self.preview_handoffs.offer(task, msg)
+                    if directive.startswith('PREVIEW_HANDOFF: '):
+                        handoff = offer
+                    else:
+                        preview_link = offer
                 except BridgeError:
                     pass
-            msg = re.sub(r'(?m)^PREVIEW_HANDOFF:[^\n]*(?:\n|$)', '', msg).rstrip()
+            msg = re.sub(r'(?m)^PREVIEW_(?:HANDOFF|LINK):[^\n]*(?:\n|$)', '', msg).rstrip()
             _, request = self._browser_request_details(msg)
             msg, question = self._question_details(msg)
             msg, _ = self._browser_request_details(msg)
@@ -1615,6 +1623,9 @@ class LocalCore:
                     'INSERT INTO events(task_id,timestamp,kind,message) SELECT id,?,?,? FROM tasks WHERE id=?',
                     (time.time(), 'user.question' if question else 'browser.request', json.dumps(question or request), task),
                 )
+            if preview_link:
+                db.execute("INSERT INTO events(task_id,timestamp,kind,message) VALUES(?,?,?,?)",
+                           (task, time.time(), 'preview.link', json.dumps(preview_link)))
             if handoff:
                 row = db.execute(
                     "INSERT INTO events(task_id,timestamp,kind,message) VALUES(?,?,?,?)",
@@ -1622,7 +1633,7 @@ class LocalCore:
                 )
                 handoff_seq = row.lastrowid
             db.execute(
-                "DELETE FROM events WHERE task_id=? AND kind NOT IN ('user','message','thought','error','coolify_report','thread','browser.request','user.question','question.cancelled','preview.handoff','preview.dismissed') "
+                "DELETE FROM events WHERE task_id=? AND kind NOT IN ('user','message','thought','error','coolify_report','thread','browser.request','user.question','question.cancelled','preview.handoff','preview.dismissed','preview.link') "
                 "AND seq NOT IN (SELECT seq FROM events WHERE task_id=? ORDER BY seq DESC LIMIT ?)",
                 (task, task, MAX_EVENTS_PER_TASK)
             )
@@ -1632,6 +1643,17 @@ class LocalCore:
                 self.preview_handoffs.prepare(task, handoff_seq, handoff)
             except (BridgeError, OSError, subprocess.SubprocessError):
                 self.append(task, 'error', 'Shared Preview could not open. Check the running repo and Bridge browser setup.')
+
+    def preview_link_target(self, task_id, sequence):
+        with self._db() as db:
+            row = db.execute(
+                "SELECT t.project, e.message FROM tasks t JOIN events e ON e.task_id=t.id "
+                "WHERE t.id=? AND e.seq=? AND e.kind='preview.link'", (task_id, sequence),
+            ).fetchone()
+        if row is None:
+            raise BridgeError('Preview card not found in this conversation', 404)
+        link = json.loads(row['message'])
+        return self.repository_scope(row['project'], link['repository'] or None), link['path']
 
     @staticmethod
     def _question_details(text: str) -> tuple[str, dict[str, Any] | None]:
@@ -1832,7 +1854,8 @@ class LocalCore:
                     continue
                 try:
                     self.start_task(project, item['prompt'], item['mode'], item['agent'], item['model'], task_id,
-                                    interaction_resume=item['agent'] == item['current_agent'], queued_message_id=item['id'])
+                                    interaction_resume=item['agent'] == item['current_agent'], queued_message_id=item['id'],
+                                    **({'preview_repository': item['preview_repository']} if item['preview_repository'] else {}))
                     self.chat_queue_ready.discard(task_id)
                 except BridgeError as err:
                     if err.status != 409:
@@ -1855,8 +1878,24 @@ class LocalCore:
     def events(self, task_id: str, after_seq: int = 0) -> list[dict[str, Any]]:
         return self.events_page(task_id, after_seq)['events']
 
+    def _cli_detail(self, command, available=True):
+        if not command or not available:
+            return {'available': False, 'path': '', 'version': ''}
+        key = tuple(command)
+        cache = self.cli_inventory_cache.get(key)
+        if cache and time.monotonic() - cache[0] < 15:
+            detected = cache[1]
+        else:
+            detected = dev_tools.version(command)
+            self.cli_inventory_cache[key] = (time.monotonic(), detected)
+        return {'available': True, 'path': command[-1], 'version': detected}
+
+    def _agent_cli(self, adapter):
+        return self._cli_detail(adapter._resolve_binary(), adapter.is_available())
+
     def available_agents(self) -> list[dict[str, Any]]:
-        return [a.capabilities().to_dict(available=a.is_available()) for a in self.adapters.values()]
+        return [adapter.capabilities().to_dict(available=info['available']) | info
+                for adapter in self.adapters.values() for info in [self._agent_cli(adapter)]]
 
     @staticmethod
     def is_destructive_command(target: str) -> bool:
@@ -2094,33 +2133,27 @@ class LocalCore:
                 target=self._worker,
                 args=(next_tid, next_task.get('model', ''), next_task.get('turn_prompt')),
                 daemon=True,
+                kwargs={'preview_repository': next_task['preview_repository']} if next_task.get('preview_repository') else {},
                 name=f'task-{next_tid[:8]}'
             ).start()
 
     def _find_adb_binary(self) -> str:
-        found = shutil.which('adb')
-        if found:
-            return found
-        exe = 'adb.exe' if os.name == 'nt' else 'adb'
-        for base in [
-            os.environ.get('ANDROID_HOME', '').strip(),
-            os.environ.get('ANDROID_SDK_ROOT', '').strip(),
-            str(Path.home() / 'Android' / 'Sdk'),
-            str(Path.home() / 'AppData' / 'Local' / 'Android' / 'Sdk'),
-        ]:
+        for base in (dev_tools.sdk_path(), *dev_tools.sdk_candidates()):
             if base:
-                cand = Path(base) / 'platform-tools' / exe
-                if cand.is_file():
-                    return str(cand)
-        return ''
+                adb = base / 'platform-tools' / 'adb'
+                if adb.is_file() and os.access(adb, os.X_OK):
+                    return str(adb)
+        return dev_tools.executable('adb')
 
-    def server_ops_adb_devices(self) -> dict[str, Any]:
+    def server_ops_adb_devices(self, discover=False) -> dict[str, Any]:
         adb = self._find_adb_binary()
         if not adb:
             return {'adb_available': False, 'adb_path': '', 'devices': []}
         devices: list[dict[str, str]] = []
         try:
             res = subprocess.run([adb, 'devices', '-l'], capture_output=True, text=True, timeout=6)
+            if res.returncode:
+                return {'adb_available': True, 'adb_path': adb, 'devices': [], 'error': 'ADB could not list devices'}
             for raw in (res.stdout or '').splitlines():
                 line = raw.strip()
                 if not line or line.startswith('List of devices') or line.startswith('*'):
@@ -2138,7 +2171,44 @@ class LocalCore:
                 devices.append(meta)
         except Exception as e:
             return {'adb_available': True, 'adb_path': adb, 'devices': [], 'error': str(e)}
-        return {'adb_available': True, 'adb_path': adb, 'devices': devices}
+        result = {'adb_available': True, 'adb_path': adb,
+                  'adb_version': self._cli_detail([adb])['version'], 'devices': devices}
+        if discover:
+            try:
+                scan = subprocess.run([adb, 'mdns', 'services'], capture_output=True, text=True, timeout=4)
+                if scan.returncode == 0:
+                    result['discovered'] = sorted(set(re.findall(
+                        r'_adb-tls-connect\._tcp\.?\s+(\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})',
+                        scan.stdout)))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return result
+
+    def server_ops_adb_pair(self, target, code):
+        if not isinstance(target, str) or not isinstance(code, str) or not re.fullmatch(r'[0-9]{6}', code):
+            raise BridgeError('Enter the six-digit pairing code from Wireless debugging')
+        host, separator, port = target.strip().partition(':')
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ipaddress.AddressValueError:
+            raise BridgeError('Pairing requires a private IPv4 address and port') from None
+        if (not separator or not re.fullmatch(r'[0-9]{1,5}', port) or not 1 <= int(port) <= 65535
+                or not any(address in ipaddress.IPv4Network(network)
+                           for network in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))):
+            raise BridgeError('Pairing requires a private IPv4 address and port')
+        adb = self._find_adb_binary()
+        if not adb:
+            raise BridgeError('ADB is unavailable on the Bridge', 503)
+        try:
+            result = subprocess.run([adb, 'pair', f'{address}:{int(port)}'], input=code + '\n',
+                                    capture_output=True, text=True, timeout=12)
+        except (OSError, subprocess.SubprocessError):
+            raise BridgeError('ADB could not pair. Keep the pairing dialog open and check Wi-Fi and port.', 502) from None
+        # ADB output and exceptions can contain sensitive input. Return only fixed messages.
+        if result.returncode or 'Successfully paired' not in result.stdout:
+            raise BridgeError('Pairing failed. Check the current pairing code, IP and pairing port.', 409)
+        return {'ok': True, 'message': 'Paired. Connect using the port shown on the main Wireless debugging screen.'}
+
 
     def server_ops_adb_connect(self, target: str) -> dict[str, Any]:
         adb = self._find_adb_binary()
@@ -2171,22 +2241,6 @@ class LocalCore:
             raise BridgeError(f'ADB install failed: {out}', 500)
         return {'ok': True, 'output': out, 'apk_path': apk_path, 'serial': s}
 
-    def _find_agy_binary(self) -> str:
-        found = shutil.which('agy')
-        if found:
-            return found
-        candidates = [
-            Path.home() / '.local' / 'bin' / 'agy',
-            Path.home() / '.npm-global' / 'bin' / 'agy',
-            Path('/usr/local/bin/agy'),
-        ]
-        if Path('/mnt/c/Users').is_dir():
-            candidates.extend(Path('/mnt/c/Users').glob('*/AppData/Local/Programs/Antigravity/bin/agy'))
-        for c in candidates:
-            if c.is_file():
-                return str(c)
-        return ''
-
     def server_ops_status(self) -> dict[str, Any]:
         repo_dir = Path(__file__).resolve().parent.parent
         git_cmd = shutil.which('git') or 'git'
@@ -2204,43 +2258,20 @@ class LocalCore:
                 service_state = (r.stdout or r.stderr or 'inactive').strip()
             except Exception:
                 pass
-        java_ver = ''
-        java_bin = shutil.which('java') or (str(Path.home() / 'Android' / 'jdk-17' / 'bin' / 'java') if (Path.home() / 'Android' / 'jdk-17' / 'bin' / 'java').is_file() else '')
-        if java_bin:
-            try:
-                jr = subprocess.run([java_bin, '-version'], capture_output=True, text=True, timeout=5)
-                java_ver = ((jr.stderr or '') + (jr.stdout or '')).strip().splitlines()[0]
-            except Exception:
-                pass
-        sdk_candidates = [
-            os.environ.get('ANDROID_HOME', '').strip(),
-            os.environ.get('ANDROID_SDK_ROOT', '').strip(),
-            str(Path.home() / 'Android' / 'Sdk'),
-        ]
-        sdk_dir = next((p for p in sdk_candidates if p and Path(p).is_dir()), '')
-        has_platform_35 = bool(sdk_dir and (Path(sdk_dir) / 'platforms' / 'android-35').is_dir())
+        java, java_ver = dev_tools.java17()
+        sdk = dev_tools.sdk_path()
+        has_platform_35 = bool(sdk and (sdk / 'platforms/android-35/android.jar').is_file())
         with self.toolchain_lock:
             job = dict(self.toolchain_job)
             job['logs'] = list(self.toolchain_job.get('logs', []))
         with self.cli_job_lock:
             cjob = dict(self.cli_job)
             cjob['logs'] = list(self.cli_job.get('logs', []))
-        npm_bin = Path.home() / '.npm-global' / 'bin'
-        def _find_cli(cmd_name: str) -> str:
-            if cmd_name == 'agy':
-                return self._find_agy_binary()
-            found = shutil.which(cmd_name)
-            if found:
-                return found
-            cand = npm_bin / cmd_name
-            return str(cand) if cand.is_file() else ''
-        clis = {
-            'codex': bool(_find_cli('codex')),
-            'agy': bool(_find_cli('agy')),
-            'claude': bool(_find_cli('claude')),
-            'cline': bool(_find_cli('cline')),
-            'router': bool(_find_cli('ccr')),
-        }
+        details = {key: self._agent_cli(self.adapters[agent]) for key, agent in
+                   (('codex', 'codex'), ('agy', 'antigravity'), ('claude', 'claude')) if agent in self.adapters}
+        for key, binary in (('cline', 'cline'), ('router', 'ccr')):
+            path = dev_tools.executable(binary)
+            details[key] = self._cli_detail([path] if path else [])
         git_ver = ''
         try:
             git_ver = subprocess.run([git_cmd, '--version'], capture_output=True, text=True, timeout=4).stdout.strip()
@@ -2253,14 +2284,20 @@ class LocalCore:
             'head': head,
             'service_state': service_state,
             'java_version': java_ver,
+            'java_path': str(java or ''),
             'git_version': git_ver,
-            'android_sdk': sdk_dir,
+            'android_sdk': str(sdk or ''),
+            'android_toolchain_ready': bool(java and dev_tools.sdk_ready(sdk)),
             'android_platform_35': has_platform_35,
             'toolchain_job': job,
-            'clis': clis,
+            'clis': {key: item['available'] for key, item in details.items()},
+            'cli_details': details,
             'cli_job': cjob,
             'adb_available': adb_info['adb_available'],
             'adb_devices': adb_info['devices'],
+            'adb_path': adb_info['adb_path'],
+            'adb_version': adb_info.get('adb_version', ''),
+            'adb_error': adb_info.get('error', ''),
         }
 
     def server_ops_pull(self) -> dict[str, Any]:
@@ -2308,18 +2345,17 @@ class LocalCore:
 
                 android_dir = Path.home() / 'Android'
                 jdk_dir = android_dir / 'jdk-17'
-                sdk_root = android_dir / 'Sdk'
+                sdk_root = dev_tools.sdk_path() or android_dir / 'Sdk'
+                java, _ = dev_tools.java17()
+                if java and dev_tools.sdk_ready(sdk_root):
+                    _append_log('Using existing JDK 17 and Android SDK at ' + str(sdk_root))
+                    ok = True
+                    return
                 android_dir.mkdir(parents=True, exist_ok=True)
                 sdk_root.mkdir(parents=True, exist_ok=True)
 
                 # 1. Ensure JDK 17 (use system java 17 or download portable Eclipse Temurin 17 without sudo)
-                has_sys_java17 = False
-                if shutil.which('java'):
-                    jr = subprocess.run(['java', '-version'], capture_output=True, text=True, timeout=5)
-                    if '17.' in ((jr.stderr or '') + (jr.stdout or '')):
-                        has_sys_java17 = True
-
-                if not has_sys_java17 and not (jdk_dir / 'bin' / 'java').is_file():
+                if not java:
                     arch = 'aarch64' if platform.machine().lower() in ('aarch64', 'arm64') else 'x64'
                     jdk_url = f'https://api.adoptium.net/v3/binary/latest/17/ga/linux/{arch}/jdk/hotspot/normal/eclipse'
                     _append_log(f'Downloading Eclipse Temurin JDK 17 ({arch}) without sudo...')
@@ -2331,7 +2367,7 @@ class LocalCore:
                     tmp_jdk = android_dir / '_jdk_tmp'
                     shutil.rmtree(tmp_jdk, ignore_errors=True)
                     with tarfile.open(jdk_tgz, 'r:gz') as tf:
-                        tf.extractall(tmp_jdk)
+                        tf.extractall(tmp_jdk, filter='data')
                     extracted = next((p for p in tmp_jdk.iterdir() if p.is_dir()), None)
                     if not extracted:
                         raise RuntimeError('Failed to extract JDK 17 archive')
@@ -2339,10 +2375,6 @@ class LocalCore:
                     extracted.rename(jdk_dir)
                     shutil.rmtree(tmp_jdk, ignore_errors=True)
                     jdk_tgz.unlink(missing_ok=True)
-
-                if (jdk_dir / 'bin' / 'java').is_file():
-                    os.environ['JAVA_HOME'] = str(jdk_dir)
-                    os.environ['PATH'] = f"{jdk_dir / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"
 
                 # 2. Ensure Android Command-line Tools (using Python zipfile, no unzip/wget needed)
                 sdkmgr = sdk_root / 'cmdline-tools' / 'latest' / 'bin' / 'sdkmanager'
@@ -2365,9 +2397,8 @@ class LocalCore:
                     shutil.rmtree(tmp_clt, ignore_errors=True)
                     clt_zip.unlink(missing_ok=True)
 
-                os.environ['ANDROID_HOME'] = str(sdk_root)
-                os.environ['ANDROID_SDK_ROOT'] = str(sdk_root)
-                env = os.environ.copy()
+                env = dev_tools.toolchain_env()
+                env.update(ANDROID_HOME=str(sdk_root), ANDROID_SDK_ROOT=str(sdk_root))
                 env['PATH'] = f"{sdk_root / 'cmdline-tools' / 'latest' / 'bin'}{os.pathsep}{sdk_root / 'platform-tools'}{os.pathsep}{env.get('PATH', '')}"
 
                 _append_log('Accepting Android SDK licenses & installing platform-tools + API 35...')
@@ -2385,16 +2416,7 @@ class LocalCore:
                         _append_log(line)
                 rc = proc.wait(timeout=600)
 
-                # Persist env vars in ~/.bashrc
-                bashrc = Path.home() / '.bashrc'
-                rc_txt = bashrc.read_text(encoding='utf-8') if bashrc.is_file() else ''
-                if 'ANDROID_HOME' not in rc_txt:
-                    with open(bashrc, 'a', encoding='utf-8') as bf:
-                        if (jdk_dir / 'bin' / 'java').is_file():
-                            bf.write('\nexport JAVA_HOME="$HOME/Android/jdk-17"\nexport PATH="$JAVA_HOME/bin:$PATH"\n')
-                        bf.write('\nexport ANDROID_HOME="$HOME/Android/Sdk"\nexport ANDROID_SDK_ROOT="$HOME/Android/Sdk"\nexport PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"\n')
-
-                ok = (rc == 0)
+                ok = rc == 0 and dev_tools.sdk_ready(sdk_root) and bool(dev_tools.java17()[0])
                 _append_log('Toolchain setup completed successfully!' if ok else f'Toolchain setup exited with code {rc}')
             except Exception as e:
                 _append_log(f'Error: {e}')
@@ -2407,12 +2429,39 @@ class LocalCore:
         threading.Thread(target=_worker, daemon=True).start()
         return {'ok': True, 'started': True}
 
+    def _install_agy(self, log):
+        import urllib.request
+
+        command = self.adapters['antigravity']._resolve_binary()
+        existing = dev_tools.version(command) if self.adapters['antigravity'].is_available() else ''
+        if existing:
+            log(f'Using existing Antigravity CLI {existing}')
+            return True
+        log('Installing Antigravity CLI using the official Linux installer…')
+        safe_env = {key: os.environ[key] for key in ('PATH', 'HOME', 'LANG', 'TMPDIR') if key in os.environ}
+        try:
+            with urllib.request.urlopen(dev_tools.AGY_INSTALLER, timeout=30) as response:
+                data = response.read(512 * 1024 + 1)
+            if not data or len(data) > 512 * 1024:
+                log('Antigravity installer response was empty or too large')
+                return False
+            result = subprocess.run(['bash', '-s'], input=data, env=safe_env, capture_output=True, timeout=180)
+        except (OSError, subprocess.SubprocessError):
+            log('Could not download or complete the Antigravity CLI installation')
+            return False
+        self.cli_inventory_cache.clear()
+        command = self.adapters['antigravity']._resolve_binary()
+        installed = dev_tools.version(command) if result.returncode == 0 else ''
+        log(f'Antigravity CLI {installed} is available' if installed else
+            f'Antigravity CLI could not be verified (installer exit {result.returncode})')
+        return bool(installed)
+
     def server_ops_install_cli(self, target: str) -> dict[str, Any]:
         if os.name != 'posix':
             raise BridgeError('CLI installer is supported on Linux/WSL2 only', 400)
         pkg_map = {
             'codex': '@openai/codex',
-            'agy': '@google/antigravity-cli',
+            'agy': None,
             'claude': '@anthropic-ai/claude-code',
             'cline': 'cline',
             'router': '@musistudio/claude-code-router',
@@ -2441,26 +2490,12 @@ class LocalCore:
             ok = True
             try:
                 npm_prefix = Path.home() / '.npm-global'
-                npm_prefix.mkdir(parents=True, exist_ok=True)
-                npm_bin = npm_prefix / 'bin'
-                if str(npm_bin) not in os.environ.get('PATH', '').split(os.pathsep):
-                    os.environ['PATH'] = f"{npm_bin}{os.pathsep}{os.environ.get('PATH', '')}"
                 env = os.environ.copy()
                 env['NPM_CONFIG_PREFIX'] = str(npm_prefix)
-                bashrc = Path.home() / '.bashrc'
-                rc_txt = bashrc.read_text(encoding='utf-8') if bashrc.is_file() else ''
-                if '.npm-global/bin' not in rc_txt:
-                    with open(bashrc, 'a', encoding='utf-8') as bf:
-                        bf.write('\nexport PATH="$HOME/.npm-global/bin:$PATH"\n')
-
                 for key in targets:
                     if key == 'agy':
-                        found = self._find_agy_binary()
-                        if found:
-                            _append(f'==> agy CLI found at: {found}')
-                        else:
-                            _append('==> agy CLI is bundled with Antigravity IDE (https://antigravity.google) — not an npm package.')
-                            _append('    Install Antigravity IDE or symlink its bin/agy into ~/.local/bin/agy.')
+                        installed = self._install_agy(_append)
+                        ok = installed and ok
                         continue
                     pkg = pkg_map[key]
                     _append(f'==> npm install -g {pkg}')
@@ -2753,7 +2788,7 @@ class LocalCore:
                         pass
         return sorted(apks, key=lambda apk: (-apk['updated_at'], apk['path']))
 
-    def start_task(self, project: str, prompt: str, mode: str = 'build', agent: str = 'codex', model: str = '', task_id: str | None = None, use_worktree: bool = False, *, interaction_resume: bool = False, queue_if_busy: bool = False, queued_message_id: int | None = None) -> dict[str, Any]:
+    def start_task(self, project: str, prompt: str, mode: str = 'build', agent: str = 'codex', model: str = '', task_id: str | None = None, use_worktree: bool = False, *, interaction_resume: bool = False, queue_if_busy: bool = False, queued_message_id: int | None = None, preview_repository: str = "") -> dict[str, Any]:
         if mode not in ALLOWED_MODES:
             raise BridgeError('Mode must be plan or build')
         if agent not in self.adapters:
@@ -2766,7 +2801,8 @@ class LocalCore:
         if not prompt.strip() or len(prompt) > 24000:
             raise BridgeError('Prompt length must be 1-24000 characters')
         coolify_report = self._is_coolify_report_prompt(prompt)
-        if coolify_report:
+        preview_request = self._chat_preview_request(prompt)
+        if coolify_report or preview_request is not None:
             use_worktree = False
         now = time.time()
         clean_tid = (task_id or '').strip()
@@ -2775,6 +2811,8 @@ class LocalCore:
         queued_task = False
         with self.lock:
             repositories = self._repository_names(self._project(project))
+            if preview_repository and preview_repository not in repositories:
+                raise BridgeError('Preview repository is not part of this project')
             if repositories and use_worktree:
                 raise BridgeError('Project worktrees are unavailable for multiple repositories')
             with self._db() as db:
@@ -2788,8 +2826,8 @@ class LocalCore:
                             count = db.execute('SELECT count(*) FROM chat_queue WHERE task_id=?', (clean_tid,)).fetchone()[0]
                             if count >= 20:
                                 raise BridgeError('Queue is full (20 messages)', 409)
-                            db.execute('INSERT INTO chat_queue(task_id,prompt,mode,agent,model) VALUES(?,?,?,?,?)',
-                                       (clean_tid, prompt, mode, agent, model))
+                            db.execute('INSERT INTO chat_queue(task_id,prompt,mode,agent,model,preview_repository) VALUES(?,?,?,?,?,?)',
+                                       (clean_tid, prompt, mode, agent, model, preview_repository))
                             return dict(db.execute('SELECT * FROM tasks WHERE id=?', (clean_tid,)).fetchone()) | {
                                 'queued': True, 'queued_count': count + 1,
                             }
@@ -2809,7 +2847,8 @@ class LocalCore:
                         clean_tid = str(uuid.uuid4())
                         db.execute('INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', (clean_tid,project,prompt,agent,mode,'QUEUED',now,now))
                         queued_task = True
-                        self.task_queues.setdefault(project, []).append({'task_id': clean_tid, 'model': model, 'turn_prompt': prompt})
+                        self.task_queues.setdefault(project, []).append({'task_id': clean_tid, 'model': model, 'turn_prompt': prompt,
+                                                                         'preview_repository': preview_repository})
                 elif (busy_build or pending_build) and clean_tid:
                     raise BridgeError('Another build turn is currently modifying this project; wait or use Plan mode in parallel', 409)
 
@@ -2826,7 +2865,7 @@ class LocalCore:
                                 raise BridgeError('Return or dismiss the shared Preview before continuing', 409)
                             is_followup = True
                             prev_agent = existing['agent']
-                            if prev_agent != agent and not coolify_report:
+                            if prev_agent != agent and not coolify_report and preview_request is None:
                                 last_msg = ""
                                 r_msg = db.execute("SELECT message FROM events WHERE task_id=? AND kind='message' ORDER BY seq DESC LIMIT 1", (clean_tid,)).fetchone()
                                 if r_msg and r_msg['message']:
@@ -2871,6 +2910,8 @@ class LocalCore:
             self.append(clean_tid, 'user', prompt)
         self.append(clean_tid, 'status', 'QUEUED')
         worker_options = {'interaction_resume': True} if interaction_resume else {}
+        if preview_repository:
+            worker_options['preview_repository'] = preview_repository
         threading.Thread(target=self._worker, args=(clean_tid, model, turn_prompt_to_use),
                          kwargs=worker_options, daemon=True, name=f'task-{clean_tid[:8]}').start()
         return self.task(clean_tid)
@@ -2879,10 +2920,13 @@ class LocalCore:
         self.append(task_id,'log',f'Starting {phase}: {cmd[0]} (arguments hidden)')
         exec_cmd = shutil.which(cmd[0]) or cmd[0]
         actual_cmd = [exec_cmd] + cmd[1:]
-        browser_env = self.preview_handoffs.agent_env(task_id) if phase == 'agent' else None
+        build_env = dev_tools.toolchain_env()
+        if phase == 'agent':
+            build_env.update({key: value for key, value in (self.preview_handoffs.agent_env(task_id) or {}).items()
+                              if key.startswith('TABLET_PREVIEW_')})
         proc = subprocess.Popen(actual_cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1,
-                                start_new_session=True, **({'env': browser_env} if browser_env else {}))
+                                start_new_session=True, env=build_env)
         pid_key = f'task:{task_id}'
         self._register_pid(pid_key, proc, Path(actual_cmd[0]).stem or cmd[0])
         with self.lock:
@@ -3058,7 +3102,9 @@ class LocalCore:
         self.append(task_id, 'log', f'Starting agent (app-server JSON-RPC): {cmd[0]} (arguments hidden)')
         exec_cmd = shutil.which(cmd[0]) or cmd[0]
         actual_cmd = [exec_cmd] + cmd[1:]
-        browser_env = self.preview_handoffs.agent_env(task_id)
+        build_env = dev_tools.toolchain_env()
+        build_env.update({key: value for key, value in (self.preview_handoffs.agent_env(task_id) or {}).items()
+                          if key.startswith('TABLET_PREVIEW_')})
         proc = subprocess.Popen(
             actual_cmd,
             cwd=str(project_path),
@@ -3069,7 +3115,7 @@ class LocalCore:
             errors='replace',
             bufsize=1,
             start_new_session=True,
-            **({'env': browser_env} if browser_env else {}),
+            env=build_env,
         )
         pid_key = f'task:{task_id}'
         self._register_pid(pid_key, proc, Path(actual_cmd[0]).stem or cmd[0])
@@ -3464,7 +3510,8 @@ class LocalCore:
         with self._db() as db:
             db.execute('INSERT INTO agent_threads(project,agent,session_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(project) DO UPDATE SET session_id=excluded.session_id, updated_at=excluded.updated_at', (project,agent,thread_id,time.time()))
 
-    def _worker(self, task_id: str, model: str = '', turn_prompt: str | None = None, *, interaction_resume: bool = False):
+    def _worker(self, task_id: str, model: str = '', turn_prompt: str | None = None, *,
+                interaction_resume: bool = False, preview_repository: str = ''):
         rec=self.task(task_id)
         project_name = rec['project']
         with self.lock:
@@ -3476,6 +3523,10 @@ class LocalCore:
             effective_prompt = turn_prompt if (turn_prompt and turn_prompt.strip()) else rec['prompt']
             if self._is_coolify_report_prompt(effective_prompt):
                 self._run_coolify_report(task_id, project_name)
+                return
+            preview_request = self._chat_preview_request(effective_prompt)
+            if preview_request is not None:
+                self._open_chat_preview(rec, preview_request, preview_repository)
                 return
             agent_name = rec['agent']
             adapter = self.adapters.get(agent_name)
@@ -3493,6 +3544,8 @@ class LocalCore:
                     'Read the instructions in each repository before editing it. Run Git commands from the intended repository. '
                     f'Keep implementation changes in those folders and preserve {REPOSITORY_MANIFEST}.'
                 )
+            if preview_repository:
+                policy += f'\nThe chat client has selected repository {preview_repository} for Preview. An explicitly requested repository takes precedence.'
             instructions = ''
             for ins_name in ['AGENTS.md', 'CLAUDE.md', '.agents.md']:
                 ins_p = project_path / ins_name
@@ -3527,8 +3580,13 @@ class LocalCore:
             )
             browser_tool = Path(__file__).with_name('preview_agent.py')
             browser_policy += (
-                '\nWhen the user explicitly asks to operate or take over a running project Preview, '
-                f'use python3 {str(browser_tool)!r} open REPO /path or frame. '
+                '\nWhen the user asks to see a project Preview, use the Bridge-managed dev server. '
+                'For in-app Preview use Bridge access through the workspace HTTPS connection. '
+                'Do not search for host/LAN IPs, change bindings or configure port forwarding for this workflow. '
+                f'For a Build turn run python3 {str(browser_tool)!r} start REPO if needed. '
+                'Then end with PREVIEW_LINK: REPO /path using the repository folder or root for a standalone project. '
+                'Never present localhost or loopback URLs as user-openable links. '
+                f'Only for explicit shared-tab control use python3 {str(browser_tool)!r} open REPO /path or frame. '
                 'The tool can save a frame with --out .agents/preview.jpg and accepts tap, text, scroll, and key input. '
                 'Use the actual repository folder or root for a standalone project. '
                 'To hand the current tab to the user, end with PREVIEW_HANDOFF: REPO /path using the same opening path. '
@@ -3873,6 +3931,8 @@ class LocalCore:
                 dev_cmd = [npm_cmd, 'run', 'dev']
                 if 'vite' in str(script).lower() and '--host' not in str(script):
                     dev_cmd += ['--', '--host', '127.0.0.1', '--port', str(p)]
+                elif re.match(r'\s*next\s+dev(?:\s|$)', str(script)):
+                    dev_cmd += ['--', '--hostname', '127.0.0.1', '--port', str(p)]
                 return dev_cmd, base, p, 'node'
         # 2. Monorepo frontend/package.json scripts.dev
         fe_dir = base / 'frontend'
@@ -3888,6 +3948,8 @@ class LocalCore:
                 dev_cmd = [npm_cmd, 'run', 'dev']
                 if 'vite' in str(fe_script).lower() and '--host' not in str(fe_script):
                     dev_cmd += ['--', '--host', '127.0.0.1', '--port', str(p)]
+                elif re.match(r'\s*next\s+dev(?:\s|$)', str(fe_script)):
+                    dev_cmd += ['--', '--hostname', '127.0.0.1', '--port', str(p)]
                 return dev_cmd, fe_dir, p, 'monorepo-frontend'
         # 3. Python FastAPI / Flask / Django
         py_bin = sys.executable or shutil.which('python3') or shutil.which('python')
@@ -5838,6 +5900,63 @@ if __name__ == '__main__':
             db.execute('DELETE FROM project_coolify_links WHERE project=?', (project,))
         self.coolify_context_cache.pop(project, None)
         return {'linked': False, 'project': project}
+
+    @staticmethod
+    def _chat_preview_request(prompt):
+        command = ' '.join(prompt.strip().split())
+        explicit = re.fullmatch(r'/preview(?: ([\w.-]{1,70}))?(?: (/[^ ]{0,180}))?', command, re.ASCII)
+        if explicit:
+            return explicit[1] or '', explicit[2] or '/'
+        natural = re.fullmatch(
+            r'(?:ช่วย|ขอ)?\s*เปิด\s*(?:(?:หน้า)?เว็?บ(?:ไซต์)?\s*)?(?:พรีวิว|preview)'
+            r'(?:\s+(?:ของ\s*|repo\s+)?([a-z0-9][a-z0-9._-]{0,69}))?'
+            r'(?:\s+(/[^ ]{0,180}))?\s*(?:ให้ดู|ให้หน่อย|ให้ฉันดู|หน่อย|ครับ|ค่ะ)*[.!?]?',
+            command, re.IGNORECASE,
+        )
+        if natural:
+            return natural[1] or '', natural[2] or '/'
+        english = re.fullmatch(r'(?:(?:please )?(?:open|show)(?: me)? (?:the )?(?:website )?preview)(?: (/[^ ]{0,180}))?[.!?]?',
+                               command, re.IGNORECASE)
+        if english:
+            return '', english[1] or '/'
+        return None
+
+    def _open_chat_preview(self, task, request, selected_repository):
+        from preview_handoff import valid_preview_path
+
+        task_id, project = task['id'], task['project']
+        requested_repo, destination = request
+        if not valid_preview_path(destination):
+            raise BridgeError('Use a project path such as /templates/buildnow for Preview')
+        repositories = self._repository_names(self._project(project))
+        if repositories:
+            repository = requested_repo or selected_repository
+            if not repository:
+                raise BridgeError('Choose a repository in the workspace and send the Preview request again')
+        else:
+            if requested_repo not in ('', 'root'):
+                raise BridgeError('This project only has a root Preview')
+            repository = ''
+        scope = self.repository_scope(project, repository or None)
+        status = self.preview(scope)
+        if status['status'] == 'running' and not status.get('url'):
+            raise BridgeError('The dev server has no Preview URL')
+        if status['status'] != 'running':
+            if task['mode'] != 'build':
+                message = 'Preview is stopped. Switch to Build and ask to open Preview to start the dev server.'
+                self.append(task_id, 'message', message)
+                self.set_status(task_id, 'PLANNED', result=message)
+                return
+            status = self.start_preview(scope)
+        if status['status'] != 'running' or not status.get('url'):
+            raise BridgeError('The dev server is still starting. Check Run & Preview logs before opening it.')
+        with self.lock:
+            if self.task(task_id)['status'] == 'CANCELLED':
+                return
+            label = repository or project
+            message = f'Preview is ready for {label}.'
+            self.append(task_id, 'message', f'{message}\nPREVIEW_LINK: {repository or "root"} {destination}')
+            self.set_status(task_id, 'COMPLETED', result=message, verification='Bridge confirmed the repository dev server is running.')
 
     @staticmethod
     def _is_coolify_report_prompt(prompt: str) -> bool:

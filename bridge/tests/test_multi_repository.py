@@ -81,6 +81,43 @@ class MultiRepositoryTests(unittest.TestCase):
         for folder, source in zip(self.folders, self.sources.values()):
             source.rename(self.core.workspaces / folder)
 
+    def test_preview_card_opens_nested_repository_path_with_session(self):
+        self.start_server()
+        self.existing_checkouts()
+        self.core.group_projects('shop', list(self.folders))
+        repo = self.core.repository_scope('shop', 'frontend')
+        frontend = self.core.workspaces / 'shop' / 'frontend'
+        page = frontend / 'templates' / 'buildnow'
+        page.mkdir(parents=True)
+        (page / 'index.html').write_text('Buildnow test page')
+        asset = frontend / '_next'
+        asset.mkdir()
+        (asset / 'fixture.css').write_text('body { color: blue; }')
+        self.core.start_preview(repo)
+        self.addCleanup(self.core.stop_preview, repo)
+        with self.core._db() as db:
+            db.execute("INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) "
+                       "VALUES('preview-task','shop','Open preview','codex','build','COMPLETED',0,0)")
+        self.core.append('preview-task', 'message', 'Ready\nPREVIEW_LINK: frontend /templates/buildnow/')
+        self.core.append('preview-task', 'message', 'Rejected\nPREVIEW_LINK: frontend /../outside')
+        self.core.append('preview-task', 'message', 'Rejected\nPREVIEW_LINK: outside /templates/buildnow/')
+        cards = [event for event in self.core.events('preview-task') if event['kind'] == 'preview.link']
+        self.assertEqual(len(cards), 1)
+        url = json.loads(self.request('/v1/tasks/preview-task/preview-link?seq=' + str(cards[0]['seq'])))['url']
+        self.assertEqual(url, '/preview/shop~frontend/templates/buildnow/')
+        with self.assertRaises(HTTPError) as e:
+            urlopen(self.url + url, timeout=4)
+        with e.exception as response:
+            self.assertEqual(response.code, 401)
+        request = Request(self.url + url, headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(request, timeout=4) as response:
+            self.assertIn(b'Buildnow test page', response.read())
+            cookies = '; '.join(value.split(';', 1)[0] for value in response.headers.get_all('Set-Cookie'))
+        asset_request = Request(self.url + '/_next/fixture.css', headers={'Cookie': cookies})
+        with urlopen(asset_request, timeout=4) as response:
+            self.assertEqual(response.read(), b'body { color: blue; }')
+        self.assertIsNone(self.core._pending_interaction('preview-task', 'preview.handoff'))
+
     def test_group_preserves_checkouts_and_scopes_files_and_git(self):
         self.start_server()
         self.existing_checkouts()
@@ -243,6 +280,12 @@ class MultiRepositoryTests(unittest.TestCase):
         while time.monotonic() < deadline:
             result = self.core.task(task_id)
             if result['status'] in TERMINAL:
+                # The terminal status is persisted before the worker finishes
+                # worktree cleanup and queue bookkeeping in SQLite.
+                for worker in threading.enumerate():
+                    if worker.name == f'task-{task_id[:8]}':
+                        worker.join(timeout=max(0, deadline - time.monotonic()))
+                        self.assertFalse(worker.is_alive(), 'Task worker did not finish cleanup')
                 return result
             time.sleep(0.025)
         self.fail('Task did not reach a terminal state')
@@ -279,6 +322,70 @@ class MultiRepositoryTests(unittest.TestCase):
             self.assertIn('shared: Add a build or test script', missing['verification'])
             self.assertEqual(verifier_folders, ['frontend', 'api', 'api'])
             self.assertEqual(len(self.core.tasks('shop')), 1)
+
+    def test_chat_opens_preview_without_agent_and_uses_requested_repo(self):
+        self.start_server()
+        self.existing_checkouts()
+        self.core.group_projects('shop', list(self.folders))
+        with patch.object(self.core.adapters['codex'], 'is_available', return_value=False):
+            result = json.loads(self.request('/v1/tasks', 'POST', {
+                'project': 'shop', 'mode': 'build', 'prompt': 'ช่วยเปิดหน้าเว็บพรีวิวให้ดู',
+                'preview_repository': 'frontend',
+            }))
+            self.addCleanup(self.core.stop_preview, self.core.repository_scope('shop', 'frontend'))
+            finished = self.wait_for_task(result['id'])
+            self.assertEqual(finished['status'], 'COMPLETED', finished['error'])
+            links = [json.loads(e['message']) for e in self.core.events(result['id']) if e['kind'] == 'preview.link']
+            self.assertEqual(links, [{'repository': 'frontend', 'path': '/'}])
+            followup = self.core.start_task('shop', '/preview frontend /templates/buildnow', 'plan',
+                                            task_id=result['id'], preview_repository='api')
+            self.assertEqual(self.wait_for_task(followup['id'])['status'], 'COMPLETED')
+            links = [json.loads(e['message']) for e in self.core.events(followup['id']) if e['kind'] == 'preview.link']
+            self.assertEqual(links[-1], {'repository': 'frontend', 'path': '/templates/buildnow'})
+            self.assertEqual(self.core.preview(self.core.repository_scope('shop', 'api'))['status'], 'stopped')
+
+    def test_queued_chat_preview_keeps_repository_selected_at_submission(self):
+        self.existing_checkouts()
+        self.core.group_projects('shop', list(self.folders))
+        began = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def run(*args, **kwargs):
+            began.set()
+            release.wait(timeout=5)
+            return 0, 'Fixture turn'
+
+        with patch.object(self.core.adapters['codex'], 'is_available', return_value=True),                 patch.object(self.core, '_run', side_effect=run),                 patch.object(self.core, 'start_preview', return_value={'status': 'running', 'url': 'http://127.0.0.1:39999'}) as start:
+            first = self.core.start_task('shop', 'fixture build')
+            try:
+                self.assertTrue(began.wait(timeout=3))
+                queued = self.core.start_task('shop', 'เปิดหน้าเวบพรีวิวให้ดู', task_id=first['id'],
+                                              preview_repository='api', queue_if_busy=True)
+                self.assertTrue(queued['queued'])
+            finally:
+                release.set()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                links = [json.loads(e['message']) for e in self.core.events(first['id']) if e['kind'] == 'preview.link']
+                if links:
+                    break
+                time.sleep(0.025)
+            self.assertEqual(links, [{'repository': 'api', 'path': '/'}])
+            self.assertEqual(self.wait_for_task(first['id'])['status'], 'COMPLETED')
+            start.assert_called_once_with('shop~api')
+
+    def test_chat_preview_only_plan_leaves_stopped_server_untouched(self):
+        self.existing_checkouts()
+        self.core.group_projects('shop', list(self.folders))
+        with patch.object(self.core, 'start_preview') as start:
+            result = self.core.start_task('shop', 'open the preview', 'plan', preview_repository='api')
+            finished = self.wait_for_task(result['id'])
+            self.assertEqual(finished['status'], 'PLANNED')
+            self.assertIn('Switch to Build', finished['result'])
+            start.assert_not_called()
+        self.assertIsNone(self.core._chat_preview_request('เปิดเว็บพรีวิวไม่ได้ ช่วยแก้ให้หน่อย'))
+        self.assertIsNone(self.core._chat_preview_request('เปิดหน้าเว็บพรีวิว แล้วแก้หน้าเว็บ'))
 
     def test_writing_tasks_share_one_project_queue(self):
         with self.local_clones():

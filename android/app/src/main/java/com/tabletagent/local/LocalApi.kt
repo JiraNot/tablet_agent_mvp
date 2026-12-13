@@ -106,8 +106,8 @@ class LocalApi(
         request("POST", "/v1/tasks/${encode(taskId)}/archive", JSONObject().put("archived", archived))
     suspend fun deleteConversation(taskId: String) = request("DELETE", "/v1/tasks/${encode(taskId)}")
     suspend fun agents(): JSONArray = request("GET", "/v1/agents").getJSONArray("agents")
-    suspend fun startTask(project: String, prompt: String, mode: String, agent: String = "codex", model: String = "", taskId: String = "", useWorktree: Boolean = false, queueIfBusy: Boolean = false): JSONObject = request("POST", "/v1/tasks",
-        JSONObject().put("project", project).put("prompt", prompt).put("mode", mode).put("agent", agent).put("model", model).put("task_id", taskId).put("use_worktree", useWorktree).put("queue_if_busy", queueIfBusy))
+    suspend fun startTask(project: String, prompt: String, mode: String, agent: String = "codex", model: String = "", taskId: String = "", useWorktree: Boolean = false, queueIfBusy: Boolean = false, previewRepository: String = ""): JSONObject = request("POST", "/v1/tasks",
+        JSONObject().put("project", project).put("prompt", prompt).put("mode", mode).put("agent", agent).put("model", model).put("task_id", taskId).put("use_worktree", useWorktree).put("queue_if_busy", queueIfBusy).put("preview_repository", previewRepository))
     suspend fun clearChatQueue(taskId: String) = request("DELETE", "/v1/tasks/${encode(taskId)}/queue")
     suspend fun eventsPage(taskId: String, after: Int): JSONObject = request("GET", "/v1/tasks/${encode(taskId)}/events?after=$after")
     suspend fun events(taskId: String, after: Int): JSONArray = eventsPage(taskId, after).getJSONArray("events")
@@ -202,6 +202,10 @@ class LocalApi(
         request("PUT", "/v1/projects/${encode(project)}/run-preview", JSONObject().put("profiles", profiles))
     suspend fun startRunProfile(project: String, profile: String): JSONObject =
         request("POST", "/v1/projects/${encode(project)}/run-preview", JSONObject().put("profile", profile))
+    suspend fun openPreviewLink(task: String, sequence: Long): String {
+        val url = request("GET", "/v1/tasks/${encode(task)}/preview-link?seq=$sequence").getString("url")
+        return if (url.startsWith("/preview/")) host + url else url
+    }
     suspend fun previewHandoff(task: String, sequence: Long, action: String, event: JSONObject? = null): JSONObject =
         request("POST", "/v1/tasks/${encode(task)}/preview-handoff/$action",
             JSONObject().put("request_seq", sequence).apply { if (event != null) put("event", event) })
@@ -406,7 +410,12 @@ class LocalApi(
     suspend fun serverOpsInstallToolchain(): JSONObject =
         request("POST", "/v1/server/ops/install-android-toolchain", JSONObject())
     suspend fun serverOpsInstallCli(cli: String): JSONObject =
-        request("POST", "/v1/server/ops/install-cli", JSONObject().put("cli", cli))
+        request("POST", "/v1/server/ops/install-cli", JSONObject().put("target", cli))
+    suspend fun serverOpsAdbDevices(): JSONObject = request("GET", "/v1/server/ops/adb")
+    suspend fun serverOpsAdbPair(target: String, code: String): JSONObject =
+        request("POST", "/v1/server/ops/adb/pair", JSONObject().put("target", target).put("code", code))
+    suspend fun serverOpsAdbConnect(target: String): JSONObject =
+        request("POST", "/v1/server/ops/adb/connect", JSONObject().put("target", target))
     suspend fun generateImage(project: String, prompt: String, engine: String = "auto"): JSONObject =
         request("POST", "/v1/projects/${encode(project)}/images/generate", JSONObject().put("prompt", prompt).put("engine", engine))
 }

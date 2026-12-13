@@ -191,6 +191,9 @@ private sealed interface ChatTurnItem {
     data class CoolifyReport(val seq: Int, val text: String) : ChatTurnItem {
         override val key: String = "coolify-$seq"
     }
+    data class PreviewLink(val seq: Long, val repository: String, val path: String) : ChatTurnItem {
+        override val key: String = "preview-link-$seq"
+    }
     data class ThoughtTurn(val seq: Int, val text: String) : ChatTurnItem {
         override val key: String = "thought-$seq"
     }
@@ -294,6 +297,13 @@ private fun groupEventsIntoChatTurns(events: List<JSONObject>): List<ChatTurnIte
                 flushVerifies()
                 if (msg.isNotEmpty()) {
                     result.add(ChatTurnItem.MessageTurn(seq, msg, msg.count { it == '\n' } + 1))
+                }
+            }
+            "preview.link" -> {
+                flushTools()
+                flushVerifies()
+                runCatching { JSONObject(msg) }.getOrNull()?.let { link ->
+                    result.add(ChatTurnItem.PreviewLink(ev.optLong("seq"), link.optString("repository"), link.optString("path")))
                 }
             }
             "coolify_report" -> {
@@ -1473,6 +1483,7 @@ fun AionClaudeAgentPane(
     onOpenFileInWorkspace: ((String) -> Unit)? = null,
     onProceedPlan: (() -> Unit)? = null,
     onSharedPreview: (Long) -> Unit = {},
+    onPreviewLink: (Long) -> Unit = {},
     onBrowserContinue: (Long) -> Unit = {},
     continuingBrowserRequest: Boolean = false,
     onAnswerQuestion: (Long, Int?, String?) -> Unit,
@@ -2924,6 +2935,7 @@ fun AionClaudeAgentPane(
                             is ChatTurnItem.UserTurn -> "user_turn"
                             is ChatTurnItem.MessageTurn -> "message"
                             is ChatTurnItem.CoolifyReport -> "coolify_report"
+                            is ChatTurnItem.PreviewLink -> "preview_link"
                             is ChatTurnItem.ThoughtTurn -> "thought"
                             is ChatTurnItem.VerifyGroup -> "verify"
                             is ChatTurnItem.ErrorTurn -> "error"
@@ -2983,6 +2995,16 @@ fun AionClaudeAgentPane(
                                 loadWorkspaceImage = loadWorkspaceImage,
                                 onApplyCode = { fname, code -> applyCodeData = Pair(fname, code) }
                             )
+                        }
+
+                        is ChatTurnItem.PreviewLink -> {
+                            OutlinedCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(12.dp)) {
+                                    Text(turn.repository.ifBlank { selectedProject }, style = MaterialTheme.typography.titleSmall)
+                                    Text(turn.path, style = MaterialTheme.typography.bodySmall)
+                                    TextButton(enabled = turn.seq > 0, onClick = { onPreviewLink(turn.seq) }) { Text("Open Preview") }
+                                }
+                            }
                         }
 
                         is ChatTurnItem.CoolifyReport -> {

@@ -492,10 +492,18 @@
                       <div class="diag-cards-grid" id="opsAdbCards">
                         <p class="muted">Checking ADB…</p>
                       </div>
-                      <div class="row-actions" style="margin-top:4px;">
-                        <input type="text" id="adbConnectInput" placeholder="Wireless ADB IP:Port (e.g. 192.168.1.106:5555)" style="flex:1;">
+                      <p class="muted">Use the address from the pairing dialog first. Then connect using the separate address shown on the main Wireless debugging screen.</p>
+                      <div class="row-actions">
+                        <input type="text" id="adbPairInput" aria-label="Pairing IP and port" placeholder="Pairing IP:port">
+                        <input type="password" id="adbPairCode" aria-label="Pairing code" placeholder="Six-digit code" inputmode="numeric" maxlength="6" autocomplete="off">
+                        <button type="button" class="chip-btn" id="btnAdbPair">Pair device</button>
+                      </div>
+                      <div class="row-actions">
+                        <input type="text" id="adbConnectInput" aria-label="Connection IP and port" placeholder="Connection IP:port">
                         <button type="button" class="chip-btn" id="btnAdbConnect">Connect Wi-Fi ADB</button>
                       </div>
+                      <div id="adbDiscovered" class="row-actions"></div>
+                      <p class="muted" id="adbActionStatus" role="status"></p>
                       <div id="opsApkList" class="stack-list" style="margin-top:4px;">
                       </div>
                     </div>
@@ -832,6 +840,15 @@
       </div>
       <p id="runProfileStatus" class="muted" role="status"></p>
       <div id="runServices" class="settings-stack"></div>
+    </div>
+  </dialog>
+  <dialog id="dlgProjectPreviewLink" aria-labelledby="previewLinkTitle">
+    <div class="preview-link-panel">
+      <div class="pane-head">
+        <h1 id="previewLinkTitle">Project Preview</h1>
+        <button type="button" class="chip-btn" data-close="dlgProjectPreviewLink">Back to chat</button>
+      </div>
+      <iframe id="previewLinkFrame" title="Project preview" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
     </div>
   </dialog>
   <dialog id="dlgSharedPreview" aria-labelledby="sharedPreviewTitle">

@@ -19,6 +19,7 @@ from urllib.request import Request as UrlRequest, build_opener, urlopen
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from core import LocalCore, BridgeError
+from preview_handoff import valid_preview_path
 from oidc import NoRedirect, OIDCConfig, SECRET_RE, WorkspaceAuth, digest, https_url
 from pairing import PAIR_TTL, PairingAuth, PairingConfig
 from github_app import GitHubInstallation
@@ -193,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
     def _cookie_value_expected(self) -> str:
         return self._session_cookie_value()
 
-    def _proxy_preview(self, project: str, rest_path: str, query_str: str, *, isolated=False):
+    def _proxy_preview(self, project: str, rest_path: str, query_str: str, *, isolated=False, entry=False):
         if self.account_auth and not isolated:
             return self.reply(403, {'error': 'Account mode requires a separate preview origin'})
         if not isolated and not self._has_valid_auth():
@@ -233,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isolated:
                     self.send_header('Cache-Control', 'no-store')
                     self.send_header('Referrer-Policy', 'no-referrer')
-                if not rest_path and not isolated:
+                if entry and not isolated:
                     self.send_header('Set-Cookie', f'omnidev_preview_proj={project}; HttpOnly; SameSite=Lax; Path=/')
                     self.send_header('Set-Cookie', f'omnidev_session={self._session_cookie_value()}; HttpOnly; SameSite=Lax; Path=/')
                 self.send_header('Content-Length', str(len(data)))
@@ -254,17 +255,37 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self.reply(502, {'error': f'Preview proxy failed: {e}'})
 
+    def _preview_access(self, scope, destination='/'):
+        if not valid_preview_path(destination):
+            raise BridgeError('Expected a plain preview path')
+        if self.core.preview(scope).get('status') != 'running':
+            raise BridgeError('Start the repository dev server before opening a preview', 409)
+        project = quote(str(scope), safe='')
+        if not self.account_auth:
+            return {'url': '/preview/' + project + destination}
+        if not self.preview_origin:
+            raise BridgeError('Configure a separate HTTPS preview origin on the Bridge', 503)
+        ticket = self.account_auth.preview_ticket(self._account_session(), str(scope))
+        url = self.preview_origin + '/_omnidev/open/' + project + '?ticket=' + quote(ticket)
+        if destination != '/':
+            url += '&path=' + quote(destination, safe='')
+        return {'url': url}
+
     def _isolated_preview(self, path, seg):
         if len(seg) == 3 and seg[:2] == ['_omnidev', 'open'] and self.command == 'GET':
-            ticket = parse_qs(path.query).get('ticket', [''])[0]
+            params = parse_qs(path.query)
+            ticket = params.get('ticket', [''])[0]
+            destination = params.get('path', ['/'])[0]
+            if not valid_preview_path(destination):
+                raise BridgeError('Expected a plain preview path')
             try:
                 cookie, project = self.account_auth.preview_exchange(ticket, seg[2])
             except BridgeError:
                 project = self.account_auth.preview_project(self._cookie_value('__Host-omnidev-preview'))
                 if project == seg[2]:
-                    return self._auth_redirect('/preview/' + quote(project, safe='') + '/')
+                    return self._auth_redirect('/preview/' + quote(project, safe='') + destination)
                 raise
-            return self._auth_redirect('/preview/' + quote(project, safe='') + '/',
+            return self._auth_redirect('/preview/' + quote(project, safe='') + destination,
                                        self._auth_cookie('__Host-omnidev-preview', cookie, 1800))
         project = self.account_auth.preview_project(self._cookie_value('__Host-omnidev-preview'))
         if not project:
@@ -402,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
             rest='/'.join(seg[2:])
             if path.path.endswith('/') and rest:
                 rest += '/'
-            return self._proxy_preview(proj, rest, path.query)
+            return self._proxy_preview(proj, rest, path.query, entry=True)
         if not self.account_auth and not (seg and seg[0] in ('v1','ui')) and path.path not in ('/','/health'):
             sess = self._cookie_value('omnidev_session')
             prev_proj = self._cookie_value('omnidev_preview_proj')
@@ -518,7 +539,12 @@ class Handler(BaseHTTPRequestHandler):
         if seg==['v1','server','ops'] and method=='GET':
             return self.reply(200,self.core.server_ops_status())
         if seg==['v1','server','ops','adb'] and method=='GET':
-            return self.reply(200,self.core.server_ops_adb_devices())
+            return self.reply(200,self.core.server_ops_adb_devices(discover=True))
+        if seg==['v1','server','ops','adb','pair'] and method=='POST':
+            obj=self._body(max_bytes=512)
+            if not isinstance(obj, dict):
+                raise BridgeError('Expected an ADB pairing object')
+            return self.reply(200,self.core.server_ops_adb_pair(obj.get('target'),obj.get('code')))
         if seg==['v1','server','ops','adb','connect'] and method=='POST':
             obj=self._body()
             return self.reply(200,self.core.server_ops_adb_connect(str(obj.get('target',''))))
@@ -534,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,self.core.server_ops_install_android_toolchain())
             if seg[3]=='install-cli':
                 obj=self._body()
-                return self.reply(200,self.core.server_ops_install_cli(str(obj.get('target',''))))
+                return self.reply(200,self.core.server_ops_install_cli(str(obj.get('target',obj.get('cli','')))))
         if seg==['v1','approvals','pending'] and method=='GET':
             return self.reply(200,{'approvals':self.core.pending_approvals()})
         if seg==['v1','tasks']:
@@ -543,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
                 obj=self._body()
                 enqueue=obj.get('queue_if_busy',False)
                 if type(enqueue) is not bool:raise BridgeError('queue_if_busy must be a boolean')
-                return self.reply(202,self.core.start_task(str(obj.get('project','')),str(obj.get('prompt','')),str(obj.get('mode','build')),str(obj.get('agent','codex')),str(obj.get('model','')),str(obj.get('task_id','')) or None,bool(obj.get('use_worktree',False)),queue_if_busy=enqueue))
+                return self.reply(202,self.core.start_task(str(obj.get('project','')),str(obj.get('prompt','')),str(obj.get('mode','build')),str(obj.get('agent','codex')),str(obj.get('model','')),str(obj.get('task_id','')) or None,bool(obj.get('use_worktree',False)),queue_if_busy=enqueue, **({'preview_repository': str(obj['preview_repository'])} if obj.get('preview_repository') else {})))
         if len(seg)>=3 and seg[:2]==['v1','tasks']:
             tid=seg[2]
             if len(seg)==3 and method=='GET':return self.reply(200,self.core.task(tid))
@@ -556,6 +582,15 @@ class Handler(BaseHTTPRequestHandler):
                 try: after=int(q.get('after',[0])[0])
                 except (ValueError,TypeError):raise BridgeError('Invalid sequence')
                 return self.reply(200,self.core.events_page(tid,after))
+            if len(seg)==4 and seg[3]=='preview-link' and method=='GET':
+                try:
+                    sequence = int(q.get('seq', ['0'])[0])
+                    if not 0 < sequence < 1 << 63:
+                        raise ValueError
+                except (ValueError, TypeError):
+                    raise BridgeError('Invalid preview card sequence') from None
+                scope, destination = self.core.preview_link_target(tid, sequence)
+                return self.reply(200, self._preview_access(scope, destination))
             if len(seg)==4 and seg[3]=='approvals' and method=='GET':
                 return self.reply(200,{'approvals':self.core.approvals(tid)})
             if len(seg)==4 and seg[3]=='question' and method=='POST':

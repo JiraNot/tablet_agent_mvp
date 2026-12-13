@@ -319,6 +319,8 @@ async function bootstrap() {
 
 function renderAgents() {
   const sel = $('agentSelect');
+  const selected = sel.value;
+  const model = $('modelSelect').value;
   sel.textContent = '';
   let firstAvail = '';
   for (const a of state.agents) {
@@ -331,8 +333,11 @@ function renderAgents() {
     opt.textContent = avail ? label : `${label} (not installed)`;
     sel.appendChild(opt);
   }
-  if (firstAvail) sel.value = firstAvail;
+  const keep = state.agents.some(agent => (agent.name || agent.id) === selected && (agent.available ?? agent.installed));
+  if (keep || firstAvail) sel.value = keep ? selected : firstAvail;
   updateModelsForAgent();
+  const modelSelect = $('modelSelect');
+  if (keep && [...modelSelect.options].some(option => option.value === model)) modelSelect.value = model;
 }
 
 function updateModelsForAgent() {
@@ -1408,6 +1413,10 @@ function renderChat() {
         card.appendChild(open);
       }
       feed.appendChild(card);
+    } else if (kind === 'preview.link') {
+      flushTrace();
+      const link = previewLinkCard(ev, state.selectedTask);
+      if (link) feed.appendChild(link);
     } else if (kind === 'browser.request' || kind === 'preview.handoff' || kind === 'preview.dismissed') {
       flushTrace();
     } else if (kind === 'user.question' || kind === 'question.cancelled') {
@@ -1551,6 +1560,7 @@ async function submitChat(checkCoolify = false) {
       model: $('modelSelect').value,
       task_id: task,
       queue_if_busy: Boolean(task && !checkCoolify),
+      ...(state.selectedRepository ? { preview_repository: state.selectedRepository } : {}),
       use_worktree: !checkCoolify && $('worktreeCheck').checked,
     });
     state.pendingAttachments = state.pendingAttachments.filter((item) => !attachments.includes(item));
@@ -2978,15 +2988,15 @@ function makeDiagCard(title, badgeText, isOk, subtitle) {
 function renderSettingsDiagnostics(agentsList, slm, auth) {
   const agBox = $('settingsAgentsCards');
   if (agBox) {
-    agBox.textContent = '';
-    if (!agentsList || !agentsList.length) {
+    if (agentsList) agBox.textContent = '';
+    if (agentsList && !agentsList.length) {
       agBox.innerHTML = '<p class="muted">No agents reported.</p>';
     } else {
-      for (const a of agentsList) {
-        const name = a.label || a.name || a.id || 'agent';
+      for (const a of agentsList || []) {
+        const name = a.display_name || a.label || a.name || a.id || 'agent';
         const ok = Boolean(a.available);
-        const sub = ok ? `Binary: ${a.binary || a.name || 'ready'}` : 'Not installed on server (install via ⚡ Server Ops)';
-        agBox.appendChild(makeDiagCard(name, ok ? 'Ready' : 'Missing', ok, sub));
+        const sub = ok ? [a.version || 'Version unavailable', a.path || a.binary].filter(Boolean).join(' · ') : 'Install from Server & diagnostics';
+        agBox.appendChild(makeDiagCard(name, ok ? 'Installed' : 'Missing', ok, sub));
       }
     }
   }
@@ -3007,7 +3017,7 @@ function renderSettingsDiagnostics(agentsList, slm, auth) {
       const info = auth[key] || {};
       const ok = Boolean(info.signed_in);
       const label = info.label || key.toUpperCase();
-      authBox.appendChild(makeDiagCard(label, ok ? 'Signed In' : 'Not Signed In', ok, info.detail || ''));
+      authBox.appendChild(makeDiagCard(label, ok ? 'Configured' : 'Unverified', ok, info.detail || ''));
     }
   }
 }
@@ -3177,14 +3187,32 @@ $('btnExportZip').addEventListener('click', () => {
 
 // Server Ops (Git Pull, Restart Service, JDK 17 + Android SDK)
 let opsTimer = null;
+let previousCliStatus = null;
 async function loadServerOps() {
   clearTimeout(opsTimer);
   const res = await api('GET', '/v1/server/ops');
   $('opsRepoStatus').textContent = `Repo: ${res.repo_dir} (${res.branch || '?'} @ ${res.head || '?'}) · Service: ${res.service_state}`;
   const sdkTxt = res.android_sdk ? `${res.android_sdk}${res.android_platform_35 ? ' (API 35 ready)' : ' (missing API 35)'}` : 'Not installed';
-  $('opsToolchainStatus').textContent = `Java: ${res.java_version || 'Not installed'} · Android SDK: ${sdkTxt}`;
+  $('opsToolchainStatus').textContent = [
+    res.java_version ? `JDK ${res.java_version} · ${res.java_path || 'Java found'}` : 'JDK 17 unavailable',
+    `Android SDK: ${sdkTxt}`, res.android_toolchain_ready ? 'Build tools ready' : '',
+  ].filter(Boolean).join(' · ');
+  $('btnOpsInstallToolchain').textContent = res.android_toolchain_ready
+    ? 'Verify existing Android toolchain' : 'Set up Android toolchain';
   const clis = res.clis || {};
-  $('opsClisStatus').textContent = Object.entries(clis).map(([k, v]) => `${k}: ${v ? '✓' : '✗'}`).join(' · ') || 'Unknown';
+  $('opsClisStatus').textContent = Object.entries(clis).map(([name, available]) => {
+    const detail = res.cli_details?.[name] || {};
+    return available ? `${name}: ${detail.version || 'Installed'} ${detail.path || ''}` : `${name}: Missing`;
+  }).join(' · ') || 'Unknown';
+  const cliStatus = JSON.stringify(res.cli_details || clis);
+  if (cliStatus !== previousCliStatus && Object.keys(clis).length) {
+    const inventory = await api('GET', '/v1/agents').catch(() => null);
+    if (inventory?.agents) {
+      previousCliStatus = cliStatus;
+      state.agents = inventory.agents;
+      renderAgents();
+    }
+  }
   renderAdbDevices(res);
   const job = res.toolchain_job || {};
   const cjob = res.cli_job || {};
@@ -3204,12 +3232,29 @@ function renderAdbDevices(res) {
   if (!box) return;
   box.textContent = '';
   if (!res.adb_available) {
-    box.appendChild(makeDiagCard('ADB Binary', 'Not Found', false, 'Install Android SDK platform-tools above to enable ADB.'));
+    box.appendChild(makeDiagCard('ADB Binary', 'Not Found', false, 'Check Android SDK platform-tools on the Bridge.'));
     return;
+  }
+  box.appendChild(makeDiagCard('ADB Binary', res.adb_version || 'Available', true, res.adb_path || ''));
+  if (res.error || res.adb_error) {
+    box.appendChild(makeDiagCard('ADB scan failed', 'Check Bridge', false, res.error || res.adb_error));
+  }
+  if (Array.isArray(res.discovered)) {
+    const list = $('adbDiscovered');
+    list.textContent = '';
+    for (const address of res.discovered) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'chip-btn';
+      button.textContent = 'Use ' + address;
+      button.addEventListener('click', () => { $('adbConnectInput').value = address; });
+      list.appendChild(button);
+    }
+    if (!res.discovered.length) list.textContent = 'No wireless endpoints found. Enter the connection address manually.';
   }
   const devs = res.adb_devices || res.devices || [];
   if (!devs.length) {
-    box.appendChild(makeDiagCard('No Devices Connected', '0 Devices', false, 'Plug in USB (USB Debugging ON) or enter Wireless ADB IP:Port below.'));
+    box.appendChild(makeDiagCard('No Devices Connected', '0 Devices', false, 'Pair the device first, then enter its connection IP and port.'));
   } else {
     for (const d of devs) {
       const ok = d.state === 'device';
@@ -3272,11 +3317,31 @@ $('btnAdbRefresh').addEventListener('click', () => safeRun(async () => {
   const res = await api('GET', '/v1/server/ops/adb');
   renderAdbDevices(res);
 }));
+$('btnAdbPair').addEventListener('click', async () => {
+  const target = $('adbPairInput').value.trim();
+  const code = $('adbPairCode').value.trim();
+  if (!target || !/^\d{6}$/.test(code)) {
+    $('adbActionStatus').textContent = 'Enter the pairing IP, port and six-digit code.';
+    return;
+  }
+  $('adbPairCode').value = '';
+  const button = $('btnAdbPair');
+  button.disabled = true;
+  $('adbActionStatus').textContent = 'Pairing…';
+  try {
+    const result = await api('POST', '/v1/server/ops/adb/pair', { target, code });
+    $('adbActionStatus').textContent = result.message;
+  } catch (error) {
+    $('adbActionStatus').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 $('btnAdbConnect').addEventListener('click', () => safeRun(async () => {
   const target = $('adbConnectInput').value.trim();
-  if (!target) return showToast('Enter IP:Port (e.g. 192.168.1.106:5555)');
+  if (!target) return showToast('Enter the connection IP and port from Wireless debugging');
   const res = await api('POST', '/v1/server/ops/adb/connect', { target });
-  $('opsLogBox').textContent = res.output || 'ADB connect attempted';
+  $('adbActionStatus').textContent = res.output || 'ADB connect attempted';
   renderAdbDevices(res);
   showToast(res.ok ? `Connected ${target}` : 'ADB connect finished (check log)');
 }));
@@ -3503,6 +3568,35 @@ $('btnStartRunProfile').addEventListener('click', () => safeRun(async () => {
   await api('POST', runProfilesPath(), { profile: profile.name });
   await refreshRunProfiles();
 }));
+
+function previewLinkCard(event, task) {
+  let reference;
+  try { reference = JSON.parse(event.message); } catch { return null; }
+  if (!task || !Number.isSafeInteger(event.seq) || !reference?.path) return null;
+  const card = document.createElement('div');
+  card.className = 'msg-assistant-card';
+  const details = document.createElement('p');
+  details.textContent = (reference.repository || state.selectedProject) + ' · ' + reference.path;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'primary-btn small';
+  button.textContent = 'Open Preview';
+  button.addEventListener('click', () => safeRun(async () => {
+    button.disabled = true;
+    try {
+      const result = await api('GET', `/v1/tasks/${encodeURIComponent(task)}/preview-link?seq=${event.seq}`);
+      if (task !== state.selectedTask || state.view !== 'chat') return;
+      const dialog = $('dlgProjectPreviewLink');
+      $('previewLinkFrame').src = result.url;
+      if (!dialog.open) dialog.showModal();
+    } finally {
+      button.disabled = false;
+    }
+  }));
+  card.append(details, button);
+  return card;
+}
+$('dlgProjectPreviewLink').addEventListener('close', () => $('previewLinkFrame').removeAttribute('src'));
 
 // The browser lives on the Bridge. Closing this viewer does not release it.
 const sharedPreviewDialog = $('dlgSharedPreview');

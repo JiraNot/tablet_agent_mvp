@@ -131,6 +131,23 @@ class AccountHTTPTests(LoopbackHTTP, unittest.TestCase):
             db.execute('UPDATE oidc_flows SET expires=0')
         self.assertEqual(self.request('GET', callback, cookie=flow)[0], 401)
 
+    def test_preview_card_ticket_opens_the_selected_path(self):
+        web = self.web_session()
+        with self.core._db() as db:
+            db.execute("INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) "
+                       "VALUES('preview-task','fixture','Preview','codex','build','COMPLETED',0,0)")
+        self.core.append('preview-task', 'message', 'Ready\nPREVIEW_LINK: root /templates/buildnow')
+        seq = self.core.events('preview-task')[-1]['seq']
+        with patch.object(self.core, 'preview', return_value={'status': 'running', 'url': 'http://127.0.0.1:29999'}):
+            status, _, body = self.request('GET', f'/v1/tasks/preview-task/preview-link?seq={seq}', cookie=web)
+            self.assertEqual(status, 200)
+            url = urlsplit(body['url'])
+            target = url.path + '?' + url.query
+            self.assertEqual(self.request('GET', target.split('&path=', 1)[0] + '&path=//outside.test', host=url.netloc)[0], 400)
+            status, headers, _ = self.request('GET', target, host=url.netloc)
+            self.assertEqual(status, 303)
+            self.assertEqual(headers['Location'], '/preview/fixture/templates/buildnow')
+
     def test_preview_ticket_is_host_and_project_scoped_and_revocable(self):
         web = self.web_session()
         self.assertEqual(self.request('GET', '/preview/fixture/', cookie=web)[0], 403)

@@ -15,7 +15,12 @@ from core import BridgeError, TERMINAL
 
 
 PATH_PATTERN = r'/(?!/)[a-zA-Z0-9_./~-]{0,180}'
-DIRECTIVE = re.compile(r'PREVIEW_HANDOFF: ([a-zA-Z0-9][a-zA-Z0-9._-]{0,69}) (' + PATH_PATTERN + r')')
+DIRECTIVE = re.compile(r'PREVIEW_(?:HANDOFF|LINK): ([a-zA-Z0-9][a-zA-Z0-9._-]{0,69}) (' + PATH_PATTERN + r')')
+
+
+def valid_preview_path(path):
+    return (isinstance(path, str) and re.fullmatch(PATH_PATTERN, path) is not None
+            and '//' not in path and not any(part in ('.', '..') for part in path.split('/')))
 
 
 class BrowserWorker:
@@ -100,12 +105,7 @@ class PreviewHandoffs:
         self.agent_server = None
 
     def agent_env(self, task_id):
-        """Return a task-scoped local capability when the task has a running preview."""
-        task = self.core.task(task_id)
-        project = task['project']
-        if not any(self.core.preview(self.core.run_preview.scope(project, repo))['status'] == 'running'
-                   for repo in self.core.run_preview.repositories(project)):
-            return None
+        """Return the task-scoped local capability for its project previews."""
         with self.lock:
             if self.agent_server is None:
                 try:
@@ -152,6 +152,15 @@ class PreviewHandoffs:
                 raise BridgeError('Preview requires an active agent turn', 409)
             if self.core._pending_interaction(task_id, 'preview.handoff') is not None:
                 raise BridgeError('Wait for the user to return the Preview', 409)
+            if data.get('action') == 'start':
+                if task['mode'] != 'build':
+                    raise BridgeError('Starting a dev server requires a Build turn', 409)
+                offer = self.offer(task_id, f"PREVIEW_LINK: {data.get('repository')} /")
+                if offer is None:
+                    raise BridgeError('Select a repository in this project')
+                scope = self.core.run_preview.scope(task['project'], offer['repository'])
+                preview = self.core.start_preview(scope)
+                return {'status': preview['status']}
             if data.get('action') == 'open':
                 repo, path = data.get('repository'), data.get('path')
                 offer = self.offer(task_id, f'PREVIEW_HANDOFF: {repo} {path}')
@@ -173,7 +182,7 @@ class PreviewHandoffs:
         repo, path = match.groups()
         repositories = self.core.run_preview.repositories(task['project'])
         repository = '' if repositories == [''] and repo == 'root' else repo
-        if repository not in repositories:
+        if repository not in repositories or not valid_preview_path(path):
             return None
         return {'repository': repository, 'path': path}
 
