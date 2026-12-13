@@ -9,8 +9,11 @@ internal class ChatDrafts(context: Context) {
     private val preferences = context.getSharedPreferences("omnidev_chat_drafts", Context.MODE_PRIVATE)
     private val drafts = mutableStateMapOf<String, String>()
 
-    fun conversation(project: String, task: String): Draft =
-        Draft(JSONArray().put(project).put(task).toString())
+    fun conversation(project: String, task: String, account: String = ""): Draft {
+        val key = JSONArray()
+        if (account.isNotEmpty()) key.put(account)
+        return Draft(key.put(project).put(task).toString())
+    }
 
     inner class Draft(private val key: String) {
         var text: String

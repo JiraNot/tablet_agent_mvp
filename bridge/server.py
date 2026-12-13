@@ -3,6 +3,7 @@
 from __future__ import annotations
 import hashlib
 import hmac
+from html import escape
 import json
 import os
 import secrets
@@ -14,10 +15,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError as UrlHTTPError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
-from urllib.request import Request as UrlRequest, urlopen
+from urllib.request import Request as UrlRequest, build_opener, urlopen
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from core import LocalCore, BridgeError
+from oidc import NoRedirect, OIDCConfig, SECRET_RE, WorkspaceAuth, digest, https_url
+from pairing import PAIR_TTL, PairingAuth, PairingConfig
+from github_app import GitHubInstallation
 
 WEBUI_DIR = Path(__file__).resolve().parent / 'webui'
 WEBUI_MIME = {
@@ -31,18 +35,24 @@ WEBUI_MIME = {
 
 class Handler(BaseHTTPRequestHandler):
     core: LocalCore
+    account_auth = None
+    android_fingerprints = ()
+    github_app = None
+    preview_origin = ''
     server_version = 'TabletAgentBridge/0.1'
 
     def log_message(self, format, *args):
         # Avoid logging URL parameters or secrets from client requests.
         pass
 
-    def reply(self, code: int, obj):
+    def reply(self, code: int, obj, *, cookie=''):
         payload=json.dumps(obj,ensure_ascii=False).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type','application/json; charset=utf-8')
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
+        if cookie:
+            self.send_header('Set-Cookie', cookie)
         self.send_header('Content-Length',str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -63,17 +73,130 @@ class Handler(BaseHTTPRequestHandler):
             return ''
 
     def _has_valid_auth(self) -> bool:
+        if self.account_auth:
+            return self._account_session() is not None
         bearer = self.headers.get('Authorization', '')
         if secrets.compare_digest(bearer, 'Bearer ' + self.core.token):
             return True
         sess = self._cookie_value('omnidev_session')
         return bool(sess and secrets.compare_digest(sess, self._cookie_value_expected()))
 
+    def _account_session(self):
+        bearer = self.headers.get('Authorization', '')
+        if bearer.startswith('Bearer '):
+            session = self.account_auth.session(bearer[7:], 'android')
+            if session:
+                return session
+        session = self.account_auth.session(self._cookie_value('__Host-omnidev'), 'web')
+        if session and self.command not in {'GET', 'HEAD'} and self.headers.get('Origin') != self.account_auth.config.origin:
+            raise BridgeError('Request origin is not allowed', 403)
+        return session
+
+    @staticmethod
+    def _auth_cookie(name, value, max_age):
+        return f'{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}'
+
+    def _auth_redirect(self, url, *cookies):
+        self.send_response(303)
+        self.send_header('Location', url)
+        for cookie in cookies:
+            self.send_header('Set-Cookie', cookie)
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def _account_route(self, path, seg):
+        auth = self.account_auth
+        method = self.command
+        q = parse_qs(path.query)
+        if seg == ['v1', 'auth', 'status'] and method == 'GET':
+            session = self._account_session() if auth else None
+            return self.reply(200, {'mode': auth.config.mode if auth else 'device',
+                                    'authenticated': bool(session) if auth else self._has_valid_auth(),
+                                    'github_app': bool(self.github_app),
+                                    'account_id': digest(session['issuer'] + '\0' + session['subject']) if session else None})
+        if not auth:
+            raise BridgeError('Account login is not configured', 404)
+        if seg == ['v1', 'auth', 'pairing', 'redeem'] and method == 'POST' and isinstance(auth, PairingAuth):
+            obj = self._body(max_bytes=2048)
+            client = obj.get('client')
+            origin = self.headers.get('Origin')
+            if (client == 'web' or origin is not None) and origin != auth.config.origin:
+                raise BridgeError('Request origin is not allowed', 403)
+            session_token = auth.redeem(obj.get('code'), client)
+            if client == 'web':
+                cookie = self._auth_cookie('__Host-omnidev', session_token, auth.session_ttl)
+                return self.reply(200, {'ok': True}, cookie=cookie)
+            return self.reply(200, {'session': session_token})
+        if isinstance(auth, PairingAuth) and (seg[:1] == ['auth'] or seg[:3] == ['v1', 'auth', 'android']):
+            raise BridgeError('This workspace uses a pairing code', 404)
+        if seg == ['.well-known', 'assetlinks.json'] and method == 'GET' and self.android_fingerprints:
+            return self.reply(200, [{'relation': ['delegate_permission/common.handle_all_urls'], 'target': {
+                'namespace': 'android_app', 'package_name': 'com.tabletagent.local',
+                'sha256_cert_fingerprints': list(self.android_fingerprints),
+            }}])
+        if seg == ['v1', 'auth', 'android', 'start'] and method == 'POST':
+            return self.reply(200, {'authorization_url': auth.prepare_android(self._body().get('challenge'))})
+        if seg == ['v1', 'auth', 'android', 'exchange'] and method == 'POST':
+            obj = self._body()
+            return self.reply(200, {'session': auth.exchange(obj.get('grant'), obj.get('verifier'))})
+        if seg in (['auth', 'login'], ['auth', 'android', 'start']) and method == 'GET':
+            url, cookie = auth.start() if seg == ['auth', 'login'] else auth.start_android(q.get('ticket', [''])[0])
+            return self._auth_redirect(url, self._auth_cookie('__Host-omnidev-flow', cookie, 600))
+        if seg == ['auth', 'callback'] and method == 'GET':
+            client, value = auth.callback(q.get('state', [''])[0], self._cookie_value('__Host-omnidev-flow'), q.get('code', [''])[0])
+            clear = self._auth_cookie('__Host-omnidev-flow', '', 0)
+            if client == 'android':
+                return self._auth_redirect(auth.config.origin + '/auth/android/callback?grant=' + quote(value), clear)
+            return self._auth_redirect('/', clear, self._auth_cookie('__Host-omnidev', value, 86400))
+        if seg == ['auth', 'android', 'callback'] and method == 'GET':
+            grant = q.get('grant', [''])[0]
+            if not SECRET_RE.fullmatch(grant):
+                raise BridgeError('Sign-in expired. Start again in OmniDev.', 401)
+            host = urlsplit(auth.config.origin).netloc
+            link = escape(f'intent://{host}/auth/android/callback?grant={grant}'
+                          '#Intent;scheme=https;package=com.tabletagent.local;end', quote=True)
+            payload = (f'<!doctype html><html lang="en"><meta charset="utf-8">'
+                       f'<title>Return to OmniDev</title><h1>Return to OmniDev</h1>'
+                       f'<p><a href="{link}">Open OmniDev to finish signing in</a></p></html>').encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        session = self._account_session()
+        if not session:
+            raise BridgeError('Sign in to OmniDev', 401)
+        if seg == ['v1', 'auth', 'pairing', 'code'] and method == 'POST' and isinstance(auth, PairingAuth):
+            return self.reply(200, {'code': auth.issue(), 'expires_in': PAIR_TTL})
+        if seg == ['v1', 'auth', 'sessions'] and method == 'GET':
+            return self.reply(200, {'sessions': auth.sessions(session)})
+        if seg == ['v1', 'auth', 'logout'] and method == 'POST':
+            auth.revoke(session, session['id'])
+            self.send_response(204)
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Set-Cookie', self._auth_cookie('__Host-omnidev', '', 0))
+            self.end_headers()
+            return
+        if len(seg) == 4 and seg[:3] == ['v1', 'auth', 'sessions'] and method == 'DELETE':
+            auth.revoke(session, seg[3])
+            return self.reply(200, {'ok': True})
+        if seg == ['v1', 'auth', 'github'] and method == 'GET':
+            return self.reply(200, {'connect_url': self.github_app.connect_url if self.github_app else None})
+        raise BridgeError('Endpoint not found', 404)
+
     def _cookie_value_expected(self) -> str:
         return self._session_cookie_value()
 
-    def _proxy_preview(self, project: str, rest_path: str, query_str: str):
-        if not self._has_valid_auth():
+    def _proxy_preview(self, project: str, rest_path: str, query_str: str, *, isolated=False):
+        if self.account_auth and not isolated:
+            return self.reply(403, {'error': 'Account mode requires a separate preview origin'})
+        if not isolated and not self._has_valid_auth():
             return self.reply(401, {'error': 'Invalid device token'})
         name, separator, folder = project.partition('~')
         scope = self.core.repository_scope(name, folder if separator else None)
@@ -100,13 +223,17 @@ class Handler(BaseHTTPRequestHandler):
                 fwd_headers[h] = self.headers.get(h)
         req = UrlRequest(upstream, data=body, headers=fwd_headers, method=self.command)
         try:
-            with urlopen(req, timeout=10) as resp:
+            open_preview = build_opener(NoRedirect()).open if isolated else urlopen
+            with open_preview(req, timeout=10) as resp:
                 data = resp.read()
                 self.send_response(resp.status)
                 for k, v in resp.headers.items():
-                    if k.lower() in ('content-type', 'cache-control'):
+                    if k.lower() == 'content-type' or (not isolated and k.lower() == 'cache-control'):
                         self.send_header(k, v)
-                if not rest_path:
+                if isolated:
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Referrer-Policy', 'no-referrer')
+                if not rest_path and not isolated:
                     self.send_header('Set-Cookie', f'omnidev_preview_proj={project}; HttpOnly; SameSite=Lax; Path=/')
                     self.send_header('Set-Cookie', f'omnidev_session={self._session_cookie_value()}; HttpOnly; SameSite=Lax; Path=/')
                 self.send_header('Content-Length', str(len(data)))
@@ -116,6 +243,9 @@ class Handler(BaseHTTPRequestHandler):
             data = e.read()
             self.send_response(e.code)
             self.send_header('Content-Type', e.headers.get('Content-Type', 'text/plain; charset=utf-8'))
+            if isolated:
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -123,6 +253,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         except Exception as e:
             return self.reply(502, {'error': f'Preview proxy failed: {e}'})
+
+    def _isolated_preview(self, path, seg):
+        if len(seg) == 3 and seg[:2] == ['_omnidev', 'open'] and self.command == 'GET':
+            ticket = parse_qs(path.query).get('ticket', [''])[0]
+            try:
+                cookie, project = self.account_auth.preview_exchange(ticket, seg[2])
+            except BridgeError:
+                project = self.account_auth.preview_project(self._cookie_value('__Host-omnidev-preview'))
+                if project == seg[2]:
+                    return self._auth_redirect('/preview/' + quote(project, safe='') + '/')
+                raise
+            return self._auth_redirect('/preview/' + quote(project, safe='') + '/',
+                                       self._auth_cookie('__Host-omnidev-preview', cookie, 1800))
+        project = self.account_auth.preview_project(self._cookie_value('__Host-omnidev-preview'))
+        if not project:
+            raise BridgeError('Open this preview from the workspace', 401)
+        if seg[:1] == ['preview'] and len(seg) >= 2:
+            if seg[1] != project:
+                raise BridgeError('This preview session is for a different project', 403)
+            rest = '/'.join(seg[2:])
+            if rest and path.path.endswith('/'):
+                rest += '/'
+        else:
+            rest = path.path.lstrip('/')
+        return self._proxy_preview(project, rest, path.query, isolated=True)
 
     def _stream_task_events(self, tid: str, after: int):
         if not self._has_valid_auth():
@@ -139,6 +294,8 @@ class Handler(BaseHTTPRequestHandler):
         last_ping = time.time()
         try:
             while True:
+                if self.account_auth and not self._has_valid_auth():
+                    break
                 page = self.core.events_page(tid, cursor)
                 for ev in page.get('events', []):
                     cursor = max(cursor, int(ev.get('seq', 0)))
@@ -217,6 +374,13 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self):
         path=urlsplit(self.path)
         seg=[unquote(x) for x in path.path.split('/') if x]
+        if self.account_auth and self.preview_origin and self.headers.get('Host', '').lower() == urlsplit(self.preview_origin).netloc.lower():
+            return self._isolated_preview(path, seg)
+        if seg[:1] == ['auth'] or seg == ['.well-known', 'assetlinks.json'] or (
+                seg[:2] == ['v1', 'auth'] and seg != ['v1', 'auth', 'session']):
+            return self._account_route(path, seg)
+        if self.account_auth and seg[:1] == ['v1'] and not self._has_valid_auth():
+            raise BridgeError('Sign in to OmniDev', 401)
         if len(seg) >= 3 and seg[:2] == ['v1', 'projects'] and not (
             self.command == 'POST' and len(seg) == 3 and seg[2] in ('group', 'import')
         ):
@@ -239,7 +403,7 @@ class Handler(BaseHTTPRequestHandler):
             if path.path.endswith('/') and rest:
                 rest += '/'
             return self._proxy_preview(proj, rest, path.query)
-        if not (seg and seg[0] in ('v1','ui')) and path.path not in ('/','/health'):
+        if not self.account_auth and not (seg and seg[0] in ('v1','ui')) and path.path not in ('/','/health'):
             sess = self._cookie_value('omnidev_session')
             prev_proj = self._cookie_value('omnidev_preview_proj')
             if sess and secrets.compare_digest(sess, self._session_cookie_value()):
@@ -283,6 +447,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(413,{'error':'Media file too large'})
             self.send_response(200)
             self.send_header('Content-Type',img_mime)
+            if ext == '.svg':
+                self.send_header('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'")
             self.send_header('X-Content-Type-Options','nosniff')
             self.send_header('Cache-Control','private, max-age=60')
             self.send_header('Content-Length',str(len(data)))
@@ -290,9 +456,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         bearer=self.headers.get('Authorization','')
-        if not secrets.compare_digest(bearer,'Bearer '+self.core.token):
+        if not self.account_auth and not secrets.compare_digest(bearer,'Bearer '+self.core.token):
             return self.reply(401,{'error':'Invalid device token'})
         if seg==['v1','auth','session'] and method=='POST':
+            if self.account_auth:
+                return self.reply(200, {'ok': True})
             payload=json.dumps({'ok':True}).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type','application/json; charset=utf-8')
@@ -469,8 +637,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200,self.core.git_checkout(name,str(obj.get('branch','')),create=bool(obj.get('create',False))))
                 if seg[4]=='push' and method=='POST':
                     obj=self._body()
+                    if self.account_auth:
+                        if not self.github_app:
+                            raise BridgeError('Configure a GitHub App installation on the Bridge before pushing',403)
+                        return self.reply(200,self.core.git_push(name,str(obj.get('remote','origin')),str(obj.get('branch','')),installation=self.github_app))
                     return self.reply(200,self.core.git_push(name,str(obj.get('remote','origin')),str(obj.get('branch','')),token=str(obj.get('token',''))))
                 if seg[4]=='create-and-push' and method=='POST':
+                    if self.account_auth:
+                        raise BridgeError('Add an existing repository to the GitHub App installation first',403)
                     obj=self._body()
                     return self.reply(200,self.core.git_create_and_push(name,repo_name=str(obj.get('repo_name','')),is_private=bool(obj.get('private',True)),description=str(obj.get('description','')),token=str(obj.get('token','')),user_name=str(obj.get('user_name','')),user_email=str(obj.get('user_email',''))))
                 if seg[4]=='checkpoint' and method=='POST':
@@ -532,6 +706,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200,self.core.terminal_stop(name))
             if len(seg)>=4 and seg[3]=='preview':
                 if len(seg)==4 and method=='GET':return self.reply(200,self.core.preview(name))
+                if len(seg)==5 and seg[4]=='access' and method=='GET':
+                    if not self.account_auth or not self.preview_origin:
+                        raise BridgeError('Configure a separate HTTPS preview origin on the Bridge',503)
+                    if self.core.preview(name).get('status') != 'running':
+                        raise BridgeError('Start the dev server before opening a preview',409)
+                    ticket = self.account_auth.preview_ticket(self._account_session(), str(name))
+                    return self.reply(200, {'url': self.preview_origin + '/_omnidev/open/' + quote(str(name), safe='') + '?ticket=' + quote(ticket)})
                 if len(seg)==5 and seg[4]=='start' and method=='POST':
                     obj=self._body();port=obj.get('port')
                     return self.reply(200,self.core.start_preview(name,None if port is None else int(port)))
@@ -645,10 +826,25 @@ class Handler(BaseHTTPRequestHandler):
     do_PUT = _process
     do_DELETE = _process
 
-def create_server(home:Path,port:int=8765):
+def create_server(home:Path,port:int=8765, *, oidc_config=None, oidc_provider=None, pairing_config=None,
+                  android_fingerprints=(), installation=None, preview_origin=''):
+    if oidc_config and pairing_config:
+        raise ValueError('Choose one workspace login mode')
+    auth_config = oidc_config or pairing_config
+    if preview_origin:
+        https_url(preview_origin, origin=True)
+        if not auth_config or urlsplit(preview_origin).hostname == urlsplit(auth_config.origin).hostname:
+            raise ValueError('Account previews require a separate HTTPS hostname')
     bridge=LocalCore(home)
+    auth=WorkspaceAuth(bridge, oidc_config, oidc_provider) if oidc_config else None
+    if pairing_config:
+        auth = PairingAuth(bridge, pairing_config)
     class BoundHandler(Handler):
         core=bridge
+        account_auth=auth
+        github_app=installation
+    BoundHandler.android_fingerprints = android_fingerprints
+    BoundHandler.preview_origin = preview_origin
     server=ThreadingHTTPServer(('127.0.0.1',port),BoundHandler)
     os.environ['TABLET_BRIDGE_PORT'] = str(server.server_address[1])
     server.daemon_threads=True
@@ -657,10 +853,19 @@ def create_server(home:Path,port:int=8765):
 if __name__=='__main__':
     home=Path(os.getenv('TABLET_AGENT_HOME',str(Path.home()/'tablet-agent')))
     port=int(os.getenv('TABLET_AGENT_PORT','8765'))
-    server,core=create_server(home,port)
+    oidc_config = OIDCConfig.from_env(os.environ)
+    pairing_origin = os.getenv('TABLET_PAIRING_ORIGIN', '')
+    pairing_config = PairingConfig(pairing_origin) if pairing_origin else None
+    os.environ.pop('TABLET_OIDC_CLIENT_SECRET', None)
+    installation = GitHubInstallation.from_env(os.environ)
+    os.environ.pop('TABLET_GITHUB_APP_PRIVATE_KEY', None)
+    fingerprints = tuple(x.strip().upper() for x in os.getenv('TABLET_ANDROID_CERT_FINGERPRINTS', '').split(',') if x.strip())
+    server,core=create_server(home,port,oidc_config=oidc_config,pairing_config=pairing_config,
+                              android_fingerprints=fingerprints,installation=installation,
+                              preview_origin=os.getenv('TABLET_PREVIEW_ORIGIN', ''))
     print('Local Tablet Agent API: http://127.0.0.1:%d'%port,flush=True)
-    if os.getenv('TABLET_AGENT_EMBEDDED')!='1':
-        print('Device token (paste once in native app Settings):',core.token,flush=True)
+    if not (oidc_config or pairing_config) and os.getenv('TABLET_AGENT_EMBEDDED')!='1':
+        print('Device-token mode. Configure the device token through your local setup.',flush=True)
     print('Workspace:',core.workspaces,flush=True)
     try:server.serve_forever(poll_interval=.25)
     except KeyboardInterrupt:pass

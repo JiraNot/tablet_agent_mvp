@@ -91,6 +91,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
+    private var accountCallback by mutableStateOf<Uri?>(null)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
@@ -103,11 +104,18 @@ class MainActivity : ComponentActivity() {
             SecureDeviceToken.save(this, initToken)
         }
         NetworkMonitor.start(this)
-        setContent { MaterialTheme(colorScheme = lightColorScheme()) { TabletAgentApp() } }
+        accountCallback = intent?.data
+        setContent { MaterialTheme(colorScheme = lightColorScheme()) {
+            TabletAgentApp(accountCallback, onAccountCallbackConsumed = { accountCallback = null })
+        } }
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        if (intent.data != null) {
+            accountCallback = intent.data
+            return
+        }
         val t = intent.getStringExtra("SET_TOKEN")?.trim()
         if (!t.isNullOrBlank()) {
             SecureDeviceToken.save(this, t)
@@ -120,12 +128,14 @@ private fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { get
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TabletAgentApp() {
+fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var token by remember { mutableStateOf(SecureDeviceToken.get(context)) }
     var remoteConfig by remember { mutableStateOf(SecureRemoteBridge.load(context)) }
-    val activeToken = remember(token, remoteConfig) { remoteConfig.remoteToken.ifBlank { token } }
+    val activeToken = remember(token, remoteConfig) {
+        remoteConfig.accountSession.ifBlank { remoteConfig.remoteToken.ifBlank { token } }
+    }
     val bridgePort = 8765
     val api = remember(activeToken, remoteConfig) {
         val headers = buildMap {
@@ -138,6 +148,10 @@ fun TabletAgentApp() {
             baseUrl = remoteConfig.remoteUrl.takeIf { it.isNotBlank() },
             extraHeaders = headers
         )
+    }
+    val account = rememberWorkspaceAccount(api, remoteConfig, accountCallback, onAccountCallbackConsumed) { updated ->
+        SecureRemoteBridge.save(context, updated)
+        remoteConfig = updated
     }
     var bridgeRuntime by remember { mutableStateOf("") }
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -167,6 +181,7 @@ fun TabletAgentApp() {
     var approvals by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var eventCursor by rememberSaveable { mutableIntStateOf(0) }
     var previewUrl by remember { mutableStateOf("") }
+    var previewRenewAt by remember { mutableLongStateOf(0L) }
     var previewState by remember { mutableStateOf("stopped") }
     var previewLogs by remember { mutableStateOf<List<String>>(emptyList()) }
     var files by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -218,7 +233,23 @@ fun TabletAgentApp() {
     var showSlmManagerDialog by remember { mutableStateOf(false) }
     var pickerExpanded by remember { mutableStateOf(false) }
     val chatDrafts = remember(context) { ChatDrafts(context) }
-    var prompt by chatDrafts.conversation(selectedProject, selectedTask)
+    val draftAccount = if (account.enabled) account.id.ifBlank { "account-pending" } else ""
+    var prompt by chatDrafts.conversation(selectedProject, selectedTask, draftAccount)
+    LaunchedEffect(account.enabled, account.signedIn) {
+        if (account.enabled && !account.signedIn) {
+            projects = emptyList()
+            tasks = emptyList()
+            events = emptyList()
+            approvals = emptyList()
+            archivedConversations = emptyList()
+            selectedProject = ""
+            selectedTask = ""
+            fileBody = ""
+            fileName = ""
+            previewUrl = ""
+            previewState = "stopped"
+        }
+    }
     var mode by rememberSaveable { mutableStateOf("plan") }
     var availableAgents by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selectedAgent by rememberSaveable { mutableStateOf("codex") }
@@ -498,7 +529,7 @@ fun TabletAgentApp() {
         if (cleanText.isBlank() || !online || activeToken.isBlank() || project.isBlank()) return false
 
         val originalConversation = selectedTask
-        val draft = chatDrafts.conversation(project, originalConversation)
+        val draft = chatDrafts.conversation(project, originalConversation, draftAccount)
         val originalDraft = draft.text
         val taskMode = if (checkCoolify) "plan" else mode
         val response = try {
@@ -519,7 +550,7 @@ fun TabletAgentApp() {
         if (!checkCoolify && draft.text == originalDraft) draft.text = ""
         if (selectedProject == project && selectedTask == originalConversation) {
             if (checkCoolify && originalConversation.isBlank() && draft.text.isNotBlank()) {
-                val reportDraft = chatDrafts.conversation(project, taskId)
+                val reportDraft = chatDrafts.conversation(project, taskId, draftAccount)
                 if (reportDraft.text.isBlank()) {
                     reportDraft.text = draft.text
                     draft.text = ""
@@ -864,7 +895,7 @@ fun TabletAgentApp() {
             delay(if (hasRunningTask) 700L else 3200L)
         }
     }
-    fun updatePreview(target: String, response: JSONObject) {
+    suspend fun updatePreview(target: String, response: JSONObject) {
         if (target != activeToolProject) return
         val previousState = previewState
         previewState = response.optString("status", "stopped")
@@ -873,7 +904,16 @@ fun TabletAgentApp() {
             tab = 1
         }
         val url = response.optString("url", "")
-        previewUrl = if (url.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
+        previewUrl = if (url.isNotBlank() && account.enabled) {
+            if (previousState == "running" && previewUrl.isNotBlank() && android.os.SystemClock.elapsedRealtime() < previewRenewAt) {
+                previewUrl
+            } else {
+                val access = runCatching { api.previewAccess(target) }.getOrDefault("")
+                if (target != activeToolProject) return
+                previewRenewAt = android.os.SystemClock.elapsedRealtime() + 20 * 60_000
+                access
+            }
+        } else if (url.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
             "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(target, "UTF-8")}/"
         } else url
         previewLogs = response.optJSONArray("logs")?.let { logs ->
@@ -890,7 +930,7 @@ fun TabletAgentApp() {
         }
     }
 
-    LaunchedEffect(toolProject, activeToken, remoteConfig, online) {
+    LaunchedEffect(toolProject, activeToken, remoteConfig, online, account.enabled) {
         updatePreview(toolProject, JSONObject())
         if (toolProject.isNotBlank() && activeToken.isNotBlank() && online) {
             while (isActive) {
@@ -1059,6 +1099,11 @@ fun TabletAgentApp() {
                         onExportProject = doExportProject,
                         onViewMemory = doViewMemory
                     )
+                    if (account.enabled) {
+                        TextButton(onClick = account.open, modifier = Modifier.align(Alignment.End)) {
+                            Text(if (account.signedIn) "Account" else "Sign in to OmniDev")
+                        }
+                    }
                     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
                         if (repositories.isNotEmpty()) {
                             var repositoryMenu by remember { mutableStateOf(false) }
@@ -1943,6 +1988,8 @@ fun TabletAgentApp() {
             GitReviewDialog(
                 project = toolProject,
                 api = api,
+                workspaceAccount = account.enabled,
+                managedGitHub = account.managedGitHub,
                 onDismiss = { gitReviewDialog = false; gitRevision += 1 },
                 initialTab = gitReviewInitialTab,
                 onStatusChanged = { gitRevision += 1 },
@@ -2769,8 +2816,14 @@ private fun LocalPreview(
             ?: runCatching { android.net.Uri.parse(remoteCfg.remoteUrl).host }.getOrNull()
             ?: "127.0.0.1"
     }
-    val headers = remember(tok, remoteCfg) {
+    val headers = remember(tok, remoteCfg, url) {
+        val target = Uri.parse(url)
+        val server = Uri.parse(remoteCfg.remoteUrl)
         buildMap {
+            if (remoteCfg.accountSession.isNotBlank() ||
+                (remoteCfg.remoteUrl.isNotBlank() && (target.host != server.host || target.scheme != server.scheme || target.port != server.port))) {
+                return@buildMap
+            }
             if (tok.isNotBlank()) put("Authorization", "Bearer $tok")
             if (remoteCfg.cfClientId.isNotBlank()) put("CF-Access-Client-Id", remoteCfg.cfClientId)
             if (remoteCfg.cfClientSecret.isNotBlank()) put("CF-Access-Client-Secret", remoteCfg.cfClientSecret)
@@ -4060,6 +4113,8 @@ fun GitReviewDialog(
     onAutoFixPrompt: ((String) -> Unit)? = null,
     initialTab: Int = 0,
     onStatusChanged: () -> Unit = {},
+    workspaceAccount: Boolean = false,
+    managedGitHub: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     val dialogCtx = LocalContext.current
@@ -4935,8 +4990,8 @@ fun GitReviewDialog(
 
     if (showPushDialog) {
         val ctx = LocalContext.current
-        val hasDeviceGitHub = SecureSecrets.hasKey(ctx, SecureSecrets.KEY_GITHUB)
-        val hasServerGitHub = statusObj?.optBoolean("github_auth_configured") == true
+        val hasDeviceGitHub = !workspaceAccount && SecureSecrets.hasKey(ctx, SecureSecrets.KEY_GITHUB)
+        val hasServerGitHub = if (workspaceAccount) managedGitHub else statusObj?.optBoolean("github_auth_configured") == true
         val hasGh = hasDeviceGitHub || hasServerGitHub
         val originTracking = statusObj?.optJSONObject("origin_tracking")?.takeIf { it.optString("branch") == currentBranch }
         val originBehind = originTracking?.optInt("behind") ?: 0
@@ -5041,7 +5096,7 @@ fun GitReviewDialog(
                         }
                         Text("Pushes strictly over secure loopback authorization. Force-push is disabled.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-                        TextButton(
+                        if (!workspaceAccount) TextButton(
                             onClick = {
                                 newRepoName = project
                                 createNewRepoMode = true
@@ -5076,7 +5131,7 @@ fun GitReviewDialog(
                         pushError = ""
                         scope.launch {
                             try {
-                                val ghToken = SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB)
+                                val ghToken = if (workspaceAccount) "" else SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB)
                                 if (createNewRepoMode) {
                                     val ghEmail = SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB_EMAIL)
                                     val res = api.gitCreateAndPush(project, newRepoName, isPrivateRepo, newRepoDesc, ghToken, ghUser, ghEmail)

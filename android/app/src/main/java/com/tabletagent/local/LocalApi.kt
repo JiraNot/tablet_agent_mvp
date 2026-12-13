@@ -35,6 +35,7 @@ class LocalApi(
             val conn = URL(host + path).openConnection() as HttpURLConnection
             try {
                 conn.requestMethod = method
+                conn.instanceFollowRedirects = false
                 conn.connectTimeout = 5000
                 conn.readTimeout = when {
                     path == "/v1/projects" && method == "POST" ->
@@ -54,7 +55,7 @@ class LocalApi(
                 val code = conn.responseCode
                 val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
-                val parsed = JSONObject(raw)
+                val parsed = JSONObject(raw.ifBlank { "{}" })
                 if (code !in 200..299) throw IllegalStateException(parsed.optString("error", "HTTP $code"))
                 parsed
             } finally { conn.disconnect() }
@@ -75,6 +76,18 @@ class LocalApi(
     }
 
     suspend fun health(): Boolean = healthInfo()?.optBoolean("ok", false) == true
+    suspend fun accountStatus(): JSONObject = request("GET", "/v1/auth/status")
+    suspend fun accountStart(challenge: String): String =
+        request("POST", "/v1/auth/android/start", JSONObject().put("challenge", challenge)).getString("authorization_url")
+    suspend fun accountExchange(grant: String, verifier: String): String =
+        request("POST", "/v1/auth/android/exchange", JSONObject().put("grant", grant).put("verifier", verifier)).getString("session")
+    suspend fun accountSessions(): JSONArray = request("GET", "/v1/auth/sessions").getJSONArray("sessions")
+    suspend fun accountRevoke(id: String) = request("DELETE", "/v1/auth/sessions/${encode(id)}")
+    suspend fun accountLogout() = request("POST", "/v1/auth/logout")
+    suspend fun accountGitHub(): JSONObject = request("GET", "/v1/auth/github")
+    suspend fun accountPair(code: String): String =
+        request("POST", "/v1/auth/pairing/redeem", JSONObject().put("code", code).put("client", "android")).getString("session")
+    suspend fun accountPairingCode(): JSONObject = request("POST", "/v1/auth/pairing/code")
     suspend fun projects(): JSONArray = request("GET", "/v1/projects").getJSONArray("projects")
     suspend fun groupProjects(name: String, projects: List<String>) = request("POST", "/v1/projects/group",
         JSONObject().put("name", name).put("projects", JSONArray(projects)))
@@ -184,6 +197,7 @@ class LocalApi(
     suspend fun projectInstructions(project: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/instructions")
     suspend fun saveProjectInstructions(project: String, content: String): JSONObject = request("PUT", "/v1/projects/${encode(project)}/instructions", JSONObject().put("content", content))
     suspend fun previewStatus(project: String): JSONObject = request("GET", "${repositoryToolPath(project)}/preview")
+    suspend fun previewAccess(project: String): String = request("GET", "${repositoryToolPath(project)}/preview/access").getString("url")
     suspend fun previewStart(project: String): JSONObject = request("POST", "${repositoryToolPath(project)}/preview/start", JSONObject())
     suspend fun previewStop(project: String): JSONObject = request("POST", "${repositoryToolPath(project)}/preview/stop", JSONObject())
     suspend fun exportProject(project: String, includeEnv: Boolean = false): JSONObject = request("POST", "/v1/projects/${encode(project)}/export", JSONObject().put("include_env", includeEnv))

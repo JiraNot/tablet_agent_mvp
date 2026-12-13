@@ -44,3 +44,11 @@ Reason: Development standards, test conventions, and architecture contracts are 
 ### ADR-011 — Progressive Disclosure Settings Hierarchy
 Decision: Reorganize Settings into distinct tabbed/categorized cards: General & Layout, Agents & Runtime, Projects & Instructions, Security & Secrets, and Diagnostics & Health.
 Reason: Prevents UI cognitive overload on tablet touchscreens while enabling rapid diagnostic inspection and credential rotation without navigating desktop-like configuration trees.
+
+### Workspace accounts over HTTPS
+
+OpenID Connect with Authorization Code and PKCE enables the same account on web and Android. Only configured provider subjects are trusted workspace operators. For the current single-workspace architecture an admitted account can use the existing terminal and project tools. Invitations are configured by the server operator.
+
+The Bridge issues revocable sessions per browser or Android client. Android begins in its external browser and returns via a verified HTTPS App Link with a bound one-time grant. A separate preview hostname isolates project content from application sessions. GitHub App installation grants are scoped independently to one configured repository for each push.
+
+For a personal workspace, device pairing can use an existing HTTPS Cloudflare Tunnel without an external identity provider. The WSL operator issues the initial one-time code. Authorized devices may then invite additional devices, and each browser or APK session can be revoked individually. A paired device is a trusted operator of the same workspace.

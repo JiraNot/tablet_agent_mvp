@@ -2,6 +2,8 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   token: localStorage.getItem('omnidev_token') || '',
+  authMode: 'device',
+  authAccount: '',
   theme: localStorage.getItem('omnidev_theme') || 'light',
   projects: [],
   tasks: [],
@@ -36,7 +38,7 @@ document.documentElement.dataset.theme = state.theme;
 
 const chatDrafts = new Map();
 const chatDraftKey = (project = state.selectedProject, task = state.selectedTask) =>
-  'omnidev_draft:' + JSON.stringify([project, task]);
+  'omnidev_draft:' + JSON.stringify(state.authMode !== 'device' ? [state.authAccount, project, task] : [project, task]);
 
 function readChatDraft(key) {
   if (chatDrafts.has(key)) return chatDrafts.get(key);
@@ -86,7 +88,7 @@ async function safeRun(fn) {
 
 async function api(method, path, body = null) {
   const headers = { Accept: 'application/json' };
-  if (state.token) headers.Authorization = `Bearer ${state.token}`;
+  if (state.token && state.authMode === 'device') headers.Authorization = `Bearer ${state.token}`;
   if (body !== null) headers['Content-Type'] = 'application/json';
   const res = await fetch(path, {
     method,
@@ -95,7 +97,8 @@ async function api(method, path, body = null) {
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
-    openTokenDialog();
+    if (state.authMode !== 'device') showAccount(false);
+    else openTokenDialog();
     throw new Error(data.error || 'Unauthorized');
   }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -107,6 +110,87 @@ function openTokenDialog() {
   const dlg = $('dlgToken');
   if (!dlg.open) dlg.showModal();
 }
+
+async function showAccount(authenticated) {
+  const dialog = $('dlgAccount');
+  if (!dialog.open) dialog.showModal();
+  const pairing = state.authMode === 'pairing';
+  $('accountSignIn').hidden = authenticated || pairing;
+  $('accountPairForm').hidden = authenticated || !pairing;
+  $('accountPairAdd').hidden = !authenticated || !pairing;
+  clearPairingCode();
+  $('accountSignOut').hidden = !authenticated;
+  $('accountGitHub').hidden = true;
+  dialog.querySelector('[data-close="dlgAccount"]').hidden = !authenticated;
+  const list = $('accountSessions');
+  list.textContent = '';
+  if (!authenticated) return;
+  const [sessions, github] = await Promise.all([
+    api('GET', '/v1/auth/sessions'),
+    api('GET', '/v1/auth/github'),
+  ]);
+  if (github.connect_url) {
+    $('accountGitHub').href = github.connect_url;
+    $('accountGitHub').hidden = false;
+  }
+  for (const session of sessions.sessions || []) {
+    const row = document.createElement('div');
+    const name = document.createElement('span');
+    name.textContent = `${session.client === 'android' ? 'Android' : 'Browser'} · ${new Date(session.created * 1000).toLocaleString()}`;
+    row.append(name);
+    if (!session.current) {
+      const revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.className = 'ghost-btn';
+      revoke.textContent = 'Sign out this device';
+      revoke.addEventListener('click', () => safeRun(async () => {
+        await api('DELETE', `/v1/auth/sessions/${encodeURIComponent(session.id)}`);
+        await showAccount(true);
+      }));
+      row.append(revoke);
+    }
+    list.append(row);
+  }
+}
+
+$('dlgAccount').addEventListener('cancel', (event) => {
+  if (!$('accountSignIn').hidden || !$('accountPairForm').hidden) event.preventDefault();
+});
+
+let pairingTimer;
+function clearPairingCode() {
+  clearTimeout(pairingTimer);
+  $('accountPairCode').textContent = '';
+  $('accountPairCode').hidden = true;
+}
+
+$('dlgAccount').addEventListener('close', () => {
+  $('accountPairInput').value = '';
+  clearPairingCode();
+});
+$('accountPairForm').addEventListener('submit', (event) => {
+  event.preventDefault();
+  return safeRun(async () => {
+    const input = $('accountPairInput');
+    const code = input.value;
+    input.value = '';
+    await api('POST', '/v1/auth/pairing/redeem', { code, client: 'web' });
+    window.location.assign('/');
+  });
+});
+$('accountPairAdd').addEventListener('click', () => safeRun(async () => {
+  clearPairingCode();
+  const grant = await api('POST', '/v1/auth/pairing/code');
+  if (!$('dlgAccount').open || $('accountPairAdd').hidden) return;
+  $('accountPairCode').textContent = `${grant.code} · Expires in 5 minutes`;
+  $('accountPairCode').hidden = false;
+  pairingTimer = setTimeout(clearPairingCode, grant.expires_in * 1000);
+}));
+
+$('accountSignOut').addEventListener('click', () => safeRun(async () => {
+  await api('POST', '/v1/auth/logout');
+  window.location.assign('/');
+}));
 
 function closeSidebarMobile() {
   $('appShell').classList.remove('sidebar-open-mobile');
@@ -134,7 +218,11 @@ document.querySelectorAll('[data-close]').forEach((btn) => {
   btn.addEventListener('click', () => $(btn.dataset.close)?.close());
 });
 $('btnCloseToken').addEventListener('click', () => $('dlgToken').close());
-$('btnToken').addEventListener('click', openTokenDialog);
+$('btnToken').addEventListener('click', () => safeRun(async () => {
+  if (state.authMode === 'device') return openTokenDialog();
+  const status = await api('GET', '/v1/auth/status');
+  await showAccount(status.authenticated);
+}));
 
 $('tokenForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -191,6 +279,14 @@ async function bootstrap() {
   try {
     const h = await fetch('/health').then((r) => r.json()).catch(() => null);
     if (h?.ok) $('runtimeBadge').textContent = `Bridge Online (${h.runtime || 'server'})`;
+    const auth = await fetch('/v1/auth/status').then((r) => r.json()).catch(() => null);
+    state.authMode = ['oidc', 'pairing'].includes(auth?.mode) ? auth.mode : 'device';
+    state.authAccount = auth?.account_id || '';
+    $('btnToken').textContent = state.authMode !== 'device' ? 'Account' : 'Token';
+    if (state.authMode !== 'device' && !auth.authenticated) {
+      await showAccount(false);
+      return;
+    }
     const [projRes, agentRes] = await Promise.all([api('GET', '/v1/projects'), api('GET', '/v1/agents')]);
     await api('POST', '/v1/auth/session', {}).catch(() => {});
     state.projects = projRes.projects || [];
@@ -2291,6 +2387,7 @@ $('btnGitRollback').addEventListener('click', async () => {
 
 // Preview View
 let lastPreviewProxyUrl = '';
+let lastPreviewRoot = '';
 const autoOpenedPreviewProjects = new Set();
 
 function applyPreviewControlState(running, proxyUrl, labelText, logsText) {
@@ -2299,8 +2396,8 @@ function applyPreviewControlState(running, proxyUrl, labelText, logsText) {
   $('btnPreviewStart').hidden = running;
   $('btnPreviewStop').hidden = !running;
   $('btnPreviewReload').hidden = !running;
-  $('btnPreviewOpen').hidden = !running;
-  if (running) {
+  $('btnPreviewOpen').hidden = !running || !proxyUrl;
+  if (running && proxyUrl) {
     $('btnPreviewOpen').href = proxyUrl;
     if ($('previewFrame').getAttribute('src') !== proxyUrl) {
       $('previewFrame').src = proxyUrl;
@@ -2309,6 +2406,7 @@ function applyPreviewControlState(running, proxyUrl, labelText, logsText) {
   } else {
     $('previewFrame').removeAttribute('src');
     lastPreviewProxyUrl = '';
+    lastPreviewRoot = '';
   }
 }
 
@@ -2319,11 +2417,22 @@ async function loadPreview(forceReload = false) {
   const p = await api('GET', `${root}/preview`);
   if (root !== repositoryToolRoot()) return false;
   const running = Boolean(p.status === 'running' && p.url);
-  const proxyUrl = `/preview/${encodeURIComponent(key)}/`;
-  const label = running ? `${proxyUrl} → ${p.url} (${p.stack || 'dev'})` : 'Preview stopped';
+  let proxyUrl = `/preview/${encodeURIComponent(key)}/`;
+  if (running && state.authMode !== 'device') {
+    try {
+      proxyUrl = (!forceReload && lastPreviewRoot === root && lastPreviewProxyUrl)
+        || (await api('GET', `${root}/preview/access`)).url;
+    } catch (error) {
+      if (root === repositoryToolRoot()) applyPreviewControlState(true, '', error.message, (p.logs || []).join('\n'));
+      return false;
+    }
+    if (root !== repositoryToolRoot()) return false;
+  }
+  const label = running ? `Preview running · ${p.stack || 'dev'}` : 'Preview stopped';
   const logs = (p.logs || []).join('\n');
   applyPreviewControlState(running, proxyUrl, label, logs);
-  if (running && forceReload) {
+  if (running) lastPreviewRoot = root;
+  if (running && forceReload && state.authMode === 'device') {
     $('previewFrame').src = `${proxyUrl}?_t=${Date.now()}`;
   }
   return running;
@@ -2376,6 +2485,20 @@ $('btnPreviewStart').addEventListener('click', () => safeRun(async () => {
 }));
 
 $('btnPreviewReload').addEventListener('click', () => safeRun(() => loadPreview(true)));
+$('btnPreviewOpen').addEventListener('click', (event) => {
+  if (state.authMode === 'device') return;
+  event.preventDefault();
+  if (!state.selectedProject) return;
+  const popup = window.open('about:blank', '_blank');
+  if (!popup) return showToast('Allow a new tab to open the preview');
+  popup.opener = null;
+  return api('GET', `${repositoryToolRoot()}/preview/access`).then(({url}) => {
+    popup.location.replace(url);
+  }).catch((error) => {
+    popup.close();
+    showToast(error.message);
+  });
+});
 
 $('btnPreviewLogsToggle').addEventListener('click', () => {
   const logsEl = $('previewLogs');

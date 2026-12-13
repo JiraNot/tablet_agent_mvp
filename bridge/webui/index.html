@@ -326,6 +326,26 @@
     </form>
   </dialog>
 
+  <dialog id="dlgAccount" aria-labelledby="dlgAccountTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgAccountTitle">OmniDev account</h1>
+        <button type="button" class="icon-btn" data-close="dlgAccount" aria-label="Close">✕</button>
+      </div>
+      <a class="primary-btn" id="accountSignIn" href="/auth/login">Sign in</a>
+      <form id="accountPairForm" hidden>
+        <label for="accountPairInput">One-time device code</label>
+        <input id="accountPairInput" type="password" autocomplete="off" required maxlength="32">
+        <button type="submit" class="primary-btn">Pair device</button>
+      </form>
+      <div id="accountSessions"></div>
+      <button type="button" class="ghost-btn" id="accountPairAdd" hidden>Add device</button>
+      <output id="accountPairCode" hidden></output>
+      <a class="ghost-btn" id="accountGitHub" target="_blank" rel="noopener noreferrer" hidden>Connect GitHub</a>
+      <button type="button" class="ghost-btn" id="accountSignOut" hidden>Sign out</button>
+    </div>
+  </dialog>
+
   <!-- NEW PROJECT DIALOG -->
   <dialog id="dlgProject" class="wide-dialog" aria-labelledby="dlgProjectTitle">
     <div class="modal-box">

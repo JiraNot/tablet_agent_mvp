@@ -168,3 +168,14 @@ Once the turn finishes, an explicit user confirmation can resume the same conver
 ### Android client diagnostics
 
 `POST /v1/diagnostics/device` accepts exactly `version_name`, `version_code`, `android_api` and `checks`. The check keys are `bridge`, `authenticated_api`, `task_events`, `browser_return`, `split_typing` and `apk_install`, each with `pass`, `fail` or `not_tested`. The last three checks are explicitly marked by the user. The Bridge adds a `report_id` and `received_at` and keeps only the latest report. The payload has no project details, task output, URLs, free-form notes, or device identifiers. Both routes require bearer authorization.
+
+## Account login (opt-in OIDC)
+
+- `GET /v1/auth/status` reports the active mode (`oidc`, `pairing`, or `device`), current authentication, and whether GitHub App integration is configured. An authenticated account response includes an opaque `account_id` that clients use to separate their local drafts.
+- In pairing mode, `POST /v1/auth/pairing/code` requires an authenticated workspace session and issues a code valid for five minutes. `POST /v1/auth/pairing/redeem` accepts `{code, client:"web|android"}` once. A browser receives a Secure HttpOnly cookie and Android receives its own Bridge bearer session. Provision the first code from the WSL server terminal.
+- `GET /auth/login` starts browser login. `GET /auth/callback` consumes the provider response. Web sessions use a secure HttpOnly cookie. Cookie-authenticated API writes require the configured public Origin.
+- `POST /v1/auth/android/start` accepts a SHA-256 `challenge` and returns an HTTPS authorization URL. Android opens it in the browser. The verified App Link `/auth/android/callback` returns a one-time grant. `POST /v1/auth/android/exchange` exchanges `grant` and `verifier` for an expiring Bridge bearer session.
+- `GET /v1/auth/sessions` lists sessions for the current account; `DELETE /v1/auth/sessions/{id}` revokes one; `POST /v1/auth/logout` revokes the current session.
+- OIDC mode authorizes explicitly listed provider subjects as trusted operators of the shared workspace. It disables shared device-token access and same-origin preview proxying. Use an isolated test Bridge for migration before changing the live login mode.
+- In account mode, `GET /v1/projects/{project}/preview/access` (or the repository-scoped variant) returns a single-use entry URL on the separately configured preview hostname. That hostname accepts only preview access and proxy traffic. A preview session is bound to one active account session and one repository.
+- Authenticated `GET /v1/auth/github` returns the configured GitHub App installation URL. Account-mode push requires an existing GitHub repository whose ID is explicitly allowed on the Bridge and selected in the GitHub App installation. Each push requests a separate installation grant restricted to that repository and Contents write. Account-mode create-and-push returns 403.

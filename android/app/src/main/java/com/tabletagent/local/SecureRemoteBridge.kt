@@ -16,7 +16,10 @@ data class RemoteBridgeConfig(
     val remoteUrl: String = "",
     val remoteToken: String = "",
     val cfClientId: String = "",
-    val cfClientSecret: String = ""
+    val cfClientSecret: String = "",
+    val accountSession: String = "",
+    val pendingVerifier: String = "",
+    val pendingLoginUntil: Long = 0,
 )
 
 /** Hardware-encrypted storage for optional Remote Bridge (Cloudflare Tunnel / WSL2). */
@@ -49,6 +52,9 @@ object SecureRemoteBridge {
             .put("remoteToken", config.remoteToken.trim())
             .put("cfClientId", config.cfClientId.trim())
             .put("cfClientSecret", config.cfClientSecret.trim())
+            .put("accountSession", config.accountSession)
+            .put("pendingVerifier", config.pendingVerifier)
+            .put("pendingLoginUntil", config.pendingLoginUntil)
             .toString()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
@@ -73,7 +79,10 @@ object SecureRemoteBridge {
                 remoteUrl = obj.optString("remoteUrl", ""),
                 remoteToken = obj.optString("remoteToken", ""),
                 cfClientId = obj.optString("cfClientId", ""),
-                cfClientSecret = obj.optString("cfClientSecret", "")
+                cfClientSecret = obj.optString("cfClientSecret", ""),
+                accountSession = obj.optString("accountSession"),
+                pendingVerifier = obj.optString("pendingVerifier"),
+                pendingLoginUntil = obj.optLong("pendingLoginUntil"),
             )
         } catch (_: Exception) {
             RemoteBridgeConfig()

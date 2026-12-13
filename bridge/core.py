@@ -4094,7 +4094,7 @@ class LocalCore:
             raise BridgeError(f'Git checkout failed: {err[:300]}', 422)
         return {'success': True, 'branch': b, 'created': create}
 
-    def git_push(self, project: str, remote: str = 'origin', branch: str = '', token: str = '') -> dict[str, Any]:
+    def git_push(self, project: str, remote: str = 'origin', branch: str = '', token: str = '', *, installation=None) -> dict[str, Any]:
         base = self._project(project)
         rem = (remote or 'origin').strip()
         if not NAME_RE.fullmatch(rem):
@@ -4108,11 +4108,30 @@ class LocalCore:
             raise BridgeError('Invalid target branch name')
         push_cmd = [git_cmd]
         gh_token = (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
+        if installation:
+            remote_result = subprocess.run([git_cmd, 'remote', 'get-url', '--push', '--all', rem],
+                                           cwd=base, capture_output=True, text=True, timeout=5)
+            urls = remote_result.stdout.splitlines()
+            if remote_result.returncode or len(urls) != 1:
+                raise BridgeError('Configure exactly one GitHub push URL for this remote', 403)
+            push_target, gh_token = installation.grant(urls[0])
+        else:
+            push_target = self._github_https_remote_target(git_cmd, base, rem, gh_token)
         push_env = os.environ.copy()
         push_env['GIT_TERMINAL_PROMPT'] = '0'
-        if gh_token:
+        if installation:
+            for key in tuple(push_env):
+                if key.startswith('GIT_TRACE') or key in {'GIT_CURL_VERBOSE', 'GIT_SSL_NO_VERIFY', 'GIT_CONFIG_PARAMETERS'}:
+                    push_env.pop(key)
+            git_settings = [arg for arg in self._github_auth_git_args(gh_token) if arg != '-c']
+            git_settings.extend(['http.followRedirects=false', 'http.sslVerify=true'])
+            push_env['GIT_CONFIG_COUNT'] = str(len(git_settings))
+            for index, setting in enumerate(git_settings):
+                key, value = setting.split('=', 1)
+                push_env[f'GIT_CONFIG_KEY_{index}'] = key
+                push_env[f'GIT_CONFIG_VALUE_{index}'] = value
+        elif gh_token:
             push_cmd += self._github_auth_git_args(gh_token)
-        push_target = self._github_https_remote_target(git_cmd, base, rem, gh_token)
         # Explicitly never pass --force or -f.
         push_cmd += ['push', '-u', push_target, target_branch]
         try:
