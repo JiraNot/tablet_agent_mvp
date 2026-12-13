@@ -235,7 +235,7 @@ fun SkillsDialog(
                                         ) {
                                             Text("Use", fontSize = 11.sp)
                                         }
-                                        if (selectedProject.isNotBlank()) {
+                                        if (selectedProject.isNotBlank() && !sk.optBoolean("manual_only")) {
                                             Spacer(Modifier.width(8.dp))
                                             Switch(
                                                 checked = enabled,

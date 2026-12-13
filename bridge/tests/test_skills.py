@@ -32,17 +32,53 @@ class SkillsTests(unittest.TestCase):
             self.assertIn(req, ids)
 
     def test_toggle_skill_persists_and_injects_context(self):
-        self.core.toggle_skill('demo', 'impeccable', True)
+        self.core.toggle_skill('demo', 'ponytail', True)
         items = {s['id']: s for s in self.core.list_skills('demo')}
-        self.assertTrue(items['impeccable']['enabled'])
-        self.assertFalse(items['ponytail']['enabled'])
+        self.assertTrue(items['ponytail']['enabled'])
+        self.assertFalse(items['grill-me']['enabled'])
 
         ctx = self.core._build_skills_context('demo', 'Improve dashboard layout')
-        self.assertIn('Impeccable (/impeccable)', ctx)
-        self.assertNotIn('/ponytail', ctx)
+        self.assertIn('Ponytail (/ponytail)', ctx)
+        self.assertNotIn('/grill-me', ctx)
 
-        self.core.toggle_skill('demo', 'impeccable', False)
+        self.core.toggle_skill('demo', 'ponytail', False)
         self.assertEqual(self.core._build_skills_context('demo', 'Improve dashboard layout'), '')
+
+    def test_design_skills_are_global_and_explicit_only(self):
+        ids = ('brainstorming', 'taste-skill', 'icons', 'impeccable', 'layout-audit', 'design-workflow')
+        self.core.create_project('another')
+        for project in ('demo', 'another'):
+            items = self.core.list_skills(project)
+            for sid in ids:
+                with self.subTest(project=project, skill=sid):
+                    matches = [item for item in items if item['id'] == sid]
+                    self.assertEqual(len(matches), 1)
+                    self.assertTrue(matches[0]['manual_only'])
+                    self.assertFalse(matches[0]['enabled'])
+                    self.assertEqual(matches[0]['slash'], '/' + sid)
+
+        with self.core._db() as db:
+            db.execute("INSERT INTO project_skills VALUES ('demo', 'impeccable', 1, 0)")
+        self.assertEqual(self.core._build_skills_context('demo', 'Design a page'), '')
+        self.assertFalse(next(s for s in self.core.list_skills('demo') if s['id'] == 'impeccable')['enabled'])
+        with self.assertRaises(BridgeError):
+            self.core.toggle_skill('demo', 'icons', True)
+        with self.assertRaises(BridgeError):
+            self.core.create_custom_skill('demo', 'icons', 'Example', 'Review icons')
+        self.assertFalse((self.proj / '.agents/skills/icons').exists())
+
+    def test_design_workflow_loads_each_skill_without_enabling_it(self):
+        individual = self.core._build_skills_context('demo', '/layout-audit Fix my tablet layout')
+        self.assertIn('Playwright', individual)
+        self.assertIn('Compose', individual)
+        self.assertNotIn('(/brainstorming)', individual)
+
+        combined = self.core._build_skills_context('demo', '/design-workflow Update the dashboard')
+        for sid in ('brainstorming', 'taste-skill', 'icons', 'impeccable', 'layout-audit', 'design-workflow'):
+            self.assertEqual(combined.count(f'(/{sid})]'), 1)
+        self.assertIn('USER_QUESTION', combined)
+        self.assertIn('explicit approval', combined)
+        self.assertEqual(self.core._build_skills_context('demo', 'Update the dashboard'), '')
 
     def test_inline_slash_command_activates_skill(self):
         ctx = self.core._build_skills_context('demo', '/grill-me design a billing flow')

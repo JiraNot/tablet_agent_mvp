@@ -6250,6 +6250,92 @@ if __name__ == '__main__':
 
     # ---- Agent Skills System (Built-in + Workspace .agents/skills) ----
 
+    DESIGN_SKILLS: list[dict[str, str]] = [
+        {
+            'id': 'brainstorming',
+            'name': 'Brainstorming',
+            'category': 'Planning',
+            'description': 'Ask one design question at a time and wait for approval before implementation.',
+            'instruction': (
+                'Inspect the relevant project context before asking. Work through material decisions one at a time, '
+                'starting with the intended users, goal and constraints that are still unclear. Ask exactly one '
+                'focused question with USER_QUESTION and wait for the answer. Offer meaningful choices and a '
+                'recommendation where helpful. Carry forward decisions already made. State unresolved assumptions '
+                'as questions. Summarize the agreed design and acceptance checks, then obtain explicit approval '
+                'before editing files, building the design or running any mutating action.'
+            ),
+        },
+        {
+            'id': 'taste-skill',
+            'name': 'Taste Skill',
+            'category': 'UI/UX',
+            'description': 'Choose a distinct art direction grounded in the audience, product and references.',
+            'instruction': (
+                'Use the audience, product and approved brand references to choose a clear visual direction. '
+                'When a decision is open, show a small set of distinct directions with tradeoffs. Keep the '
+                'chosen direction consistent across composition, typography, color, imagery and motion. '
+                'Reuse relevant design tokens and components. Replace generic card grids, interchangeable copy '
+                'and decorative effects with choices that serve the content. Check the rendered result.'
+            ),
+        },
+        {
+            'id': 'icons',
+            'name': 'Icons',
+            'category': 'UI/UX',
+            'description': 'Use established icon libraries and authentic brand assets.',
+            'instruction': (
+                'Reuse the project’s icon family for ordinary controls and match its sizes and stroke weights. '
+                'Source brand logos from the owner’s brand kit or a vetted catalog such as SVGL, Simple Icons '
+                'or Iconify. Verify the brand, variant, license and usage rules. Use the original asset and '
+                'preserve proportions and accessible labeling. Do not invent or redraw an icon or logo with AI. '
+                'If the authentic asset is unavailable, ask for it or propose a labeled text fallback.'
+            ),
+        },
+        {
+            'id': 'impeccable',
+            'name': 'Impeccable',
+            'category': 'UI/UX',
+            'description': 'Review rendered UI for generic AI styling, weak hierarchy and inconsistent design.',
+            'instruction': (
+                'Critique the rendered interface in the context of the product and intended audience. Check '
+                'hierarchy, typography, spacing, accessible contrast, theme tokens and interaction feedback. '
+                'Call out concrete signs of generic AI styling, such as repetitive cards, ornamental gradients, '
+                'gratuitous badges or filler copy. Point to the affected screen and explain each issue’s impact. '
+                'Prioritize scoped corrections that fit the approved direction and verify them in the rendered UI.'
+            ),
+        },
+        {
+            'id': 'layout-audit',
+            'name': 'Layout Audit',
+            'category': 'QA',
+            'description': 'Reproduce and fix overlap, clipping, overflow and cramped layout on Web and Android.',
+            'instruction': (
+                'Locate each issue by screen, content state and viewport or device. Exercise narrow widths, '
+                'tablet portrait and landscape, long labels and larger text. On Web use Playwright to inspect '
+                'DOM bounds, unintended scroll, text clipping, focus and overlays. On Android Native use Compose '
+                'layout bounds, screenshots or UI tests on an emulator or device. Include font scaling, keyboard '
+                'and system bar insets where relevant. Distinguish intentional overlays and scroll regions from '
+                'defects. In Build mode fix the layout constraint or reflow at its source, then repeat the '
+                'failing checks and adjacent sizes. In Plan mode report findings and proposed fixes. List which '
+                'screens and settings were verified and which lacked a runnable target.'
+            ),
+        },
+        {
+            'id': 'design-workflow',
+            'name': 'Design Workflow',
+            'category': 'UI/UX',
+            'description': 'Run the five design skills together, from one-question discovery to layout verification.',
+            'instruction': (
+                'Start with Brainstorming. Use Taste Skill to help the user choose an art direction during the '
+                'interview. Wait for explicit approval of the agreed design before implementation. In Build mode '
+                'implement the approved direction, source assets with Icons, review the rendered result with '
+                'Impeccable, and fix and recheck layout defects with Layout Audit. In Plan mode remain read-only '
+                'and describe the intended verification. Report what was actually checked on each applicable platform.'
+            ),
+        },
+    ]
+    MANUAL_DESIGN_SKILL_IDS = frozenset(skill['id'] for skill in DESIGN_SKILLS)
+
     BUILTIN_SKILLS: list[dict[str, str]] = [
         {
             'id': 'grill-me',
@@ -6275,17 +6361,7 @@ if __name__ == '__main__':
                 'tighten edge-case guards and naming, and re-run relevant tests/linters to verify nothing broke.'
             ),
         },
-        {
-            'id': 'impeccable',
-            'name': 'Impeccable',
-            'category': 'UI/UX',
-            'description': 'Elevate frontend/UI craft: hierarchy, typography, Light/Dark consistency, responsive & a11y.',
-            'instruction': (
-                'Apply Impeccable frontend design craft: establish crisp visual hierarchy, intentional typography and spacing, '
-                'consistent Light/Dark theme tokens (zero hardcoded clash colors), responsive tablet/mobile layouts, '
-                'accessible contrast, and polished micro-interactions without generic AI-slop.'
-            ),
-        },
+        *DESIGN_SKILLS,
         {
             'id': 'tdd-verify',
             'name': 'TDD & Verify',
@@ -6391,6 +6467,7 @@ if __name__ == '__main__':
         builtin_ids: set[str] = set()
         for s in self.BUILTIN_SKILLS:
             builtin_ids.add(s['id'])
+            manual_only = s['id'] in self.MANUAL_DESIGN_SKILL_IDS
             items.append({
                 'id': s['id'],
                 'name': s['name'],
@@ -6398,7 +6475,8 @@ if __name__ == '__main__':
                 'description': s['description'],
                 'slash': f"/{s['id']}",
                 'source': 'builtin',
-                'enabled': s['id'] in enabled_ids,
+                'enabled': not manual_only and s['id'] in enabled_ids,
+                **({'manual_only': True} if manual_only else {}),
             })
         for ws in self._scan_workspace_skills(project):
             if ws['id'] in builtin_ids:
@@ -6419,6 +6497,8 @@ if __name__ == '__main__':
         sid = re.sub(r'[^a-zA-Z0-9_-]', '', (skill_id or '').strip().lower())
         if not sid:
             raise BridgeError('Skill ID is required', 400)
+        if enabled and sid in self.MANUAL_DESIGN_SKILL_IDS:
+            raise BridgeError(f'/{sid} is invoked from chat', 400)
         now = time.time()
         with self._db() as db:
             db.execute(
@@ -6435,6 +6515,8 @@ if __name__ == '__main__':
         if not clean_name or not clean_instr:
             raise BridgeError('Skill name and instruction are required', 400)
         sid = re.sub(r'[^a-z0-9_-]+', '-', clean_name.lower()).strip('-') or 'custom-skill'
+        if sid in self.MANUAL_DESIGN_SKILL_IDS:
+            raise BridgeError(f'/{sid} is a built-in design skill', 400)
         skill_dir = p_dir / '.agents' / 'skills' / sid
         skill_dir.mkdir(parents=True, exist_ok=True)
         clean_desc = (description or clean_name).strip().replace('\n', ' ')[:160]
@@ -6465,11 +6547,15 @@ if __name__ == '__main__':
                 ).fetchall()
                 enabled_ids = {str(r['skill_id']) for r in rows}
 
+        enabled_ids.difference_update(self.MANUAL_DESIGN_SKILL_IDS)
         # Also activate any skill referenced inline via `/skill-id` in the prompt
         lower_prompt = (prompt_text or '').lower()
         for sid in catalog:
             if re.search(rf'(?:^|\s)/{re.escape(sid)}(?:\s|$|[,.!?])', lower_prompt):
                 enabled_ids.add(sid)
+
+        if 'design-workflow' in enabled_ids:
+            enabled_ids.update(self.MANUAL_DESIGN_SKILL_IDS)
 
         if not enabled_ids:
             return ''

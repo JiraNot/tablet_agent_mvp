@@ -54,6 +54,23 @@ function createClient(request) {
   return { element, run: (code) => vm.runInContext(code, context) };
 }
 
+test('slash suggestions include explicit-only skills without enabling them', () => {
+  const { element, run } = createClient(async () => ({}));
+  run(`
+    state.skills = [
+      {id:'design-workflow', name:'Design Workflow', description:'Combine design skills', manual_only:true, enabled:false},
+      {id:'design-other', name:'Design Other', description:'Disabled skill', enabled:false}
+    ];
+  `);
+  element('promptInput').value = '/design';
+  element('promptInput').handlers.input();
+  const popover = element('slashPopover');
+  assert.equal(popover.hidden, false);
+  assert.deepEqual(popover.children.map((button) => button.textContent), [
+    '/design-workflow — Combine design skills',
+  ]);
+});
+
 test('clipboard images upload with distinct paths and are sent with the prompt', async () => {
   const uploads = [];
   let task;

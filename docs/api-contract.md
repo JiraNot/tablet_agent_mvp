@@ -206,3 +206,7 @@ An agent can end its reply with `PREVIEW_LINK: frontend /templates/example` (or 
 `GET /v1/tasks/{id}/preview-link?seq={event_sequence}` resolves that event to an authenticated preview entry URL when the selected repository's Bridge-managed preview is running. Account mode issues a fresh one-time entry URL on the configured preview origin. Device mode returns a Bridge-relative URL. Clients resolve it at click time. The local `preview_agent.py start REPO` command starts a Bridge-managed dev server for the agent's own project during a build turn.
 
 Chat submissions may include `preview_repository` with the current repository folder in `POST /v1/tasks`. The Bridge keeps that selection with queued turns. An explicit preview-only request such as “เปิดหน้าเว็บพรีวิวให้ดู”, “open the preview”, or `/preview frontend /templates/example` uses the Bridge-managed preview directly and emits a `preview.link` card. The shortcut accepts only repositories in the task project. Plan turns can link an existing preview and require Build mode to start a stopped server. Requests that also ask for code changes remain normal agent turns.
+
+## Design skills
+
+`GET /v1/skills?project={name}` lists the shared design skills for every project. The five commands are `/brainstorming`, `/taste-skill`, `/icons`, `/impeccable`, and `/layout-audit`. `/design-workflow` loads all five for the current turn. These entries return `manual_only: true` and `enabled: false`. Invoke them in chat. Attempts to persistently enable them with `POST /v1/skills/toggle` return HTTP 400.

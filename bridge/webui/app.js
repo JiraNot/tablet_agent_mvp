@@ -1732,7 +1732,7 @@ $('promptInput').addEventListener('input', () => {
   const pop = $('slashPopover');
   if (val.startsWith('/')) {
     const q = val.slice(1).toLowerCase();
-    const matches = state.skills.filter((s) => s.enabled && (s.id.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)));
+    const matches = state.skills.filter((s) => (s.enabled || s.manual_only) && (s.id.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)));
     if (!matches.length) { pop.hidden = true; return; }
     pop.textContent = '';
     for (const s of matches.slice(0, 8)) {
@@ -2590,10 +2590,24 @@ $('btnSkills').addEventListener('click', () => safeRun(async () => {
   const box = $('skillsList');
   box.textContent = '';
   for (const s of state.skills) {
-    const label = document.createElement('label');
+    const label = document.createElement(s.manual_only ? 'div' : 'label');
     label.className = 'toggle-row';
     const info = document.createElement('span');
     info.textContent = `/${s.id} — ${s.description}`;
+    if (s.manual_only) {
+      const use = document.createElement('button');
+      use.type = 'button';
+      use.className = 'chip-btn';
+      use.textContent = 'Use';
+      use.addEventListener('click', () => {
+        setChatDraft(`${s.slash} ${$('promptInput').value}`);
+        $('dlgSkills').close();
+        $('promptInput').focus();
+      });
+      label.append(info, use);
+      box.appendChild(label);
+      continue;
+    }
     const chk = document.createElement('input');
     chk.type = 'checkbox';
     chk.checked = Boolean(s.enabled);
