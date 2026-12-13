@@ -1329,7 +1329,7 @@ private fun QuickAttachmentDialog(
                         Spacer(Modifier.width(12.dp))
                         Column {
                             Text("Photos & Images", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                            Text("Screenshots, mockups, UI designs (.png, .jpg, .webp)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Select one or more images", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -1555,64 +1555,72 @@ fun AionClaudeAgentPane(
         attachments = attachments.map { if (it.id == id) update(it) else it }
     }
 
-    fun uploadAttachment(item: AttachmentItem) {
+    suspend fun uploadPickedAttachment(item: AttachmentItem) {
         val source = item.source ?: return
+        if (attachments.none { it.id == item.id }) return
         updateAttachment(item.id) { it.copy(upload = AttachmentUpload.Uploading) }
-        scope.launch {
-            try {
-                val bytes = withContext(Dispatchers.IO) {
-                    when (source) {
-                        is AttachmentSource.PickedFile -> readAttachment(context, source.uri)
-                    }.also {
-                        if (it.isEmpty()) throw AttachmentReadError("File is empty")
-                        if (it.size > MAX_CHAT_IMAGE_BYTES) throw AttachmentReadError("File exceeds 25 MB")
-                    }
+        try {
+            val bytes = withContext(Dispatchers.IO) {
+                when (source) {
+                    is AttachmentSource.PickedFile -> readAttachment(context, source.uri)
+                }.also {
+                    if (it.isEmpty()) throw AttachmentReadError("File is empty")
+                    if (it.size > MAX_CHAT_IMAGE_BYTES) throw AttachmentReadError("File exceeds 25 MB")
                 }
-                if (item.type == "image" && item.thumbnail == null) {
-                    val thumbnail = withContext(Dispatchers.Default) {
-                        runCatching { decodeChatImage(bytes, maxSide = 128) }.getOrNull()
-                    }
-                    updateAttachment(item.id) { it.copy(thumbnail = thumbnail) }
-                }
-                if (attachments.none { it.id == item.id }) return@launch
-                val base64 = withContext(Dispatchers.Default) {
-                    android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                }
-                val uploadName = "${item.id}-${item.name.takeLast(180)}"
-                val path = checkNotNull(onUploadAttachment?.invoke(uploadName, base64))
-                updateAttachment(item.id) { it.copy(upload = AttachmentUpload.Ready(path), source = null) }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val message = (e as? AttachmentReadError)?.message ?: "Upload failed"
-                updateAttachment(item.id) { it.copy(upload = AttachmentUpload.Failed(message)) }
             }
+            if (item.type == "image" && item.thumbnail == null) {
+                val thumbnail = withContext(Dispatchers.Default) {
+                    runCatching { decodeChatImage(bytes, maxSide = 128) }.getOrNull()
+                }
+                updateAttachment(item.id) { it.copy(thumbnail = thumbnail) }
+            }
+            if (attachments.none { it.id == item.id }) return
+            val base64 = withContext(Dispatchers.Default) {
+                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            }
+            val uploadName = "${item.id}-${item.name.takeLast(180)}"
+            val path = checkNotNull(onUploadAttachment?.invoke(uploadName, base64))
+            updateAttachment(item.id) { it.copy(upload = AttachmentUpload.Ready(path), source = null) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val message = (e as? AttachmentReadError)?.message ?: "Upload failed"
+            updateAttachment(item.id) { it.copy(upload = AttachmentUpload.Failed(message)) }
         }
     }
 
-    val processAndUploadUri: (Uri, String) -> Unit = { uri, type ->
-        val name = runCatching { getFileNameFromUri(context, uri) }.getOrDefault("Attachment")
-        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
-        val item = AttachmentItem(
-            name = name,
-            type = if (mime?.startsWith("image/") == true) "image" else type,
-            upload = AttachmentUpload.Uploading,
-            source = AttachmentSource.PickedFile(uri),
-        )
-        attachments = attachments + item
-        uploadAttachment(item)
+    fun uploadAttachment(item: AttachmentItem) {
+        scope.launch { uploadPickedAttachment(item) }
     }
 
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        uri?.let { processAndUploadUri(it, "image") }
+    fun attachPickedFiles(uris: List<Uri>, type: String) {
+        if (uris.isEmpty()) return
+        val items = uris.map { uri ->
+            val name = runCatching { getFileNameFromUri(context, uri) }.getOrDefault("Attachment")
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            AttachmentItem(
+                name = name,
+                type = if (mime?.startsWith("image/") == true) "image" else type,
+                upload = AttachmentUpload.Uploading,
+                source = AttachmentSource.PickedFile(uri),
+            )
+        }
+        attachments = attachments + items
+        scope.launch {
+            for (item in items) uploadPickedAttachment(item)
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        attachPickedFiles(uris, "image")
     }
 
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        uri?.let { processAndUploadUri(it, "video") }
+        uri?.let { attachPickedFiles(listOf(it), "video") }
     }
 
     val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        uri?.let { processAndUploadUri(it, "document") }
+        uri?.let { attachPickedFiles(listOf(it), "document") }
     }
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->

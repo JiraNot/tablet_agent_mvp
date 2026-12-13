@@ -89,11 +89,15 @@ class HermesMemoryLedger:
     def load_memory(cls, project_path: Path) -> dict[str, list[str]]:
         p = cls.memory_path(project_path)
         if not p.is_file():
-            return {'proven_patterns': [], 'known_pitfalls': [], 'past_fixes': []}
+            return cls.parse_memory('')
         try:
             content = p.read_text(encoding='utf-8')
         except OSError:
-            return {'proven_patterns': [], 'known_pitfalls': [], 'past_fixes': []}
+            content = ''
+        return cls.parse_memory(content)
+
+    @staticmethod
+    def parse_memory(content: str) -> dict[str, list[str]]:
         res: dict[str, list[str]] = {'proven_patterns': [], 'known_pitfalls': [], 'past_fixes': []}
         current_section = None
         for line in content.splitlines():
@@ -4419,14 +4423,23 @@ class LocalCore:
         if not target_branch:
             cur_res = subprocess.run([git_cmd, 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=base, capture_output=True, text=True, timeout=10)
             target_branch = cur_res.stdout.strip() if cur_res.returncode == 0 else ''
-        pull_cmd = [git_cmd]
+        if target_branch and not BRANCH_RE.fullmatch(target_branch):
+            raise BridgeError('Invalid git branch')
+        author_name, author_email = self._resolve_git_identity(git_cmd, base)
+        pull_cmd = [git_cmd, '-c', f'user.name={author_name}', '-c', f'user.email={author_email}']
         gh_token = (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
         pull_env = os.environ.copy()
         pull_env['GIT_TERMINAL_PROMPT'] = '0'
         if gh_token:
             pull_cmd += self._github_auth_git_args(gh_token)
         pull_target = self._github_https_remote_target(git_cmd, base, rem, gh_token)
-        pull_cmd += ['pull', pull_target, target_branch] if target_branch else ['pull', pull_target]
+        pull_cmd += ['pull', '--no-rebase', '--no-edit', '--', pull_target]
+        if target_branch:
+            refspec = target_branch
+            if pull_target != rem and target_branch != 'HEAD':
+                branch_name = target_branch.removeprefix('refs/heads/')
+                refspec = f'refs/heads/{branch_name}:refs/remotes/{rem}/{branch_name}'
+            pull_cmd.append(refspec)
         try:
             res = subprocess.run(pull_cmd, cwd=base, capture_output=True, text=True, timeout=75, env=pull_env)
         except subprocess.TimeoutExpired:

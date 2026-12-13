@@ -37,11 +37,12 @@
 | POST | `/v1/projects/import` | `{zip_path, name?}`, import/restore workspace from .zip archive |
 | POST | `/v1/projects/{name}/attachments` | `{filename, data_b64}`, binary attachment streamer up to 25 MB |
 | GET | `/v1/projects/{name}/apks` | list discovered `.apk` builds in workspace, newest modification time first. Entries include `version_name` and/or `version_code` when readable in the APK manifest |
-| GET | `/v1/projects/{name}/memory` | read Hermes episodic memory ledger (`.agents/memory.md`) |
+| GET | `/v1/projects/{name}/memory` | read the Hermes ledger as Markdown (`path`, `content`) and lists of entries (`proven_patterns`, `past_fixes`, `known_pitfalls`). A missing ledger returns empty content and lists. |
 | DELETE | `/v1/projects/{name}` | safely stop preview/terminal and delete workspace |
 | POST | `/v1/projects/{name}/rename` | `{new_name}`, rename project and update task history |
 | GET | `/v1/projects/{name}/search?q=...` | fast workspace text grep (capped at 200 matches, redacting secrets) |
 | GET | `/v1/projects/{name}/git/status` | workspace git status including `upstream`, `ahead`, `behind`, and `can_push_to_upstream`. Counts compare with the local tracking ref without fetching and are null when unavailable Includes optional `origin_tracking` and `github_auth_configured`. |
+| POST | `/v1/projects/{name}/git/pull` | Fetch and merge the requested remote branch into the checked-out branch. Keeps existing commits and reports merge conflicts for resolution. |
 | GET | `/v1/projects/{name}/git/diff` | unified git diff of uncommitted changes |
 | POST | `/v1/projects/{name}/git/commit` | `{message}`, audit-trailed manual commit |
 | POST | `/v1/projects/{name}/git/rollback` | discard uncommitted changes back to HEAD checkpoint |

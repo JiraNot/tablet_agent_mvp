@@ -1,3 +1,4 @@
+import json
 import pathlib
 import sys
 import tempfile
@@ -37,6 +38,37 @@ class WebUiTests(unittest.TestCase):
         with urlopen(self.base + '/ui/app.js', timeout=4) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn('javascript', resp.headers.get('Content-Type', ''))
+
+    def test_project_memory_returns_markdown_and_parsed_entries(self):
+        self.core.create_project('memory')
+        url = self.base + '/v1/projects/memory/memory'
+        with self.assertRaises(HTTPError) as unauthorized:
+            urlopen(url, timeout=4)
+        with unauthorized.exception as response:
+            self.assertEqual(response.code, 401)
+
+        request = Request(url, headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(request, timeout=4) as response:
+            self.assertEqual(json.load(response), {
+                'path': '.agents/memory.md', 'content': '',
+                'proven_patterns': [], 'known_pitfalls': [], 'past_fixes': [],
+            })
+
+        markdown = (
+            '# Hermes Memory Ledger\n\n'
+            '## Proven Patterns\n- Verified: test fixture\n'
+            '## Known Pitfalls\n- Missing dependency\n'
+            '## Past Fixes\n- Fixed dependency\n'
+            '## Other notes\n- Outside the ledger sections\n'
+        )
+        self.core.write_file('memory', '.agents/memory.md', markdown, create_dirs=True)
+        with urlopen(request, timeout=4) as response:
+            self.assertEqual(json.load(response), {
+                'path': '.agents/memory.md', 'content': markdown,
+                'proven_patterns': ['Verified: test fixture'],
+                'known_pitfalls': ['Missing dependency'],
+                'past_fixes': ['Fixed dependency'],
+            })
 
     def test_webui_blocks_path_traversal_and_v1_requires_auth(self):
         with self.assertRaises(HTTPError) as e:

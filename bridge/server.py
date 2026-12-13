@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request as UrlRequest, build_opener, urlopen
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from core import LocalCore, BridgeError
+from core import LocalCore, BridgeError, HermesMemoryLedger
 from preview_handoff import valid_preview_path
 from oidc import NoRedirect, OIDCConfig, SECRET_RE, WorkspaceAuth, digest, https_url
 from pairing import PAIR_TTL, PairingAuth, PairingConfig
@@ -666,10 +666,14 @@ class Handler(BaseHTTPRequestHandler):
             if len(seg)==4 and seg[3]=='apks' and method=='GET':
                 return self.reply(200,{'apks':self.core.list_project_apks(name)})
             if len(seg)==4 and seg[3]=='memory' and method=='GET':
+                path = '.agents/memory.md'
                 try:
-                    return self.reply(200,self.core.read_file(name,'.agents/memory.md'))
-                except Exception:
-                    return self.reply(200,{'path':'.agents/memory.md','content':''})
+                    ledger = self.core.read_file(name, path)
+                except BridgeError as exc:
+                    if exc.status != 404:
+                        raise
+                    ledger = {'path': path, 'content': ''}
+                return self.reply(200, {**ledger, **HermesMemoryLedger.parse_memory(ledger['content'])})
             if len(seg)==5 and seg[3]=='git':
                 if seg[4]=='status' and method=='GET':
                     return self.reply(200,self.core.git_status(name))

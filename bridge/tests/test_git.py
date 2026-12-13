@@ -294,6 +294,36 @@ class GitTests(unittest.TestCase):
         self.assertTrue(status['github_auth_configured'])
         self.assertEqual(status['origin_tracking'], {'branch': branch, 'ahead': 0, 'behind': 0})
 
+    def test_git_pull_merges_diverged_commits_and_updates_tracking(self):
+        def git(*args):
+            return subprocess.run(
+                ['git', *args], cwd=self.proj_path, capture_output=True, check=True, text=True,
+            ).stdout.strip()
+
+        branch = git('branch', '--show-current')
+        remote = str(self.root / 'remote.git')
+        git('init', '--bare', remote)
+        git('remote', 'add', 'origin', remote)
+        git('switch', '-c', 'peer')
+        (self.proj_path / 'remote.txt').write_text('remote change', encoding='utf-8')
+        git('add', 'remote.txt')
+        git('commit', '-m', 'Remote changes')
+        remote_commit = git('rev-parse', 'HEAD')
+        git('push', remote, f'HEAD:refs/heads/{branch}')
+        git('switch', branch)
+        (self.proj_path / 'local.txt').write_text('local change', encoding='utf-8')
+        git('add', 'local.txt')
+        git('commit', '-m', 'Local changes')
+        local_commit = git('rev-parse', 'HEAD')
+
+        # A normalized HTTPS URL is likewise used instead of the remote name.
+        with mock.patch.object(self.core, '_github_https_remote_target', return_value=remote):
+            result = self.core.git_pull('testgit', branch=branch)
+        self.assertTrue(result['success'])
+        self.assertEqual(git('show', '-s', '--format=%P', 'HEAD').split(), [local_commit, remote_commit])
+        tracking = self.core.git_status('testgit')['origin_tracking']
+        self.assertEqual(tracking, {'branch': branch, 'ahead': 2, 'behind': 0})
+
     def test_git_push_reports_divergence_without_retrying(self):
         remote = subprocess.CompletedProcess([], 0, 'git@github.com:example/repo.git\n', '')
         rejected = subprocess.CompletedProcess([], 1, '', '! [rejected] (non-fast-forward)')

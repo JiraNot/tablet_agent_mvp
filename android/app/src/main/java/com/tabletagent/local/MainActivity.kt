@@ -5020,6 +5020,7 @@ fun GitReviewDialog(
         val hasServerGitHub = if (workspaceAccount) managedGitHub else statusObj?.optBoolean("github_auth_configured") == true
         val hasGh = hasDeviceGitHub || hasServerGitHub
         val originTracking = statusObj?.optJSONObject("origin_tracking")?.takeIf { it.optString("branch") == currentBranch }
+        val originAhead = originTracking?.optInt("ahead") ?: 0
         val originBehind = originTracking?.optInt("behind") ?: 0
         val needsIntegration = !createNewRepoMode && originBehind > 0
         val ghUser = SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB_USER)
@@ -5115,10 +5116,17 @@ fun GitReviewDialog(
                             Text("Remote: $originUrl", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (originTracking != null) {
-                            Text("Last fetched origin/$currentBranch · Ahead ${originTracking.optInt("ahead")} · Behind $originBehind")
+                            Text("Local commits to push: $originAhead · Remote commits to integrate: $originBehind")
+                            Text("Compared with the last fetched origin/$currentBranch.", style = MaterialTheme.typography.bodySmall)
                         }
                         if (needsIntegration) {
-                            Text("Review and integrate the remote commits before pushing.", color = MaterialTheme.colorScheme.error)
+                            if (originAhead > 0) {
+                                Text("Your commits are saved locally. This branch and origin/$currentBranch have diverged.")
+                            }
+                            Text(
+                                "Open Branches & Sync and use Pull Remote. Resolve any merge conflicts before pushing.",
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
                         Text("Pushes strictly over secure loopback authorization. Force-push is disabled.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
@@ -5215,7 +5223,13 @@ fun GitReviewDialog(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showPushDialog = false }, enabled = !pushing) { Text("Cancel") }
+                TextButton(
+                    onClick = {
+                        showPushDialog = false
+                        if (needsIntegration) selectedTab = 1
+                    },
+                    enabled = !pushing
+                ) { Text(if (needsIntegration) "Back to Branches & Sync" else "Cancel") }
             }
         )
     }

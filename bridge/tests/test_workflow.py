@@ -1,7 +1,7 @@
 import json, os, pathlib, sys, tempfile, time, unittest
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-from core import LocalCore
+from core import HermesMemoryLedger, LocalCore
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
@@ -59,6 +59,10 @@ print('Build succeeded')
         calls=[json.loads(t) for t in (self.root/'agent_calls').read_text().splitlines()]
         self.assertEqual(len(calls),2)
         self.assertIn('resume',calls[1])
+        memory = HermesMemoryLedger.load_memory(self.core.workspaces / 'project')
+        self.assertIn('Verified: npm run build', memory['proven_patterns'])
+        self.assertEqual(len(memory['past_fixes']), 1)
+        self.assertIn('Build failure: synthetic test', memory['past_fixes'][0])
 
     def test_build_runs_the_nested_bridge_suite(self):
         project = self.core.workspaces / 'project'

@@ -1,3 +1,4 @@
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,6 +50,25 @@ class SkillsTests(unittest.TestCase):
 
         ctx2 = self.core._build_skills_context('demo', 'Please /ponytail this module')
         self.assertIn('Ponytail (/ponytail)', ctx2)
+
+    def test_design_to_code_is_opt_in_and_points_to_the_full_skill(self):
+        skill = Path('.agents/skills/design-to-code')
+        source = Path(__file__).resolve().parents[2] / skill
+        shutil.copytree(source, self.proj / skill)
+
+        item = next(skill for skill in self.core.list_skills('demo') if skill['id'] == 'design-to-code')
+        self.assertEqual(item['slash'], '/design-to-code')
+        self.assertFalse(item['enabled'])
+        self.assertEqual(self.core._build_skills_context('demo', 'Review this screenshot'), '')
+
+        context = self.core._build_skills_context('demo', '/design-to-code Review this screenshot')
+        self.assertIn((skill / 'SKILL.md').as_posix(), context)
+        self.assertIn((skill / 'references').as_posix(), context)
+        full_skill = (self.proj / skill / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn('## Run mandatory rendered verification', full_skill)
+        self.assertNotIn('## Run mandatory rendered verification', context)
+        self.assertTrue((self.proj / skill / 'references/verification.md').is_file())
+        self.assertFalse(any(skill['id'] == 'design-to-code' for skill in self.core.list_skills()))
 
     def test_create_custom_skill_writes_skill_md_and_enables(self):
         res = self.core.create_custom_skill(
