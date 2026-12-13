@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import com.tabletagent.local.ui.apkVersionLabel
+import com.tabletagent.local.ui.SettingsAdvanced
 
 @Composable
 internal fun DevOpsPanel(
@@ -59,7 +60,6 @@ internal fun DevOpsPanel(
     }
 
     val enabled = api != null && online && !busy
-    Text("Dev Ops", style = MaterialTheme.typography.titleLarge)
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
     OpsCard("Bridge") {
@@ -72,7 +72,7 @@ internal fun DevOpsPanel(
         Button(enabled = enabled, onClick = { confirmation = "Pull updates" }) { Text("Pull updates") }
         OutlinedButton(enabled = enabled, onClick = { confirmation = "Restart Bridge" }) { Text("Restart Bridge") }
     }
-    OpsCard("Android APK & devices") {
+    SettingsAdvanced("Connected Android devices (ADB)") {
         val devices = info?.optJSONArray("adb_devices")
         Text(when {
             info == null -> "ADB status unavailable"
@@ -86,8 +86,10 @@ internal fun DevOpsPanel(
                 Text("${device.optString("model").ifBlank { device.optString("serial") }} · ${device.optString("state")}")
             }
         }
-        val apkPath = apk?.optString("path").orEmpty()
-        if (apk != null && apkPath.isNotBlank()) {
+    }
+    val apkPath = apk?.optString("path").orEmpty()
+    if (apk != null && apkPath.isNotBlank()) {
+        OpsCard("Latest APK") {
             Text(apkPath.substringAfterLast('/'))
             Text(apkVersionLabel(apk))
             Button(enabled = online && !downloadingApk, onClick = { onInstallApk(apkPath) }) {
@@ -95,7 +97,7 @@ internal fun DevOpsPanel(
             }
         }
     }
-    OpsCard("Server tools") {
+    SettingsAdvanced("Server tool installation") {
         OutlinedButton(enabled = enabled, onClick = {
             run { api!!.serverOpsInstallToolchain(); "Android toolchain setup started" }
         }) { Text("Install JDK & Android SDK") }

@@ -14,7 +14,7 @@ function createClient(request) {
       handlers: {},
       dataset: {},
       value: '',
-      classList: { add() {} },
+      classList: { add() {}, remove() {}, contains() { return false; } },
       set textContent(value) { this.text = value; this.children = []; },
       get textContent() { return this.text; },
       addEventListener(name, handler) { this.handlers[name] = handler; },
@@ -29,7 +29,7 @@ function createClient(request) {
     return elements.get(id);
   }
   const context = vm.createContext({
-    document: { getElementById: element, createElement, querySelectorAll: () => [], documentElement: { dataset: {} } },
+    document: { getElementById: element, createElement, createTextNode: (text) => ({ text }), querySelectorAll: () => [], documentElement: { dataset: {} } },
     window: { addEventListener() {} },
     localStorage: { getItem: () => '', setItem() {} },
     setTimeout() {}, clearTimeout() {}, setInterval() {},
@@ -372,4 +372,46 @@ test('the approval inbox resolves the request’s task instead of the selected c
   assert.equal(details.children.at(-1).textContent, 'fixture command');
   await actions.children[0].handlers.click();
   assert.equal(element('approvalInboxStatus').textContent, 'No pending approvals.');
+});
+
+test('Settings discards late instructions from a previously selected project', async () => {
+  let completeFirst;
+  const first = new Promise((resolve) => { completeFirst = resolve; });
+  const { element, run } = createClient(async (method, path) => {
+    assert.equal(method, 'GET');
+    if (path === '/v1/projects/demo/instructions') return first;
+    assert.equal(path, '/v1/projects/next/instructions');
+    return { content: 'Current project instructions' };
+  });
+
+  const editor = element('settingsInstructionsEditor');
+  const save = element('btnSettingsSaveInstructions');
+  run("state.view = 'settings'");
+  const waiting = run("loadSettingsSection('projects')");
+  assert.equal(save.disabled, true);
+  await run("state.selectedProject = 'next'; loadSettingsSection('projects')");
+  completeFirst({ content: 'Old instructions' });
+  await waiting;
+
+  assert.equal(editor.value, 'Current project instructions');
+  assert.equal(editor.dataset.project, 'next');
+  assert.equal(save.disabled, false);
+});
+
+test('chat Markdown tables keep empty cells aligned and render inline emphasis', () => {
+  const { run, element } = createClient(async () => ({}));
+  run(String.raw`
+    renderMarkdownInto($('table-fixture'), [
+      '| Item | Comment | Status |',
+      '| --- | --- | --- |',
+      '| 1 | | **ผ่าน** |',
+    ].join('\n'));
+  `);
+  const [wrapper] = element('table-fixture').children;
+  const [, body] = wrapper.children[0].children;
+  const cells = body.children[0].children;
+  assert.equal(cells.length, 3);
+  assert.equal(cells[0].children[0].text, '1');
+  assert.equal(cells[1].children.length, 0);
+  assert.equal(cells[2].children[0].textContent, 'ผ่าน');
 });

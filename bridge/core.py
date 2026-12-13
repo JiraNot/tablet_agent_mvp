@@ -563,6 +563,11 @@ class LocalCore:
         self.app_server_turns: dict[str, tuple[subprocess.Popen, str, str]] = {}
         self.thread_candidates: dict[str, str] = {}
         self.previews: dict[str, dict[str, Any]] = {}
+        self.preview_start_locks: dict[str, threading.Lock] = {}
+        from run_preview import RunPreview
+        self.run_preview = RunPreview(self)
+        from preview_handoff import PreviewHandoffs
+        self.preview_handoffs = PreviewHandoffs(self)
         self.terminals: dict[str, dict[str, Any]] = {}
         self.approval_events: dict[str, tuple[threading.Event, float]] = {}
         self.task_queues: dict[str, list[dict[str, Any]]] = {}
@@ -649,6 +654,9 @@ class LocalCore:
             CREATE TABLE IF NOT EXISTS settings(
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS run_preview_profiles(
+                project TEXT PRIMARY KEY, profiles TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS process_pids(
                 id TEXT PRIMARY KEY,
@@ -1584,7 +1592,15 @@ class LocalCore:
         msg = str(message)
         request = None
         question = None
+        handoff = None
+        handoff_seq = None
         if kind == 'message':
+            if msg.rstrip().rsplit('\n', 1)[-1].startswith('PREVIEW_HANDOFF: '):
+                try:
+                    handoff = self.preview_handoffs.offer(task, msg)
+                except BridgeError:
+                    pass
+            msg = re.sub(r'(?m)^PREVIEW_HANDOFF:[^\n]*(?:\n|$)', '', msg).rstrip()
             _, request = self._browser_request_details(msg)
             msg, question = self._question_details(msg)
             msg, _ = self._browser_request_details(msg)
@@ -1599,11 +1615,23 @@ class LocalCore:
                     'INSERT INTO events(task_id,timestamp,kind,message) SELECT id,?,?,? FROM tasks WHERE id=?',
                     (time.time(), 'user.question' if question else 'browser.request', json.dumps(question or request), task),
                 )
+            if handoff:
+                row = db.execute(
+                    "INSERT INTO events(task_id,timestamp,kind,message) VALUES(?,?,?,?)",
+                    (task, time.time(), 'preview.handoff', json.dumps(handoff)),
+                )
+                handoff_seq = row.lastrowid
             db.execute(
-                "DELETE FROM events WHERE task_id=? AND kind NOT IN ('user','message','thought','error','coolify_report','thread','browser.request','user.question','question.cancelled') "
+                "DELETE FROM events WHERE task_id=? AND kind NOT IN ('user','message','thought','error','coolify_report','thread','browser.request','user.question','question.cancelled','preview.handoff','preview.dismissed') "
                 "AND seq NOT IN (SELECT seq FROM events WHERE task_id=? ORDER BY seq DESC LIMIT ?)",
                 (task, task, MAX_EVENTS_PER_TASK)
             )
+
+        if handoff_seq is not None:
+            try:
+                self.preview_handoffs.prepare(task, handoff_seq, handoff)
+            except (BridgeError, OSError, subprocess.SubprocessError):
+                self.append(task, 'error', 'Shared Preview could not open. Check the running repo and Bridge browser setup.')
 
     @staticmethod
     def _question_details(text: str) -> tuple[str, dict[str, Any] | None]:
@@ -1647,7 +1675,7 @@ class LocalCore:
         with self._db() as db:
             latest = db.execute(
                 "SELECT seq,message,kind FROM events WHERE task_id=? AND kind IN "
-                "('browser.request','user.question','user','question.cancelled') ORDER BY seq DESC LIMIT 1",
+                "('browser.request','user.question','user','question.cancelled','preview.handoff','preview.dismissed') ORDER BY seq DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
         return latest if latest is not None and latest['kind'] == kind else None
@@ -1655,6 +1683,8 @@ class LocalCore:
     def _interaction_wait_message(self, task_id: str) -> str:
         if self._pending_interaction(task_id, 'user.question') is not None:
             return 'Waiting for your answer.'
+        if self._pending_interaction(task_id, 'preview.handoff') is not None:
+            return 'Waiting for the user to return control of the shared Preview.'
         if self._pending_interaction(task_id, 'browser.request') is not None:
             return 'Waiting for the user to complete a browser step.'
         return ''
@@ -1798,7 +1828,7 @@ class LocalCore:
                 task_id = item['task_id']
                 if task_id not in self.chat_queue_ready:
                     continue
-                if any(self._pending_interaction(task_id, kind) is not None for kind in ('user.question', 'browser.request')):
+                if any(self._pending_interaction(task_id, kind) is not None for kind in ('user.question', 'browser.request', 'preview.handoff')):
                     continue
                 try:
                     self.start_task(project, item['prompt'], item['mode'], item['agent'], item['model'], task_id,
@@ -2792,6 +2822,8 @@ class LocalCore:
                             if (not interaction_resume and existing['status'] == 'NEEDS_VERIFICATION'
                                     and self._pending_interaction(clean_tid, 'user.question') is not None):
                                 raise BridgeError('Answer or cancel the open question before continuing', 409)
+                            if not interaction_resume and self._pending_interaction(clean_tid, 'preview.handoff') is not None:
+                                raise BridgeError('Return or dismiss the shared Preview before continuing', 409)
                             is_followup = True
                             prev_agent = existing['agent']
                             if prev_agent != agent and not coolify_report:
@@ -2847,9 +2879,10 @@ class LocalCore:
         self.append(task_id,'log',f'Starting {phase}: {cmd[0]} (arguments hidden)')
         exec_cmd = shutil.which(cmd[0]) or cmd[0]
         actual_cmd = [exec_cmd] + cmd[1:]
+        browser_env = self.preview_handoffs.agent_env(task_id) if phase == 'agent' else None
         proc = subprocess.Popen(actual_cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1,
-                                start_new_session=True)
+                                start_new_session=True, **({'env': browser_env} if browser_env else {}))
         pid_key = f'task:{task_id}'
         self._register_pid(pid_key, proc, Path(actual_cmd[0]).stem or cmd[0])
         with self.lock:
@@ -3025,6 +3058,7 @@ class LocalCore:
         self.append(task_id, 'log', f'Starting agent (app-server JSON-RPC): {cmd[0]} (arguments hidden)')
         exec_cmd = shutil.which(cmd[0]) or cmd[0]
         actual_cmd = [exec_cmd] + cmd[1:]
+        browser_env = self.preview_handoffs.agent_env(task_id)
         proc = subprocess.Popen(
             actual_cmd,
             cwd=str(project_path),
@@ -3035,6 +3069,7 @@ class LocalCore:
             errors='replace',
             bufsize=1,
             start_new_session=True,
+            **({'env': browser_env} if browser_env else {}),
         )
         pid_key = f'task:{task_id}'
         self._register_pid(pid_key, proc, Path(actual_cmd[0]).stem or cmd[0])
@@ -3490,6 +3525,16 @@ class LocalCore:
                 'with one separate line: BROWSER_REQUEST: https://example.com/login using the actual public HTTPS login page. '
                 'Omit queries, fragments, credentials, and codes. Wait for user confirmation before dependent actions.\n'
             )
+            browser_tool = Path(__file__).with_name('preview_agent.py')
+            browser_policy += (
+                '\nWhen the user explicitly asks to operate or take over a running project Preview, '
+                f'use python3 {str(browser_tool)!r} open REPO /path or frame. '
+                'The tool can save a frame with --out .agents/preview.jpg and accepts tap, text, scroll, and key input. '
+                'Use the actual repository folder or root for a standalone project. '
+                'To hand the current tab to the user, end with PREVIEW_HANDOFF: REPO /path using the same opening path. '
+                'Use a plain local path. Wait for the user to return control. '
+                'After return use frame to inspect the retained tab. Use Preview only when requested.\n'
+            )
             question_policy = (
                 '\nIf you need an answer from the user, stop the turn with one question. End with one plain line '
                 'USER_QUESTION: {"question":"Your question?","options":["Option A","Option B"],'
@@ -3648,6 +3693,7 @@ class LocalCore:
             except Exception:
                 pass
         finally:
+            self.preview_handoffs.release_agent(task_id)
             try:
                 image_files.close()
             except OSError:
@@ -3868,6 +3914,12 @@ class LocalCore:
         raise BridgeError('No supported preview target found (needs package.json scripts.dev, Python web app, or index.html)')
 
     def start_preview(self, project: str, port: int | None = None):
+        with self.lock:
+            start_lock = self.preview_start_locks.setdefault(project, threading.Lock())
+        with start_lock:
+            return self._start_preview(project, port)
+
+    def _start_preview(self, project: str, port: int | None = None):
         base=self._project(project)
         current=self.preview(project)
         if current['status']=='running':return current
@@ -3920,9 +3972,15 @@ class LocalCore:
         return {'status':status,'url':f'http://127.0.0.1:{resolved_port}','stack':stack,'logs':list(log_buf),'note':'Framework must bind 127.0.0.1 and respect PORT'}
 
     def stop_preview(self,project:str):
-        with self.lock: p=self.previews.pop(project,None)
-        if p:self._kill(p['process'])
-        self._unregister_pid(f'preview:{project}')
+        with self.lock:
+            start_lock = self.preview_start_locks.setdefault(project, threading.Lock())
+        with start_lock:
+            with self.lock:
+                p = self.previews.pop(project, None)
+            self.preview_handoffs.close_scope(project)
+            if p:
+                self._kill(p['process'])
+            self._unregister_pid(f'preview:{project}')
         return {'status':'stopped','logs':[]}
 
     def git_status(self, project: str) -> dict[str, Any]:
@@ -4701,6 +4759,7 @@ class LocalCore:
         self._stop_project_tools(project)
         shutil.rmtree(base)
         with self._db() as db:
+            db.execute('DELETE FROM run_preview_profiles WHERE project=?', (project,))
             db.execute('DELETE FROM agent_threads WHERE project=?', (project,))
         return {'deleted': True, 'name': project}
 
@@ -4718,6 +4777,7 @@ class LocalCore:
                 raise BridgeError('Target project name already exists', 409)
             base.rename(target)
             with self._db() as db:
+                db.execute('UPDATE run_preview_profiles SET project=? WHERE project=?', (target_name, project))
                 db.execute('UPDATE tasks SET project=? WHERE project=?', (target_name, project))
                 db.execute('UPDATE agent_threads SET project=? WHERE project=?', (target_name, project))
         return {'renamed': True, 'old_name': project, 'name': target_name}

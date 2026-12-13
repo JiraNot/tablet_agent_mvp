@@ -196,6 +196,16 @@ class LocalApi(
     suspend fun gitRollback(project: String, sha: String = "HEAD"): JSONObject = request("POST", "${repositoryToolPath(project)}/git/rollback", JSONObject().put("sha", sha))
     suspend fun projectInstructions(project: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/instructions")
     suspend fun saveProjectInstructions(project: String, content: String): JSONObject = request("PUT", "/v1/projects/${encode(project)}/instructions", JSONObject().put("content", content))
+    suspend fun runProfiles(project: String): JSONObject =
+        request("GET", "/v1/projects/${encode(project)}/run-preview")
+    suspend fun saveRunProfiles(project: String, profiles: JSONArray): JSONObject =
+        request("PUT", "/v1/projects/${encode(project)}/run-preview", JSONObject().put("profiles", profiles))
+    suspend fun startRunProfile(project: String, profile: String): JSONObject =
+        request("POST", "/v1/projects/${encode(project)}/run-preview", JSONObject().put("profile", profile))
+    suspend fun previewHandoff(task: String, sequence: Long, action: String, event: JSONObject? = null): JSONObject =
+        request("POST", "/v1/tasks/${encode(task)}/preview-handoff/$action",
+            JSONObject().put("request_seq", sequence).apply { if (event != null) put("event", event) })
+
     suspend fun previewStatus(project: String): JSONObject = request("GET", "${repositoryToolPath(project)}/preview")
     suspend fun previewAccess(project: String): String = request("GET", "${repositoryToolPath(project)}/preview/access").getString("url")
     suspend fun previewStart(project: String): JSONObject = request("POST", "${repositoryToolPath(project)}/preview/start", JSONObject())

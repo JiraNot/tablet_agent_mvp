@@ -119,10 +119,10 @@ fun parseMarkdownNodes(markdown: String): List<MarkdownNode> {
                 i++
             }
             if (tableLines.size >= 2) {
-                val headers = tableLines[0].split("|").map { it.trim() }.filter { it.isNotEmpty() }
+                val headers = tableLines[0].removeSurrounding("|").split("|").map { it.trim() }
                 val rows = mutableListOf<List<String>>()
                 for (tIdx in 2 until tableLines.size) {
-                    val cols = tableLines[tIdx].split("|").map { it.trim() }.filter { it.isNotEmpty() }
+                    val cols = tableLines[tIdx].removeSurrounding("|").split("|").map { it.trim() }
                     rows.add(cols)
                 }
                 nodes.add(MarkdownNode.Table(headers, rows))
@@ -320,40 +320,56 @@ fun MarkdownAssistantContent(
                     }
                 }
                 is MarkdownNode.Table -> {
-                    val scrollState = rememberScrollState()
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(scrollState)
-                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp))
-                    ) {
-                        Column {
-                            // Header
-                            Row(modifier = Modifier.background(MaterialTheme.colorScheme.surfaceVariant).padding(6.dp)) {
-                                node.headers.forEach { h ->
-                                    Text(
-                                        text = h,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 11.sp,
-                                        modifier = Modifier.width(130.dp).padding(horizontal = 4.dp),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val columns = node.headers.size
+                        if (columns > 0) {
+                            val numeric = node.headers.indices.map { index ->
+                                node.rows.isNotEmpty() && node.rows.all { row ->
+                                    row.getOrNull(index)?.toIntOrNull() != null
                                 }
                             }
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            // Rows
-                            node.rows.forEach { r ->
-                                Row(modifier = Modifier.padding(6.dp)) {
-                                    r.forEach { cell ->
-                                        Text(
-                                            text = cell,
-                                            fontSize = 11.sp,
-                                            modifier = Modifier.width(130.dp).padding(horizontal = 4.dp),
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
+                            val minimums = numeric.map { if (it) 68.dp else 144.dp }
+                            val minimumWidth = minimums.fold(0.dp) { sum, width -> sum + width }
+                            val extra = (maxWidth - minimumWidth).coerceAtLeast(0.dp)
+                            val flexible = numeric.count { !it }
+                            val widths = minimums.mapIndexed { index, width ->
+                                when {
+                                    flexible == 0 -> width + extra / columns
+                                    numeric[index] -> width
+                                    else -> width + extra / flexible
                                 }
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            }
+                            val tableWidth = maxOf(maxWidth, minimumWidth)
+                            val shape = RoundedCornerShape(6.dp)
+                            val outline = MaterialTheme.colorScheme.outlineVariant
+                            Column(
+                                Modifier.border(1.dp, outline, shape).clip(shape)
+                                    .horizontalScroll(rememberScrollState()).width(tableWidth)
+                            ) {
+                                (listOf(node.headers) + node.rows).forEachIndexed { rowIndex, cells ->
+                                    val header = rowIndex == 0
+                                    Row(
+                                        Modifier.fillMaxWidth().then(
+                                            if (header) Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
+                                            else Modifier
+                                        )
+                                    ) {
+                                        widths.forEachIndexed { index, width ->
+                                            Text(
+                                                formatInlineMarkdown(
+                                                    cells.getOrNull(index).orEmpty(),
+                                                    MaterialTheme.colorScheme.primary,
+                                                    MaterialTheme.colorScheme.surfaceVariant,
+                                                ),
+                                                fontWeight = if (header) FontWeight.Bold else FontWeight.Normal,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                modifier = Modifier.width(width).padding(horizontal = 8.dp, vertical = 7.dp),
+                                                color = if (header) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
+                                    }
+                                    if (rowIndex < node.rows.size) HorizontalDivider(color = outline)
+                                }
                             }
                         }
                     }

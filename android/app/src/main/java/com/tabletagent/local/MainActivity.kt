@@ -81,6 +81,9 @@ import com.tabletagent.local.ui.InspectedElement
 import com.tabletagent.local.ui.KeyboardAccessoryBar
 import com.tabletagent.local.ui.StarterTemplatesDialog
 import com.tabletagent.local.ui.SecurityAuditDialog
+import com.tabletagent.local.ui.SettingsAdvanced
+import com.tabletagent.local.ui.WorkspaceSettingsLayout
+import com.tabletagent.local.ui.WorkspaceSettingsSection
 import com.tabletagent.local.ui.WorkspaceContextMenu
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -205,7 +208,14 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     val isInternetConnected by NetworkMonitor.isOnline.collectAsState()
     var previousCloudAgent by rememberSaveable { mutableStateOf("codex") }
     val deviceDiagnostics = remember(api) { DeviceDiagnosticsState() }
-    var settingsSection by rememberSaveable { mutableIntStateOf(0) }
+    var settingsSection by rememberSaveable { mutableStateOf(WorkspaceSettingsSection.Connection) }
+    var settingsReturnTab by rememberSaveable { mutableIntStateOf(0) }
+
+    fun openSettings(section: WorkspaceSettingsSection = WorkspaceSettingsSection.Connection) {
+        if (tab != 4) settingsReturnTab = tab
+        settingsSection = section
+        tab = 4
+    }
     var gitReviewInitialTab by remember { mutableIntStateOf(0) }
     var gitRevision by remember { mutableIntStateOf(0) }
     var commitStatus by remember(api, toolProject, online, selectedTask) { mutableStateOf<JSONObject?>(null) }
@@ -269,7 +279,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             }
         }
     }
-    var tokenEntry by remember { mutableStateOf(token) }
     val isRuntimeReady = remember(remoteConfig, online) { online && remoteConfig.remoteUrl.isNotBlank() }
     var cliVersions by remember { mutableStateOf<CliVersions?>(null) }
     var installingCli by remember { mutableStateOf<String?>(null) }
@@ -606,6 +615,13 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                 }
             }
         }
+    }
+    var showRunProfiles by rememberSaveable { mutableStateOf(false) }
+    var sharedPreviewSequence by rememberSaveable { mutableLongStateOf(0) }
+    var sharedPreviewTask by rememberSaveable { mutableStateOf("") }
+    val onSharedPreview: (Long) -> Unit = { seq ->
+        sharedPreviewTask = selectedTask
+        sharedPreviewSequence = seq
     }
     val onBrowserContinue: (Long) -> Unit = { seq ->
         if (online && selectedTask.isNotBlank() && !continuingBrowserRequest) {
@@ -1020,17 +1036,23 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             }
         }
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Row(Modifier.fillMaxSize()) {
-                if (sidebarOpen) {
+            BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                val shellWidth = maxWidth
+                val dockSidebar = shellWidth >= 900.dp
+                val shortWorkspace = maxHeight < 510.dp
+                var drawerOpen by rememberSaveable { mutableStateOf(false) }
+                val sidebarVisible = if (dockSidebar) sidebarOpen else drawerOpen
+                val renderSidebar: @Composable () -> Unit = {
                     AionClaudeSidebar(
                         projects = projects,
                         selectedProject = selectedProject,
                         onSelectProject = { name ->
+                            drawerOpen = false
                             selectedProject = name; selectedTask = ""; isNewChatMode = false
                             events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                         },
-                        onNewProject = { createDialog = true },
-                        onOpenTemplates = { showTemplatesDialog = true },
+                        onNewProject = { drawerOpen = false; createDialog = true },
+                        onOpenTemplates = { drawerOpen = false; showTemplatesDialog = true },
                         onDeleteProject = { name ->
                             scope.launch {
                                 runCatching {
@@ -1055,10 +1077,10 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                         selectedTask = selectedTask,
                         isNewChatMode = isNewChatMode,
                         onNewChat = {
-                            selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0; tab = 0
+                            drawerOpen = false; selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0; tab = 0
                         },
                         onSelectTask = { tid ->
-                            selectedTask = tid; isNewChatMode = false
+                            drawerOpen = false; selectedTask = tid; isNewChatMode = false
                             if (tab > 1) tab = 0
                         },
                         showArchivedConversations = showArchivedConversations,
@@ -1067,26 +1089,36 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                         onDeleteConversation = { manageConversation(it, null) },
                         darkTheme = darkTheme,
                         onToggleTheme = { darkTheme = !darkTheme },
-                        onOpenSettings = { settingsSection = 0; tab = 4 }
+                        onOpenSettings = { drawerOpen = false; openSettings() }
                     )
                 }
+                Row(Modifier.fillMaxSize()) {
+                val sidebarDocked = dockSidebar && sidebarOpen && tab != 4
+                if (sidebarDocked) renderSidebar()
+                val workspaceWidth = shellWidth - if (sidebarDocked) 232.dp else 0.dp
+                val displayTab = if (tab == 1 && !canSplitWorkspace(workspaceWidth.value - 24)) 2 else tab
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     val activeTaskObj = tasks.firstOrNull { it.optString("id") == selectedTask }
-                    ClaudeCodeTopBar(
-                        sidebarOpen = sidebarOpen,
-                        onToggleSidebar = { sidebarOpen = !sidebarOpen },
+                    if (tab != 4) ClaudeCodeTopBar(
+                        sidebarOpen = sidebarVisible,
+                        onToggleSidebar = {
+                            if (dockSidebar) sidebarOpen = !sidebarOpen else drawerOpen = !drawerOpen
+                        },
+                        showSplit = canSplitWorkspace(workspaceWidth.value - 24),
+                        shortWorkspace = shortWorkspace,
+                        compactTools = workspaceWidth < 690.dp,
                         selectedProject = selectedProject,
                         currentTask = activeTaskObj,
                         isNewChatMode = isNewChatMode,
                         online = online,
                         bridgePort = bridgePort,
-                        workspaceView = tab,
+                        workspaceView = displayTab,
                         onSelectWorkspaceView = { nextView ->
-                            tab = nextView
-                            if (nextView == 2) sidebarOpen = false
+                            if (nextView == 4) openSettings() else tab = nextView
+                            if (nextView in 1..2) sidebarOpen = false
                         },
                         onOpenGit = { gitReviewInitialTab = 0; gitReviewDialog = true },
-                        onOpenDevOps = { settingsSection = 5; tab = 4 },
+                        onOpenDevOps = { openSettings(WorkspaceSettingsSection.Server) },
                         onOpenApprovals = { showApprovalsInbox = true },
                         onOpenCoolify = { showCoolifyDialog = true },
                         onOpenSkills = { showSkillsDialog = true },
@@ -1099,13 +1131,13 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                         onExportProject = doExportProject,
                         onViewMemory = doViewMemory
                     )
-                    if (account.enabled) {
+                    if (tab != 4 && account.enabled) {
                         TextButton(onClick = account.open, modifier = Modifier.align(Alignment.End)) {
                             Text(if (account.signedIn) "Account" else "Sign in to OmniDev")
                         }
                     }
                     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        if (repositories.isNotEmpty()) {
+                        if (tab != 4 && repositories.isNotEmpty()) {
                             var repositoryMenu by remember { mutableStateOf(false) }
                             Box {
                                 TextButton(onClick = { repositoryMenu = true }) { Text("Repository · $repoFolder") }
@@ -1155,7 +1187,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 cloningProject = false
                             }
                         }
-                        when (tab) {
+                        when (displayTab) {
                             0 -> AionClaudeAgentPane(
                                 prompt = prompt, onPrompt = { prompt = it },
                                 mode = mode, onMode = { mode = it },
@@ -1182,7 +1214,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                     }
                                 },
                                 cloningProject = cloningProject,
-                                onOpenSettings = { settingsSection = 0; tab = 4 },
+                                onOpenSettings = { openSettings() },
                                 tasks = tasks, selectedTask = selectedTask,
                                 isNewChatMode = isNewChatMode,
                                 onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
@@ -1215,6 +1247,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 onOpenFileInWorkspace = openFileInWorkspaceHandler,
                                 onProceedPlan = proceedPlanHandler,
                                 onBrowserContinue = onBrowserContinue,
+                                onSharedPreview = onSharedPreview,
                                 continuingBrowserRequest = continuingBrowserRequest,
                                 onAnswerQuestion = onAnswerQuestion,
                                 answeringQuestion = answeringQuestion,
@@ -1226,8 +1259,10 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             1 -> BoxWithConstraints(Modifier.fillMaxSize()) {
                                 val density = LocalDensity.current
                                 val totalWidthPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+                                val minRatio = splitMinRatio(maxWidth.value)
+                                val ratio = splitRatio.coerceIn(minRatio, 1f - minRatio)
                                 Row(Modifier.fillMaxSize()) {
-                                    Box(Modifier.weight(splitRatio).fillMaxHeight()) {
+                                    Box(Modifier.weight(ratio).fillMaxHeight()) {
                                         AionClaudeAgentPane(
                                             prompt = prompt, onPrompt = { prompt = it },
                                             mode = mode, onMode = { mode = it },
@@ -1254,7 +1289,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                                 }
                                             },
                                             cloningProject = cloningProject,
-                                            onOpenSettings = { settingsSection = 0; tab = 4 },
+                                            onOpenSettings = { openSettings() },
                                             tasks = tasks, selectedTask = selectedTask,
                                             isNewChatMode = isNewChatMode,
                                             onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
@@ -1287,6 +1322,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                             onOpenFileInWorkspace = openFileInWorkspaceHandler,
                                             onProceedPlan = proceedPlanHandler,
                                             onBrowserContinue = onBrowserContinue,
+                                            onSharedPreview = onSharedPreview,
                                             continuingBrowserRequest = continuingBrowserRequest,
                                             onAnswerQuestion = onAnswerQuestion,
                                             answeringQuestion = answeringQuestion,
@@ -1303,10 +1339,10 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                         modifier = Modifier
                                             .fillMaxHeight()
                                             .width(16.dp)
-                                            .pointerInput(totalWidthPx) {
+                                            .pointerInput(totalWidthPx, minRatio) {
                                                 detectHorizontalDragGestures { change, dragAmount ->
                                                     change.consume()
-                                                    splitRatio = (splitRatio + dragAmount / totalWidthPx).coerceIn(0.26f, 0.74f)
+                                                    splitRatio = (splitRatio.coerceIn(minRatio, 1f - minRatio) + dragAmount / totalWidthPx).coerceIn(minRatio, 1f - minRatio)
                                                 }
                                             }
                                     ) {
@@ -1324,9 +1360,10 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                         ) {}
                                     }
 
-                                    Box(Modifier.weight(1f - splitRatio).fillMaxHeight()) {
+                                    Box(Modifier.weight(1f - ratio).fillMaxHeight()) {
                                         PreviewScreen(
                                             url = previewUrl, status = previewState, logs = previewLogs,
+                                            onRunProfiles = { showRunProfiles = true },
                                             project = selectedProject, api = api,
                                             onSendPromptWithSketch = { instr, b64 ->
                                                 tab = 0
@@ -1352,6 +1389,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             }
                             2 -> PreviewScreen(
                                 url = previewUrl, status = previewState, logs = previewLogs,
+                                            onRunProfiles = { showRunProfiles = true },
                                 project = selectedProject, api = api,
                                 onSendPromptWithSketch = { instr, b64 ->
                                     tab = 0
@@ -1409,24 +1447,12 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                     deviceDiagnostics = deviceDiagnostics,
                     diagnosticTask = selectedTask,
                     onSelectSection = { settingsSection = it },
+                    onClose = { tab = settingsReturnTab },
+                    account = account,
                     latestApk = detectedApks.firstOrNull(),
                     onInstallApk = launchInstallApk,
                     downloadingApk = downloadingApk,
-                    tokenEntry = tokenEntry,
-                    onToken = { tokenEntry = it },
-                    onSave = {
-                        try {
-                            val trimmed = tokenEntry.trim()
-                            SecureDeviceToken.save(context, trimmed)
-                            token = trimmed
-                            error = "Device token saved"
-                        } catch (e: Exception) { notify(e) }
-                    },
-                    onStart = { error = "Remote Server Mode: configure Server URL in Runtime settings" },
-                    onRestartEmbedded = {},
                     online = online,
-                    bridgeRuntime = bridgeRuntime,
-                    bridgePort = bridgePort,
                     agents = availableAgents,
                     selectedProject = selectedProject,
                     api = api,
@@ -1510,8 +1536,27 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             }
                     }
                 }
+                }
+                if (!dockSidebar && drawerOpen && tab != 4) {
+                    androidx.activity.compose.BackHandler { drawerOpen = false }
+                    Box(
+                        Modifier.matchParentSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f))
+                            .clickable(onClickLabel = "Close projects and conversations") { drawerOpen = false }
+                    )
+                    renderSidebar()
+                }
             }
         }
+    if (showRunProfiles && selectedProject.isNotBlank()) {
+        RunProfilesDialog(api, selectedProject, onClose = { showRunProfiles = false }, onPreview = { repo ->
+            repoSelection = repo
+            showRunProfiles = false
+            tab = 2
+        })
+    }
+    if (sharedPreviewSequence > 0 && sharedPreviewTask == selectedTask) {
+        SharedPreviewDialog(api, sharedPreviewTask, sharedPreviewSequence, onClose = { sharedPreviewSequence = 0 })
+    }
     if (createDialog) {
         var dialogTab by remember { mutableIntStateOf(0) }
         var name by remember { mutableStateOf("") }
@@ -1942,7 +1987,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "$target runs on your Linux/WSL2 bridge server. Open the Linux Terminal tab and run `$authCmd` (or save your provider API key in Settings → Agents & Git).",
+                        "$target runs on your Linux/WSL2 bridge server. Open the Linux Terminal tab and run `$authCmd`, or save a provider key in Settings → AI & tools.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
@@ -2450,6 +2495,7 @@ private fun PreviewScreen(
     project: String = "",
     api: LocalApi? = null,
     onStart: () -> Unit,
+    onRunProfiles: () -> Unit,
     onStop: () -> Unit,
     onSendPromptWithSketch: ((instruction: String, imageB64: String) -> Unit)? = null,
     onSendPromptWithInspect: ((instruction: String) -> Unit)? = null,
@@ -2470,7 +2516,10 @@ private fun PreviewScreen(
     var showPwaSuccessDialog by remember { mutableStateOf(false) }
     var isConfiguringPwa by remember { mutableStateOf(false) }
 
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val compactPreview = maxWidth < 560.dp
     Column(Modifier.fillMaxSize()) {
+        TextButton(onClick = onRunProfiles, enabled = project.isNotBlank()) { Text("Run & Preview") }
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
             shape = RoundedCornerShape(10.dp),
@@ -2479,7 +2528,7 @@ private fun PreviewScreen(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
+                modifier = Modifier.fillMaxWidth().then(if (compactPreview) Modifier.horizontalScroll(rememberScrollState()) else Modifier).padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 // Status Dot
                 Box(
@@ -2590,7 +2639,7 @@ private fun PreviewScreen(
                     }
                 }
 
-                if (!toolbarCollapsed) {
+                if (!toolbarCollapsed && !compactPreview) {
                     Spacer(Modifier.width(6.dp))
                     Text(
                         if (url.isNotBlank()) url else "npm run dev ($status)",
@@ -2600,7 +2649,7 @@ private fun PreviewScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                } else {
+                } else if (!compactPreview) {
                     Spacer(Modifier.weight(1f))
                 }
 
@@ -2799,6 +2848,7 @@ private fun PreviewScreen(
             }
         }
     }
+    }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -2859,6 +2909,10 @@ private enum class FileAction(val wireName: String, val title: String) {
 
 private data class FileActionRequest(val action: FileAction, val path: String)
 
+private fun canSplitWorkspace(width: Float) = width >= 736f
+
+private fun splitMinRatio(width: Float) = (360f / (width - 16f)).coerceIn(0.26f, 0.5f)
+
 private fun isEnvironmentPath(path: String) = path.split('/').any {
     it.equals(".env", ignoreCase = true) || it.startsWith(".env.", ignoreCase = true)
 }
@@ -2886,6 +2940,7 @@ private fun FilesScreen(
     var showExplorer by rememberSaveable { mutableStateOf(true) }
     val tabBodies = remember { mutableStateMapOf<String, String>() }
     val scope = rememberCoroutineScope()
+    var compactEditor by rememberSaveable { mutableStateOf(selected.isNotBlank()) }
     var maskSecrets by remember(activeTab) { mutableStateOf(true) }
     var fileAction by remember(dir) { mutableStateOf<FileActionRequest?>(null) }
     var entryName by remember { mutableStateOf("") }
@@ -2901,11 +2956,13 @@ private fun FilesScreen(
                 openTabs = openTabs + selected
             }
             activeTab = selected
+            compactEditor = true
             tabBodies[selected] = body
         }
     }
 
     fun openFileInTab(path: String) {
+        compactEditor = true
         if (path in tabBodies) activeTab = path else onFile(path)
     }
 
@@ -2991,6 +3048,10 @@ private fun FilesScreen(
         )
     }
 
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val wide = maxWidth >= 650.dp
+    val showFileList = showExplorer && wide || !wide && (!compactEditor || activeTab.isBlank())
+    val canSplitEditors = maxWidth - (if (showFileList) 276.dp else 0.dp) >= 620.dp
     Column(Modifier.fillMaxSize()) {
         // Multi-Tab Bar & Split-View Controls
         Surface(
@@ -3004,13 +3065,13 @@ private fun FilesScreen(
             ) {
                 // Explorer Toggle
                 FilledTonalButton(
-                    onClick = { showExplorer = !showExplorer },
+                    onClick = { if (wide) showExplorer = !showExplorer else compactEditor = !compactEditor },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     modifier = Modifier.height(30.dp)
                 ) {
                     Icon(if (showExplorer) Icons.Default.FolderOpen else Icons.Default.Folder, null, Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (showExplorer) "Hide Files" else "Files", fontSize = 11.sp)
+                    Text(if (!wide && showFileList && activeTab.isNotBlank()) "Editor" else if (wide && showExplorer) "Hide Files" else "Files", fontSize = 11.sp)
                 }
 
                 Spacer(Modifier.width(6.dp))
@@ -3067,7 +3128,7 @@ private fun FilesScreen(
                 Spacer(Modifier.width(6.dp))
 
                 // Split View Toggle Button
-                FilledTonalButton(
+                if (canSplitEditors) FilledTonalButton(
                     onClick = {
                         isSplitView = !isSplitView
                         if (isSplitView && splitTab == null) {
@@ -3092,8 +3153,8 @@ private fun FilesScreen(
         val secondPath = splitTab ?: openTabs.firstOrNull { it != activeTab }.orEmpty()
         Row(Modifier.weight(1f).fillMaxWidth()) {
             // Collapsible Left File Explorer Drawer
-            if (showExplorer) {
-                Column(Modifier.width(260.dp).fillMaxHeight().padding(end = 8.dp)) {
+            if (showFileList) {
+                Column((if (wide) Modifier.width(260.dp) else Modifier.weight(1f)).fillMaxHeight().padding(end = if (wide) 8.dp else 0.dp)) {
                     // Global Search (Grep)
                     if (project.isNotBlank()) {
                         OutlinedTextField(
@@ -3232,11 +3293,14 @@ private fun FilesScreen(
                         }
                     }
                 }
-                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(Modifier.width(8.dp))
+                if (wide) {
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(Modifier.width(8.dp))
+                }
             }
 
             // Code Editors: Single View or Split View
+            if (wide || !showFileList) {
             if (activeTab.isBlank() && openTabs.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -3245,7 +3309,7 @@ private fun FilesScreen(
                         Text("Select a file from the explorer or search to edit", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-            } else if (!isSplitView || secondPath.isBlank() || isEnvironmentPath(activeTab) || isEnvironmentPath(secondPath)) {
+            } else if (!canSplitEditors || !isSplitView || secondPath.isBlank() || isEnvironmentPath(activeTab) || isEnvironmentPath(secondPath)) {
                 // Single Full Width Editor Pane
                 val currentContent = tabBodies[activeTab].orEmpty()
                 val isEnv = isEnvironmentPath(activeTab)
@@ -3255,7 +3319,7 @@ private fun FilesScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(activeTab, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(activeTab, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (isEnv) {
                                 TextButton(onClick = { maskSecrets = !maskSecrets }) {
@@ -3356,26 +3420,23 @@ private fun FilesScreen(
                 }
             }
         }
+        }
+    }
     }
 }
 
 @Composable
 private fun SettingsScreen(
-    section: Int,
+    section: WorkspaceSettingsSection,
     deviceDiagnostics: DeviceDiagnosticsState,
     diagnosticTask: String,
-    onSelectSection: (Int) -> Unit,
+    onSelectSection: (WorkspaceSettingsSection) -> Unit,
+    onClose: () -> Unit,
+    account: AccountControls,
     latestApk: JSONObject?,
     onInstallApk: (String) -> Unit,
     downloadingApk: Boolean,
-    tokenEntry: String,
-    onToken: (String) -> Unit,
-    onSave: () -> Unit,
-    onStart: () -> Unit,
-    onRestartEmbedded: () -> Unit = {},
     online: Boolean,
-    bridgeRuntime: String = "",
-    bridgePort: Int = 8765,
     agents: List<JSONObject> = emptyList(),
     selectedProject: String = "",
     api: LocalApi? = null,
@@ -3397,21 +3458,24 @@ private fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var instructionContent by remember { mutableStateOf("") }
     var instructionFile by remember { mutableStateOf("AGENTS.md") }
+    var instructionProject by remember { mutableStateOf("") }
     var loadingInstructions by remember { mutableStateOf(false) }
     var codexProotBypass by remember { mutableStateOf(false) }
     var savingSecurity by remember { mutableStateOf(false) }
 
     LaunchedEffect(selectedProject, section, online) {
-        if (section == 2 && selectedProject.isNotBlank() && api != null) {
+        if (section == WorkspaceSettingsSection.Projects && selectedProject.isNotBlank() && api != null) {
             loadingInstructions = true
+            instructionProject = ""
             runCatching {
                 val res = api.projectInstructions(selectedProject)
                 instructionFile = res.optString("file", "AGENTS.md")
                 instructionContent = res.optString("content", "")
+                instructionProject = selectedProject
             }.onFailure { notify(it) }
             loadingInstructions = false
         }
-        if (section == 3 && online && api != null) {
+        if (section == WorkspaceSettingsSection.Account && online && api != null) {
             runCatching {
                 val s = api.settings()
                 codexProotBypass = s.optBoolean("codex_proot_sandbox_bypass", false)
@@ -3419,64 +3483,9 @@ private fun SettingsScreen(
         }
     }
 
-    val settingsScroll = key(section) { rememberScrollState() }
-    Column(Modifier.fillMaxSize().verticalScroll(settingsScroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "OmniDev Tablet ${BuildConfig.VERSION_NAME} · Build ${BuildConfig.VERSION_CODE}",
-            style = MaterialTheme.typography.labelMedium
-        )
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                "Settings & Diagnostics",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(end = 12.dp)
-            )
-            Row(
-                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(
-                    Triple("Runtime", Icons.Default.Tune, 0),
-                    Triple("Agents & Git", Icons.Default.SmartToy, 1),
-                    Triple("Instructions", Icons.Default.Description, 2),
-                    Triple("Security", Icons.Default.Security, 3),
-                    Triple("Guide", Icons.AutoMirrored.Filled.HelpOutline, 4)
-                ).forEach { (label, icon, idx) ->
-                    FilterChip(
-                        selected = section == idx,
-                        onClick = { onSelectSection(idx) },
-                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
-                        leadingIcon = { Icon(icon, null, Modifier.size(14.dp)) },
-                        modifier = Modifier.height(30.dp)
-                    )
-                }
-            }
-        }
-
-        if (section != 5) {
-            OutlinedButton(onClick = { onSelectSection(5) }) {
-                Icon(Icons.Default.Bolt, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Dev Ops")
-            }
-        }
-        if (section != 6) {
-            OutlinedButton(onClick = { onSelectSection(6) }) {
-                Icon(Icons.Default.PhoneAndroid, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Check this device")
-            }
-        }
-        HorizontalDivider()
-
+    WorkspaceSettingsLayout(section, onSelectSection, onClose) {
         when (section) {
-            6 -> DeviceDiagnosticsPanel(deviceDiagnostics, api, diagnosticTask, remoteConfig.remoteUrl)
-            5 -> DevOpsPanel(api, online, latestApk, downloadingApk, onInstallApk)
-            0 -> {
+            WorkspaceSettingsSection.Connection -> {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(10.dp),
@@ -3487,7 +3496,7 @@ private fun SettingsScreen(
                             Icon(Icons.Default.CloudDone, null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "Thin Remote Client Mode",
+                                "Bridge connection",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -3501,7 +3510,7 @@ private fun SettingsScreen(
                                     if (online) "CONNECTED" else "OFFLINE",
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.surface,
+                                    color = if (online) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onError,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
@@ -3511,68 +3520,6 @@ private fun SettingsScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
-                    }
-                }
-
-                // Background Survival & Battery Optimization Card
-                val pm = remember(context) { context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager }
-                var ignoringBattery by remember {
-                    mutableStateOf(
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                            pm?.isIgnoringBatteryOptimizations(context.packageName) == true
-                        } else true
-                    )
-                }
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(12.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.BatteryChargingFull,
-                            null,
-                            tint = if (ignoringBattery) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                "Background Survival & Battery",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                if (ignoringBattery) "Unrestricted background execution enabled (WakeLock + Foreground Service active)"
-                                else "Battery optimization active — HUAWEI/Android may pause long tasks when screen is off",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (ignoringBattery) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        FilledTonalButton(
-                            onClick = {
-                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                                    val intent = Intent(
-                                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                        Uri.parse("package:${context.packageName}")
-                                    )
-                                    runCatching { context.startActivity(intent) }.onFailure {
-                                        runCatching {
-                                            context.startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                        }
-                                    }
-                                    ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text(if (ignoringBattery) "Allowed" else "Allow Unrestricted", style = MaterialTheme.typography.labelSmall)
-                        }
                     }
                 }
 
@@ -3601,7 +3548,7 @@ private fun SettingsScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    if (remoteConfig.enabled && remoteConfig.remoteUrl.isNotBlank()) "Active: ${remoteConfig.remoteUrl}" else "Optional — default is Local Embedded PRoot (127.0.0.1)",
+                                    if (remoteConfig.enabled && remoteConfig.remoteUrl.isNotBlank()) "Active: ${remoteConfig.remoteUrl}" else "Set the HTTPS address of your Bridge",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -3615,31 +3562,6 @@ private fun SettingsScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
-                            value = rToken,
-                            onValueChange = { rToken = it },
-                            label = { Text("Server Device Token") },
-                            singleLine = true,
-                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedTextField(
-                                value = rCfId,
-                                onValueChange = { rCfId = it },
-                                label = { Text("CF-Access-Client-Id (optional)") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = rCfSecret,
-                                onValueChange = { rCfSecret = it },
-                                label = { Text("CF-Access-Client-Secret (optional)") },
-                                singleLine = true,
-                                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
                         rStatus?.let {
                             Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                         }
@@ -3651,19 +3573,27 @@ private fun SettingsScreen(
                                     rStatus = "Testing connection..."
                                     scope.launch {
                                         val testApi = LocalApi(
-                                            deviceToken = rToken.trim(),
+                                            deviceToken = remoteConfig.accountSession.takeIf {
+                                                rUrl.trim().trimEnd('/') == remoteConfig.remoteUrl
+                                            }.orEmpty().ifBlank { rToken.trim() },
                                             baseUrl = rUrl.trim(),
                                             extraHeaders = buildMap {
                                                 if (rCfId.isNotBlank()) put("CF-Access-Client-Id", rCfId.trim())
                                                 if (rCfSecret.isNotBlank()) put("CF-Access-Client-Secret", rCfSecret.trim())
                                             }
                                         )
-                                        val ok = runCatching {
-                                            val h = testApi.healthInfo()
-                                            if (h?.optBoolean("ok", false) != true) error("Health check failed")
-                                            testApi.projects()
-                                        }.isSuccess
-                                        rStatus = if (ok) "Connected & authenticated!" else "Connection or token failed"
+                                        rStatus = runCatching {
+                                            if (testApi.healthInfo()?.optBoolean("ok") != true) error("Bridge unavailable")
+                                            val status = runCatching { testApi.accountStatus() }.getOrNull()
+                                            when {
+                                                status?.optBoolean("authenticated") == true -> "Connected and signed in"
+                                                status?.optString("mode") in setOf("oidc", "pairing") -> "Connected. Save the address to sign in or pair."
+                                                else -> {
+                                                    testApi.projects()
+                                                    "Connected and authenticated"
+                                                }
+                                            }
+                                        }.getOrElse { "Check the Bridge URL or access settings" }
                                         rTesting = false
                                     }
                                 }
@@ -3671,87 +3601,115 @@ private fun SettingsScreen(
                             Button(
                                 onClick = {
                                     onSaveRemoteConfig(
-                                        RemoteBridgeConfig(
+                                        remoteConfig.copy(
                                             enabled = rEnabled,
                                             remoteUrl = rUrl.trim().trimEnd('/'),
                                             remoteToken = rToken.trim(),
                                             cfClientId = rCfId.trim(),
-                                            cfClientSecret = rCfSecret.trim()
+                                            cfClientSecret = rCfSecret.trim(),
+                                            accountSession = remoteConfig.accountSession.takeIf { rUrl.trim().trimEnd('/') == remoteConfig.remoteUrl }.orEmpty(),
+                                            pendingVerifier = remoteConfig.pendingVerifier.takeIf { rUrl.trim().trimEnd('/') == remoteConfig.remoteUrl }.orEmpty(),
+                                            pendingLoginUntil = remoteConfig.pendingLoginUntil.takeIf { rUrl.trim().trimEnd('/') == remoteConfig.remoteUrl } ?: 0,
                                         )
                                     )
-                                    rStatus = if (rEnabled) "Saved & switched to Remote Server" else "Saved (Local Embedded mode active)"
+                                    rStatus = "Bridge settings saved"
                                 }
                             ) { Text("Save Remote Config") }
+                        }
+                        if (account.enabled) {
+                            TextButton(onClick = account.open) { Text(if (account.signedIn) "Account and devices" else "Sign in or pair this device") }
+                        }
+                        SettingsAdvanced("Cloudflare Access and device token") {
+                            OutlinedTextField(
+                                value = rToken,
+                                onValueChange = { rToken = it },
+                                label = { Text("Server Device Token") },
+                                singleLine = true,
+                                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedTextField(
+                                    value = rCfId,
+                                    onValueChange = { rCfId = it },
+                                    label = { Text("CF-Access-Client-Id (optional)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = rCfSecret,
+                                    onValueChange = { rCfSecret = it },
+                                    label = { Text("CF-Access-Client-Secret (optional)") },
+                                    singleLine = true,
+                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         }
                     }
                 }
 
-                // Server Webhook Notifications (ntfy / Discord / Telegram)
-                var whUrl by remember { mutableStateOf("") }
-                var whHint by remember { mutableStateOf("") }
-                var whStatus by remember { mutableStateOf<String?>(null) }
-                LaunchedEffect(online, api) {
-                    if (online && api != null) {
-                        runCatching { api.settings() }.onSuccess { s ->
-                            whHint = if (s.optBoolean("notify_webhook_configured", false)) {
-                                "Configured (${s.optString("notify_webhook_hint", "active")})"
-                            } else "Not configured"
-                        }
-                    }
+            }
+
+            WorkspaceSettingsSection.Account -> {
+                if (account.enabled) {
+                    Button(onClick = account.open) { Text("Manage account and devices") }
                 }
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Notifications, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(10.dp))
+                GitHubUnifiedAccountCard(
+                    authState = cliAuthStatus.github,
+                    summary = keySummary,
+                    gitVersion = cliVersions?.git ?: "Git",
+                    busy = installingCli != null || authBusy,
+                    onSignIn = { onSignInCli("GitHub") },
+                    onSignOut = { onSignOutCli("GitHub") }
+                )
+                SettingsAdvanced("Execution policy") {
+                    Surface(
+                        color = if (codexProotBypass) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
                             Column(Modifier.weight(1f)) {
-                                Text("Webhook Notifications (ntfy / Discord / Telegram)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                Text(whHint.ifBlank { "Notify phone/tablet when tasks complete or need approval" }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    "Codex Build in Embedded PRoot (Disable Linux Bubblewrap Sandbox)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (codexProotBypass) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    "Opt-in (OFF by default): Passes --sandbox danger-full-access ONLY for Codex Build inside PRoot; Plan remains read-only.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (codexProotBypass) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                        }
-                        OutlinedTextField(
-                            value = whUrl,
-                            onValueChange = { whUrl = it },
-                            label = { Text("Webhook URL (leave blank + Save to clear)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        whStatus?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                enabled = online && api != null,
-                                onClick = {
+                            Spacer(Modifier.width(8.dp))
+                            Switch(
+                                checked = codexProotBypass,
+                                enabled = online && api != null && !savingSecurity,
+                                onCheckedChange = { checked ->
+                                    if (api == null) return@Switch
+                                    savingSecurity = true
                                     scope.launch {
-                                        runCatching { api?.updateWebhookUrl(whUrl.trim()) }
+                                        runCatching { api.updateSettings(checked) }
                                             .onSuccess { res ->
-                                                whHint = if (res?.optBoolean("notify_webhook_configured", false) == true) "Configured (${res.optString("notify_webhook_hint", "active")})" else "Not configured"
-                                                whUrl = ""
-                                                whStatus = "Webhook saved"
+                                                codexProotBypass = res.optBoolean("codex_proot_sandbox_bypass", checked)
+                                                notify(Throwable(if (codexProotBypass) "Enabled Codex Build PRoot opt-in" else "Restored default Codex sandbox"))
                                             }
-                                            .onFailure { whStatus = it.message ?: "Failed" }
+                                            .onFailure { notify(it) }
+                                        savingSecurity = false
                                     }
                                 }
-                            ) { Text("Save Webhook") }
-                            OutlinedButton(
-                                enabled = online && api != null,
-                                onClick = {
-                                    scope.launch {
-                                        runCatching { api?.testWebhook() }
-                                            .onSuccess { whStatus = "Test notification sent" }
-                                            .onFailure { whStatus = it.message ?: "Test failed" }
-                                    }
-                                }
-                            ) { Text("Test") }
+                            )
                         }
                     }
                 }
             }
 
-            1 -> {
+            WorkspaceSettingsSection.Agents -> {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     OfficialCliCard(
                         title = "OpenAI Codex CLI",
@@ -3789,21 +3747,232 @@ private fun SettingsScreen(
                         onInstallOrUpdate = { onInstallCli("Claude") }
                     )
 
-                    GitHubUnifiedAccountCard(
-                        authState = cliAuthStatus.github,
-                        summary = keySummary,
-                        gitVersion = cliVersions?.git ?: "git 2.47.3",
-                        busy = installingCli != null || authBusy,
-                        onSignIn = { onSignInCli("GitHub") },
-                        onSignOut = { onSignOutCli("GitHub") }
-                    )
+                    SettingsAdvanced("Provider API keys") {
+                        ProviderApiKeysCard(
+                            summary = keySummary,
+                            busy = authBusy,
+                            onSaveKey = onSaveProviderKey
+                        )
+                    }
 
-                    ProviderApiKeysCard(
-                        summary = keySummary,
-                        busy = authBusy,
-                        onSaveKey = onSaveProviderKey
-                    )
+                    if (agents.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Bridge Adapters:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            agents.forEach { a ->
+                                val display = a.optString("display_name")
+                                val avail = a.optBoolean("available", false)
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Box(
+                                            Modifier.size(6.dp).clip(CircleShape).background(
+                                                if (avail) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline
+                                            )
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(display, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
+            WorkspaceSettingsSection.Projects -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Per-Project Instructions ($instructionFile)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (selectedProject.isNotBlank()) {
+                        Button(
+                            enabled = !loadingInstructions && instructionProject == selectedProject,
+                            onClick = {
+                                if (api != null && instructionProject == selectedProject) {
+                                    val project = selectedProject
+                                    val content = instructionContent
+                                    scope.launch {
+                                        runCatching {
+                                            api.saveProjectInstructions(project, content)
+                                        }.onSuccess { notify(Throwable("Saved $instructionFile")) }
+                                         .onFailure { notify(it) }
+                                    }
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(Icons.Default.Save, null, Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Save", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+                if (selectedProject.isBlank()) {
+                    Text("Select a project from the sidebar to inspect or edit instructions.", style = MaterialTheme.typography.bodySmall)
+                } else if (loadingInstructions) {
+                    CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp))
+                } else if (instructionProject != selectedProject) {
+                    Text("Could not load project instructions.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    OutlinedTextField(
+                        value = instructionContent,
+                        onValueChange = { instructionContent = it },
+                        label = { Text("$selectedProject / $instructionFile (auto-injected into prompts)") },
+                        placeholder = { Text("# Project Guidelines\n- Build: npm run build\n- Test: npm test") },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp),
+                        textStyle = MaterialTheme.typography.bodySmall,
+                        maxLines = 8
+                    )
+                }
+            }
+
+            WorkspaceSettingsSection.Server -> {
+                Text(
+                    "OmniDev Tablet ${BuildConfig.VERSION_NAME} · Build ${BuildConfig.VERSION_CODE}",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                DevOpsPanel(api, online, latestApk, downloadingApk, onInstallApk)
+                SettingsAdvanced("Check this device") {
+                    DeviceDiagnosticsPanel(deviceDiagnostics, api, diagnosticTask, remoteConfig.remoteUrl)
+                    // Background Survival & Battery Optimization Card
+                    val pm = remember(context) { context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager }
+                    var ignoringBattery by remember {
+                        mutableStateOf(
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                                pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+                            } else true
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(12.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.BatteryChargingFull,
+                                null,
+                                tint = if (ignoringBattery) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    "Background Survival & Battery",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    if (ignoringBattery) "Unrestricted background execution enabled (WakeLock + Foreground Service active)"
+                                    else "Battery optimization active — HUAWEI/Android may pause long tasks when screen is off",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (ignoringBattery) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            FilledTonalButton(
+                                onClick = {
+                                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                                        val intent = Intent(
+                                            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                        runCatching { context.startActivity(intent) }.onFailure {
+                                            runCatching {
+                                                context.startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                            }
+                                        }
+                                        ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text(if (ignoringBattery) "Allowed" else "Allow Unrestricted", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+                SettingsAdvanced("Webhooks and Coolify") {
+                    // Server Webhook Notifications (ntfy / Discord / Telegram)
+                    var whUrl by remember { mutableStateOf("") }
+                    var whHint by remember { mutableStateOf("") }
+                    var whStatus by remember { mutableStateOf<String?>(null) }
+                    LaunchedEffect(online, api) {
+                        if (online && api != null) {
+                            runCatching { api.settings() }.onSuccess { s ->
+                                whHint = if (s.optBoolean("notify_webhook_configured", false)) {
+                                    "Configured (${s.optString("notify_webhook_hint", "active")})"
+                                } else "Not configured"
+                            }
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Notifications, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("Webhook Notifications (ntfy / Discord / Telegram)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    Text(whHint.ifBlank { "Notify phone/tablet when tasks complete or need approval" }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            OutlinedTextField(
+                                value = whUrl,
+                                onValueChange = { whUrl = it },
+                                label = { Text("Webhook URL (leave blank + Save to clear)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            whStatus?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    enabled = online && api != null,
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { api?.updateWebhookUrl(whUrl.trim()) }
+                                                .onSuccess { res ->
+                                                    whHint = if (res?.optBoolean("notify_webhook_configured", false) == true) "Configured (${res.optString("notify_webhook_hint", "active")})" else "Not configured"
+                                                    whUrl = ""
+                                                    whStatus = "Webhook saved"
+                                                }
+                                                .onFailure { whStatus = it.message ?: "Failed" }
+                                        }
+                                    }
+                                ) { Text("Save Webhook") }
+                                OutlinedButton(
+                                    enabled = online && api != null,
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { api?.testWebhook() }
+                                                .onSuccess { whStatus = "Test notification sent" }
+                                                .onFailure { whStatus = it.message ?: "Test failed" }
+                                        }
+                                    }
+                                ) { Text("Test") }
+                            }
+                        }
+                    }
                     // Coolify Integration Settings Card
                     var coolifyUrlInput by remember(keySummary.coolifyUrl) { mutableStateOf(keySummary.coolifyUrl) }
                     var coolifyTokenInput by remember { mutableStateOf("") }
@@ -3922,181 +4091,10 @@ private fun SettingsScreen(
                             }
                         }
                     }
-
-                    if (agents.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Bridge Adapters:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            agents.forEach { a ->
-                                val display = a.optString("display_name")
-                                val avail = a.optBoolean("available", false)
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(6.dp)
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    ) {
-                                        Box(
-                                            Modifier.size(6.dp).clip(CircleShape).background(
-                                                if (avail) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline
-                                            )
-                                        )
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(display, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
-            }
-
-            2 -> {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Per-Project Instructions ($instructionFile)",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (selectedProject.isNotBlank()) {
-                        Button(
-                            onClick = {
-                                if (api != null && selectedProject.isNotBlank()) {
-                                    scope.launch {
-                                        runCatching {
-                                            api.saveProjectInstructions(selectedProject, instructionContent)
-                                        }.onSuccess { notify(Throwable("Saved $instructionFile")) }
-                                         .onFailure { notify(it) }
-                                    }
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Icon(Icons.Default.Save, null, Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Save", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-                if (selectedProject.isBlank()) {
-                    Text("Select a project from the sidebar to inspect or edit instructions.", style = MaterialTheme.typography.bodySmall)
-                } else if (loadingInstructions) {
-                    CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp))
-                } else {
-                    OutlinedTextField(
-                        value = instructionContent,
-                        onValueChange = { instructionContent = it },
-                        label = { Text("$selectedProject / $instructionFile (auto-injected into prompts)") },
-                        placeholder = { Text("# Project Guidelines\n- Build: npm run build\n- Test: npm test") },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp),
-                        textStyle = MaterialTheme.typography.bodySmall,
-                        maxLines = 8
-                    )
-                }
-            }
-
-            3 -> {
-                Surface(
-                    color = if (codexProotBypass) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "Codex Build in Embedded PRoot (Disable Linux Bubblewrap Sandbox)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = if (codexProotBypass) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                "Opt-in (OFF by default): Passes --sandbox danger-full-access ONLY for Codex Build inside PRoot; Plan remains read-only.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (codexProotBypass) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Switch(
-                            checked = codexProotBypass,
-                            enabled = online && api != null && !savingSecurity,
-                            onCheckedChange = { checked ->
-                                if (api == null) return@Switch
-                                savingSecurity = true
-                                scope.launch {
-                                    runCatching { api.updateSettings(checked) }
-                                        .onSuccess { res ->
-                                            codexProotBypass = res.optBoolean("codex_proot_sandbox_bypass", checked)
-                                            notify(Throwable(if (codexProotBypass) "Enabled Codex Build PRoot opt-in" else "Restored default Codex sandbox"))
-                                        }
-                                        .onFailure { notify(it) }
-                                    savingSecurity = false
-                                }
-                            }
-                        )
-                    }
-                }
-
-                val policies = listOf(
-                    Pair("Loopback 127.0.0.1 Only", "Bridge binds strictly to 127.0.0.1:8765; 0.0.0.0 and external listeners are rejected."),
-                    Pair("Android KeyStore AES-256", "Tokens, API keys, and GitHub PATs are encrypted at rest in hardware KeyStore."),
-                    Pair("Destructive Action Gate", "Destructive commands (rm -rf, git reset --hard, git push) require explicit user approval."),
-                    Pair("Secrets & .env Masking", "Secrets in .env files and logs are automatically redacted before rendering or prompt injection.")
-                )
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    policies.chunked(2).forEach { rowItems ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            rowItems.forEach { (title, desc) ->
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Column(Modifier.padding(9.dp)) {
-                                        Text(title, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(desc, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            4 -> {
-                val guideItems = listOf(
-                    Pair("1. Zero-Termux Engine", "Bundled PRoot 5.1 + Alpine v3.21 (Node 22, Git 2.47, Python 3.12). Auto-starts on 127.0.0.1:8765."),
-                    Pair("2. Official AI Agents", "Sign in via Settings → Agents & Git (Codex Device OAuth, Antigravity Google OAuth, Claude Code)."),
-                    Pair("3. Private GitHub Clone", "Save a GitHub PAT (ghp_... / github_pat_...) in Agents & Git to clone private repositories."),
-                    Pair("4. Draggable Split & Preview", "Drag the center divider in Split view or use compact Desktop / Tablet / Phone icons.")
-                )
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    guideItems.chunked(2).forEach { rowItems ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            rowItems.forEach { (title, desc) ->
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                        Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                                        Text(desc, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                SettingsAdvanced("Workflow guide") {
+                    Text("Use Plan to review proposed changes before starting a Build.")
+                    Text("Open Split view to follow the chat and live preview side by side.")
                 }
             }
         }
@@ -5039,7 +5037,7 @@ fun GitReviewDialog(
                             color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
                             shape = RoundedCornerShape(4.dp)
                         ) {
-                            Text("Not signed in to GitHub. Please sign in via Settings → Agents & Git.", fontSize = 11.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                            Text("Connect GitHub in Settings → Account & security.", fontSize = 11.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                         }
                     }
 

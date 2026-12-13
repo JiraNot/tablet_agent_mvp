@@ -2,7 +2,7 @@
 <html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>OmniDev Studio — Web Workspace</title>
   <link rel="stylesheet" href="/ui/styles.css">
 </head>
@@ -69,7 +69,8 @@
             <button type="button" class="tab-btn" data-view="docker" role="tab" aria-selected="false">Docker</button>
             <button type="button" class="chip-btn" id="btnSplitView" title="Side-by-side Chat + Preview" aria-pressed="false">◫ Split</button>
           </div>
-          <div class="tool-buttons">
+          <button type="button" class="chip-btn" id="btnWorkspaceTools" aria-controls="workspaceTools" aria-expanded="false">Tools</button>
+          <div class="tool-buttons" id="workspaceTools">
             <button type="button" class="chip-btn" id="btnApprovalsInbox">Approvals</button>
             <label id="repositoryPicker" hidden>Repository <select id="repositorySelect"></select></label>
             <button type="button" class="chip-btn" id="btnInstructions">AGENTS.md</button>
@@ -163,7 +164,7 @@
               <div class="pane-head">
                 <span id="filesPathLabel">.</span>
                 <div class="row-actions">
-                  <button type="button" class="chip-btn" id="btnNewFile" title="Create new file">+ New</button>
+                  <button type="button" class="chip-btn" id="btnFilesEditor" hidden>Editor →</button>
                   <button type="button" class="chip-btn" id="btnFilesUp">↑ Up</button>
                 </div>
               </div>
@@ -180,6 +181,7 @@
             <div class="pane-main">
               <div class="pane-head">
                 <div class="row-actions">
+                  <button type="button" class="chip-btn" id="btnFilesBack">← Files</button>
                   <span id="editingFileLabel">Select a file to inspect or edit</span>
                   <span class="badge-pill" id="fileEditorMeta" hidden></span>
                 </div>
@@ -264,6 +266,7 @@
         <section class="view-panel" id="view-preview" aria-label="Live Preview">
           <div class="pane-head">
             <span id="previewUrlLabel">Preview stopped</span>
+            <button type="button" class="chip-btn" id="btnRunProfiles">Run &amp; Preview</button>
             <div class="row-actions">
               <div class="viewport-group" role="group" aria-label="Preview viewport">
                 <button type="button" class="chip-btn active" data-viewport="full">Full</button>
@@ -305,6 +308,255 @@
             <div class="card">
               <h3>Compose Logs</h3>
               <pre class="mono-box" id="dockerLogsBox">Click Logs to inspect container output.</pre>
+            </div>
+          </div>
+        </section>
+
+        <section class="view-panel" id="view-settings" aria-labelledby="settingsTitle">
+          <header class="settings-header">
+            <button type="button" class="ghost-btn" id="btnExitSettings">← Workspace</button>
+            <h1 id="settingsTitle" tabindex="-1">Settings</h1>
+          </header>
+          <div class="settings-layout" id="settingsLayout">
+            <nav class="settings-nav" aria-label="Settings categories">
+              <button type="button" data-settings-tab="connection" aria-controls="settings-connection" aria-current="page"><span>Connection</span><small>Bridge and device setup</small>
+              </button>
+              <button type="button" data-settings-tab="account" aria-controls="settings-account"><span>Account & security</span><small>Sessions, GitHub and permissions</small>
+              </button>
+              <button type="button" data-settings-tab="agents" aria-controls="settings-agents"><span>AI & tools</span><small>Agent sign-in and models</small>
+              </button>
+              <button type="button" data-settings-tab="projects" aria-controls="settings-projects"><span>Projects</span><small>Instructions and repository checks</small>
+              </button>
+              <button type="button" data-settings-tab="server" aria-controls="settings-server"><span>Server & diagnostics</span><small>Updates, tools and connection checks</small>
+              </button>
+            </nav>
+            <div class="settings-detail" id="settingsDetail">
+              <button type="button" class="ghost-btn settings-back" id="btnSettingsCategories">← Categories</button>
+              <section class="settings-pane settings-stack" id="settings-connection" aria-labelledby="settings-connection-title" data-settings-pane="connection">
+                <h2 id="settings-connection-title" tabindex="-1">Connection</h2>
+                <div class="card settings-connection-card">
+                  <div>
+                    <h3>Bridge connection</h3>
+                    <p id="settingsBridgeUrl" class="muted">
+                    </p>
+                  </div>
+                  <span id="settingsBridgeStatus" class="settings-status" role="status">Checking…</span>
+                </div>
+                <div class="row-actions settings-actions">
+                  <button type="button" class="primary-btn" id="btnSettingsTestBridge">Test connection</button>
+                  <button type="button" class="ghost-btn" id="btnSettingsPairDevice">Account and devices</button>
+                </div>
+              </section>
+              <section class="settings-pane settings-stack" id="settings-account" aria-labelledby="settings-account-title" data-settings-pane="account" hidden>
+                <h2 id="settings-account-title" tabindex="-1">Account & security</h2>
+                <div class="card">
+                  <h3>Workspace account</h3>
+                  <button type="button" class="ghost-btn" id="btnSettingsAccount">Manage account and devices</button>
+                </div>
+                <details class="settings-disclosure">
+                  <summary>GitHub credentials</summary>
+                  <div class="settings-stack">
+                    <form class="card stack-form" data-settings-credentials="github">
+                      <div class="secrets-grid">
+                        <label>GitHub Token <span class="badge-pill" id="badgeGithubToken">Not set</span>
+                          <input type="password" id="secretGithubToken" placeholder="ghp_... / github_pat_..." autocomplete="off">
+                        </label>
+                        <label>Git Author Name
+                          <input type="text" id="secretGithubUser" placeholder="Your Name">
+                        </label>
+                        <label>Git Author Email
+                          <input type="email" id="secretGithubEmail" placeholder="you@example.com">
+                        </label>
+                      </div>
+                      <div class="row-actions">
+                        <button type="submit" class="primary-btn small">Save GitHub settings</button>
+                      </div>
+                    </form>
+                  </div>
+                </details>
+                <details class="settings-disclosure">
+                  <summary>Execution policy</summary>
+                  <div class="settings-stack">
+                    <div class="card">
+                      <h3>Sandbox &amp; Execution Policy</h3>
+                      <label class="toggle-row">
+                        <span>Codex PRoot Sandbox Bypass (use only inside isolated PRoot/container)</span>
+                        <input type="checkbox" id="chkCodexBypass">
+                      </label>
+                    </div>
+                  </div>
+                </details>
+              </section>
+              <section class="settings-pane settings-stack" id="settings-agents" aria-labelledby="settings-agents-title" data-settings-pane="agents" hidden>
+                <h2 id="settings-agents-title" tabindex="-1">AI & tools</h2>
+                <div class="card">
+                  <h3>Available CLI Agents</h3>
+                  <div class="diag-cards-grid" id="settingsAgentsCards">
+                    <p class="muted">Loading…</p>
+                  </div>
+                </div>
+                <div class="card">
+                  <div class="pane-head" style="padding:0;border:0;">
+                    <h3>CLI and GitHub sign-in status</h3>
+                    <button type="button" class="chip-btn" id="btnRefreshAuthStatus">↻ Refresh</button>
+                  </div>
+                  <div class="diag-cards-grid" id="settingsAuthCards">
+                    <p class="muted">Loading…</p>
+                  </div>
+                </div>
+                <details class="settings-disclosure">
+                  <summary>Local model and provider keys</summary>
+                  <div class="settings-stack">
+                    <div class="card">
+                      <h3>Offline SLM (llama.cpp)</h3>
+                      <div class="diag-cards-grid" id="settingsSlmCard">
+                        <p class="muted">Loading…</p>
+                      </div>
+                      <div class="row-actions" style="margin-top:6px;">
+                        <select id="slmModelSelect" aria-label="Local AI model" style="flex:1;">
+                        <option value="qwen2.5-coder-0.5b">Qwen 2.5 Coder 0.5B (390 MB · Ultra-Light)</option>
+                        <option value="qwen2.5-coder-1.5b" selected>Qwen 2.5 Coder 1.5B (1.1 GB · Recommended)</option>
+                        <option value="qwen2.5-coder-3b">Qwen 2.5 Coder 3B (1.9 GB · Deep Reasoning)</option>
+                        </select>
+                        <button type="button" class="primary-btn small" id="btnSlmDownload">⬇ Download Model</button>
+                      </div>
+                      <progress id="slmProgressBar" max="100" value="0" hidden style="width:100%;margin-top:6px;"></progress>
+                      <p class="muted" id="slmDownloadStatus">
+                      </p>
+                    </div>
+                    <form class="card stack-form" data-settings-credentials="providers">
+                      <div class="secrets-grid">
+                        <label>OpenAI API Key <span class="badge-pill" id="badgeOpenaiKey">Not set</span>
+                          <input type="password" id="secretOpenaiKey" placeholder="sk-... (leave blank to keep)" autocomplete="off">
+                        </label>
+                        <label>Anthropic API Key <span class="badge-pill" id="badgeAnthropicKey">Not set</span>
+                          <input type="password" id="secretAnthropicKey" placeholder="sk-ant-... (leave blank to keep)" autocomplete="off">
+                        </label>
+                        <label>Gemini API Key <span class="badge-pill" id="badgeGeminiKey">Not set</span>
+                          <input type="password" id="secretGeminiKey" placeholder="AIza... (leave blank to keep)" autocomplete="off">
+                        </label>
+                      </div>
+                      <div class="row-actions">
+                        <button type="submit" class="primary-btn small">Save provider keys</button>
+                      </div>
+                    </form>
+                  </div>
+                </details>
+              </section>
+              <section class="settings-pane settings-stack" id="settings-projects" aria-labelledby="settings-projects-title" data-settings-pane="projects" hidden>
+                <h2 id="settings-projects-title" tabindex="-1">Projects</h2>
+                <div class="card stack-form">
+                  <p class="muted" id="settingsProjectName">
+                  </p>
+                  <p class="muted">Edit <code>AGENTS.md</code> for the active project so AI agents follow your project conventions.</p>
+                  <textarea class="code-editor" id="settingsInstructionsEditor" rows="12" placeholder="# Project guidelines for AI agents..."></textarea>
+                  <div class="row-actions">
+                    <button type="button" class="primary-btn small" id="btnSettingsSaveInstructions">Save AGENTS.md</button>
+                  </div>
+                </div>
+                <div class="card">
+                  <div class="pane-head" style="padding:0;border:0;">
+                    <h3>Git Security &amp; Hygiene Audit</h3>
+                    <button type="button" class="primary-btn small" id="btnRunGitAudit">Run Audit</button>
+                  </div>
+                  <p class="muted" id="gitAuditStatus">Scans the active project for committed secrets, .env files, large blobs, and unsafe patterns.</p>
+                  <pre class="mono-box" id="gitAuditFindings">Select a project and click Run Audit.</pre>
+                </div>
+              </section>
+              <section class="settings-pane settings-stack" id="settings-server" aria-labelledby="settings-server-title" data-settings-pane="server" hidden>
+                <h2 id="settings-server-title" tabindex="-1">Server & diagnostics</h2>
+                <div class="card">
+                  <h3>Running Bridge Repo &amp; Systemd Service</h3>
+                  <p class="muted" id="opsRepoStatus">Loading…</p>
+                  <div class="row-actions">
+                    <button type="button" class="primary-btn small" id="btnOpsPull">Git Pull Server</button>
+                    <button type="button" class="danger-btn small" id="btnOpsRestart">Restart Bridge Service</button>
+                    <button type="button" class="chip-btn" id="btnOpsRefresh">Refresh</button>
+                  </div>
+                </div>
+                <details class="settings-disclosure">
+                  <summary>Build tools, ADB and CLI installation</summary>
+                  <div class="settings-stack">
+                    <div class="card">
+                      <h3>Android APK Build Toolchain (JDK 17 + Android SDK 35)</h3>
+                      <p class="muted" id="opsToolchainStatus">Loading…</p>
+                      <div class="row-actions">
+                        <button type="button" class="primary-btn small" id="btnOpsInstallToolchain">Install / Link JDK 17 + Android SDK</button>
+                      </div>
+                    </div>
+                    <div class="card">
+                      <div class="pane-head" style="padding:0;border:0;">
+                        <h3>Connected Android Devices (ADB)</h3>
+                        <button type="button" class="chip-btn" id="btnAdbRefresh">↻ Scan Devices</button>
+                      </div>
+                      <div class="diag-cards-grid" id="opsAdbCards">
+                        <p class="muted">Checking ADB…</p>
+                      </div>
+                      <div class="row-actions" style="margin-top:4px;">
+                        <input type="text" id="adbConnectInput" placeholder="Wireless ADB IP:Port (e.g. 192.168.1.106:5555)" style="flex:1;">
+                        <button type="button" class="chip-btn" id="btnAdbConnect">Connect Wi-Fi ADB</button>
+                      </div>
+                      <div id="opsApkList" class="stack-list" style="margin-top:4px;">
+                      </div>
+                    </div>
+                    <div class="card">
+                      <h3>AI CLIs &amp; Router API (No sudo · ~/.npm-global)</h3>
+                      <p class="muted" id="opsClisStatus">Checking installed CLIs…</p>
+                      <div class="row-actions">
+                        <button type="button" class="chip-btn" data-install-cli="codex">Codex CLI</button>
+                        <button type="button" class="chip-btn" data-install-cli="agy">Antigravity (agy)</button>
+                        <button type="button" class="chip-btn" data-install-cli="claude">Claude Code</button>
+                        <button type="button" class="chip-btn" data-install-cli="cline">Cline CLI</button>
+                        <button type="button" class="chip-btn" data-install-cli="router">Router API (ccr)</button>
+                        <button type="button" class="primary-btn small" data-install-cli="all">Install All</button>
+                      </div>
+                    </div>
+                    <pre class="mono-box" id="opsLogBox">Ready.</pre>
+                  </div>
+                </details>
+                <details class="settings-disclosure">
+                  <summary>Webhooks and Coolify</summary>
+                  <div class="settings-stack">
+                    <div class="card">
+                      <h3>Webhook Notifications (ntfy / Discord / Telegram)</h3>
+                      <p class="muted" id="webhookStatusText">Not configured</p>
+                      <div class="row-actions">
+                        <input id="webhookUrlInput" type="url" placeholder="https://ntfy.sh/my-omnidev-topic or Discord/Telegram webhook" style="flex:1;">
+                        <button type="button" class="primary-btn small" id="btnSaveWebhook">Save</button>
+                        <button type="button" class="chip-btn" id="btnTestWebhook">Test</button>
+                      </div>
+                    </div>
+                    <form class="card stack-form" data-settings-credentials="coolify">
+                      <div class="secrets-grid">
+                        <label>Coolify Base URL
+                          <input type="url" id="secretCoolifyUrl" placeholder="https://coolify.example.com">
+                        </label>
+                        <label>Coolify API Token <span class="badge-pill" id="badgeCoolifyToken">Not set</span>
+                          <input type="password" id="secretCoolifyToken" placeholder="Coolify Bearer Token" autocomplete="off">
+                        </label>
+                      </div>
+                      <div class="row-actions">
+                        <button type="submit" class="primary-btn small">Save Coolify settings</button>
+                      </div>
+                    </form>
+                  </div>
+                </details>
+                <details class="settings-disclosure">
+                  <summary>Workflow guide</summary>
+                  <div class="settings-stack">
+                    <div class="card">
+                      <h3>Quick Workflow Guide</h3>
+                      <ul class="guide-list">
+                        <li><strong>Plan vs Build:</strong> Use <em>Plan</em> to inspect code and generate a step-by-step plan before clicking <strong>Proceed &amp; Build</strong>.</li>
+                        <li><strong>Worktree Isolation:</strong> Toggle <em>Worktree</em> in the composer to isolate risky edits on a temporary branch.</li>
+                        <li><strong>Slash Commands:</strong> Type <code>/</code> in the chat box to inject saved Skills into your prompt.</li>
+                        <li><strong>Split View &amp; Viewports:</strong> Click <strong>◫ Split</strong> in the top bar to code and watch Live Preview side-by-side, and switch between Full / Tablet / Mobile viewports.</li>
+                        <li><strong>Server &amp; diagnostics:</strong> Pull updates, restart the systemd bridge, or install CLI tools (`codex`, `claude`, `agy`, `cline`) in <strong>Settings</strong>.</li>
+                      </ul>
+                    </div>
+                  </div>
+                </details>
+              </section>
             </div>
           </div>
         </section>
@@ -394,7 +646,7 @@
           <input type="search" id="githubRepoFilter" placeholder="Filter repositories…" aria-label="Filter GitHub repositories" style="flex:1;">
           <button type="button" class="primary-btn small" id="btnLoadGithubRepos">Load Repos</button>
         </div>
-        <p class="muted" id="githubReposStatus">Uses GITHUB_TOKEN saved in Settings → Agents &amp; Git.</p>
+        <p class="muted" id="githubReposStatus">Uses GITHUB_TOKEN saved in Settings → Account &amp; security.</p>
         <div id="githubReposList" class="stack-list"></div>
       </div>
     </div>
@@ -461,7 +713,7 @@
         <h1 id="dlgCoolifyTitle">Coolify Deployments</h1>
         <button type="button" class="icon-btn" data-close="dlgCoolify" aria-label="Close">✕</button>
       </div>
-      <p class="muted" id="coolifySavedHint">Leave blank to use Coolify URL &amp; Token saved in Settings → Agents &amp; Git.</p>
+      <p class="muted" id="coolifySavedHint">Leave blank to use Coolify URL &amp; Token saved in Settings → Server &amp; diagnostics.</p>
       <div class="stack-form">
         <input id="coolifyUrl" type="url" placeholder="Coolify Base URL (optional if saved in Settings)">
         <input id="coolifyToken" type="password" placeholder="Coolify API Bearer Token (optional if saved in Settings)">
@@ -498,146 +750,6 @@
   </dialog>
 
   <!-- SETTINGS DIALOG -->
-  <dialog id="dlgSettings" class="wide-dialog" aria-labelledby="dlgSettingsTitle">
-    <div class="modal-box">
-      <div class="modal-head">
-        <h1 id="dlgSettingsTitle">Settings &amp; Diagnostics</h1>
-        <button type="button" class="icon-btn" data-close="dlgSettings" aria-label="Close">✕</button>
-      </div>
-      <div class="modal-tabs" role="tablist" aria-label="Settings sections">
-        <button type="button" class="tab-btn active" data-settings-tab="runtime" role="tab" aria-selected="true">Runtime</button>
-        <button type="button" class="tab-btn" data-settings-tab="agents" role="tab" aria-selected="false">Agents &amp; Git</button>
-        <button type="button" class="tab-btn" data-settings-tab="instructions" role="tab" aria-selected="false">Instructions</button>
-        <button type="button" class="tab-btn" data-settings-tab="security" role="tab" aria-selected="false">Security</button>
-        <button type="button" class="tab-btn" data-settings-tab="guide" role="tab" aria-selected="false">Guide</button>
-      </div>
-
-      <!-- TAB 1: RUNTIME -->
-      <div class="settings-pane stack-list" id="settingsPaneRuntime">
-        <div class="card">
-          <h3>Webhook Notifications (ntfy / Discord / Telegram)</h3>
-          <p class="muted" id="webhookStatusText">Not configured</p>
-          <div class="row-actions">
-            <input id="webhookUrlInput" type="url" placeholder="https://ntfy.sh/my-omnidev-topic or Discord/Telegram webhook" style="flex:1;">
-            <button type="button" class="primary-btn small" id="btnSaveWebhook">Save</button>
-            <button type="button" class="chip-btn" id="btnTestWebhook">Test</button>
-          </div>
-        </div>
-        <div class="card">
-          <h3>Available CLI Agents</h3>
-          <div class="diag-cards-grid" id="settingsAgentsCards"><p class="muted">Loading…</p></div>
-        </div>
-        <div class="card">
-          <h3>Offline SLM (llama.cpp)</h3>
-          <div class="diag-cards-grid" id="settingsSlmCard"><p class="muted">Loading…</p></div>
-          <div class="row-actions" style="margin-top:6px;">
-            <select id="slmModelSelect" aria-label="Local AI model" style="flex:1;">
-              <option value="qwen2.5-coder-0.5b">Qwen 2.5 Coder 0.5B (390 MB · Ultra-Light)</option>
-              <option value="qwen2.5-coder-1.5b" selected>Qwen 2.5 Coder 1.5B (1.1 GB · Recommended)</option>
-              <option value="qwen2.5-coder-3b">Qwen 2.5 Coder 3B (1.9 GB · Deep Reasoning)</option>
-            </select>
-            <button type="button" class="primary-btn small" id="btnSlmDownload">⬇ Download Model</button>
-          </div>
-          <progress id="slmProgressBar" max="100" value="0" hidden style="width:100%;margin-top:6px;"></progress>
-          <p class="muted" id="slmDownloadStatus"></p>
-        </div>
-      </div>
-
-      <!-- TAB 2: AGENTS & GIT -->
-      <div class="settings-pane stack-list" id="settingsPaneAgents" hidden>
-        <div class="card">
-          <div class="pane-head" style="padding:0;border:0;">
-            <h3>CLI &amp; GitHub Auth Status</h3>
-            <button type="button" class="chip-btn" id="btnRefreshAuthStatus">↻ Refresh</button>
-          </div>
-          <div class="diag-cards-grid" id="settingsAuthCards"><p class="muted">Loading…</p></div>
-        </div>
-        <form id="secretsForm" class="card stack-form">
-          <h3>Server-Side API Keys &amp; Integrations</h3>
-          <p class="muted">Stored on the bridge server (0600 permissions) and masked on read. Leave a secret field blank to keep its existing value.</p>
-          <div class="secrets-section-label">AI Provider Keys</div>
-          <div class="secrets-grid">
-            <label>OpenAI API Key <span class="badge-pill" id="badgeOpenaiKey">Not set</span>
-              <input type="password" id="secretOpenaiKey" placeholder="sk-... (leave blank to keep)" autocomplete="off">
-            </label>
-            <label>Anthropic API Key <span class="badge-pill" id="badgeAnthropicKey">Not set</span>
-              <input type="password" id="secretAnthropicKey" placeholder="sk-ant-... (leave blank to keep)" autocomplete="off">
-            </label>
-            <label>Gemini API Key <span class="badge-pill" id="badgeGeminiKey">Not set</span>
-              <input type="password" id="secretGeminiKey" placeholder="AIza... (leave blank to keep)" autocomplete="off">
-            </label>
-          </div>
-          <div class="secrets-section-label">GitHub &amp; Git Identity</div>
-          <div class="secrets-grid">
-            <label>GitHub Token <span class="badge-pill" id="badgeGithubToken">Not set</span>
-              <input type="password" id="secretGithubToken" placeholder="ghp_... / github_pat_..." autocomplete="off">
-            </label>
-            <label>Git Author Name
-              <input type="text" id="secretGithubUser" placeholder="Your Name">
-            </label>
-            <label>Git Author Email
-              <input type="email" id="secretGithubEmail" placeholder="you@example.com">
-            </label>
-          </div>
-          <div class="secrets-section-label">Coolify Deployment</div>
-          <div class="secrets-grid">
-            <label>Coolify Base URL
-              <input type="url" id="secretCoolifyUrl" placeholder="https://coolify.example.com">
-            </label>
-            <label>Coolify API Token <span class="badge-pill" id="badgeCoolifyToken">Not set</span>
-              <input type="password" id="secretCoolifyToken" placeholder="Coolify Bearer Token" autocomplete="off">
-            </label>
-          </div>
-          <div class="row-actions" style="justify-content:flex-end;">
-            <button type="submit" class="primary-btn small" id="btnSaveSecrets">Save All Credentials</button>
-          </div>
-        </form>
-      </div>
-
-      <!-- TAB 3: INSTRUCTIONS -->
-      <div class="settings-pane stack-list" id="settingsPaneInstructions" hidden>
-        <p class="muted">Edit <code>AGENTS.md</code> for the active project so AI agents follow your project conventions.</p>
-        <textarea class="code-editor" id="settingsInstructionsEditor" rows="12" placeholder="# Project guidelines for AI agents..."></textarea>
-        <div class="row-actions">
-          <button type="button" class="primary-btn small" id="btnSettingsSaveInstructions">Save AGENTS.md</button>
-        </div>
-      </div>
-
-      <!-- TAB 4: SECURITY -->
-      <div class="settings-pane stack-list" id="settingsPaneSecurity" hidden>
-        <div class="card">
-          <h3>Sandbox &amp; Execution Policy</h3>
-          <label class="toggle-row">
-            <span>Codex PRoot Sandbox Bypass (use only inside isolated PRoot/container)</span>
-            <input type="checkbox" id="chkCodexBypass">
-          </label>
-        </div>
-        <div class="card">
-          <div class="pane-head" style="padding:0;border:0;">
-            <h3>Git Security &amp; Hygiene Audit</h3>
-            <button type="button" class="primary-btn small" id="btnRunGitAudit">Run Audit</button>
-          </div>
-          <p class="muted" id="gitAuditStatus">Scans the active project for committed secrets, .env files, large blobs, and unsafe patterns.</p>
-          <pre class="mono-box" id="gitAuditFindings">Select a project and click Run Audit.</pre>
-        </div>
-      </div>
-
-      <!-- TAB 5: GUIDE -->
-      <div class="settings-pane stack-list" id="settingsPaneGuide" hidden>
-        <div class="card">
-          <h3>Quick Workflow Guide</h3>
-          <ul class="guide-list">
-            <li><strong>Plan vs Build:</strong> Use <em>Plan</em> to inspect code and generate a step-by-step plan before clicking <strong>Proceed &amp; Build</strong>.</li>
-            <li><strong>Worktree Isolation:</strong> Toggle <em>Worktree</em> in the composer to isolate risky edits on a temporary branch.</li>
-            <li><strong>Slash Commands:</strong> Type <code>/</code> in the chat box to inject saved Skills into your prompt.</li>
-            <li><strong>Split View &amp; Viewports:</strong> Click <strong>◫ Split</strong> in the top bar to code and watch Live Preview side-by-side, and switch between Full / Tablet / Mobile viewports.</li>
-            <li><strong>Server Ops &amp; Self-Deploy:</strong> Pull updates, restart the systemd bridge, or install CLI tools (`codex`, `claude`, `agy`, `cline`) in <strong>⚡ Server Ops</strong>.</li>
-          </ul>
-        </div>
-      </div>
-    </div>
-  </dialog>
-
   <!-- INSTRUCTIONS DIALOG -->
   <dialog id="dlgInstructions" class="wide-dialog" aria-labelledby="dlgInstructionsTitle">
     <div class="modal-box">
@@ -665,56 +777,6 @@
   </dialog>
 
   <!-- SERVER OPS DIALOG -->
-  <dialog id="dlgServerOps" class="wide-dialog" aria-labelledby="dlgServerOpsTitle">
-    <div class="modal-box">
-      <div class="modal-head">
-        <h1 id="dlgServerOpsTitle">Server Ops &amp; Self-Deploy</h1>
-        <button type="button" class="icon-btn" data-close="dlgServerOps" aria-label="Close">✕</button>
-      </div>
-      <div class="card">
-        <h3>Running Bridge Repo &amp; Systemd Service</h3>
-        <p class="muted" id="opsRepoStatus">Loading…</p>
-        <div class="row-actions">
-          <button type="button" class="primary-btn small" id="btnOpsPull">Git Pull Server</button>
-          <button type="button" class="danger-btn small" id="btnOpsRestart">Restart Bridge Service</button>
-          <button type="button" class="chip-btn" id="btnOpsRefresh">Refresh</button>
-        </div>
-      </div>
-      <div class="card">
-        <h3>Android APK Build Toolchain (JDK 17 + Android SDK 35)</h3>
-        <p class="muted" id="opsToolchainStatus">Loading…</p>
-        <div class="row-actions">
-          <button type="button" class="primary-btn small" id="btnOpsInstallToolchain">Install / Link JDK 17 + Android SDK</button>
-        </div>
-      </div>
-      <div class="card">
-        <div class="pane-head" style="padding:0;border:0;">
-          <h3>Connected Android Devices (ADB)</h3>
-          <button type="button" class="chip-btn" id="btnAdbRefresh">↻ Scan Devices</button>
-        </div>
-        <div class="diag-cards-grid" id="opsAdbCards"><p class="muted">Checking ADB…</p></div>
-        <div class="row-actions" style="margin-top:4px;">
-          <input type="text" id="adbConnectInput" placeholder="Wireless ADB IP:Port (e.g. 192.168.1.106:5555)" style="flex:1;">
-          <button type="button" class="chip-btn" id="btnAdbConnect">Connect Wi-Fi ADB</button>
-        </div>
-        <div id="opsApkList" class="stack-list" style="margin-top:4px;"></div>
-      </div>
-      <div class="card">
-        <h3>AI CLIs &amp; Router API (No sudo · ~/.npm-global)</h3>
-        <p class="muted" id="opsClisStatus">Checking installed CLIs…</p>
-        <div class="row-actions">
-          <button type="button" class="chip-btn" data-install-cli="codex">Codex CLI</button>
-          <button type="button" class="chip-btn" data-install-cli="agy">Antigravity (agy)</button>
-          <button type="button" class="chip-btn" data-install-cli="claude">Claude Code</button>
-          <button type="button" class="chip-btn" data-install-cli="cline">Cline CLI</button>
-          <button type="button" class="chip-btn" data-install-cli="router">Router API (ccr)</button>
-          <button type="button" class="primary-btn small" data-install-cli="all">Install All</button>
-        </div>
-      </div>
-      <pre class="mono-box" id="opsLogBox">Ready.</pre>
-    </div>
-  </dialog>
-
   <!-- IMAGE LIGHTBOX DIALOG -->
   <dialog id="dlgImage" class="wide-dialog" aria-labelledby="dlgImageTitle">
     <div class="modal-box">
@@ -759,6 +821,38 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
+  <dialog id="dlgRunProfiles" aria-labelledby="runProfilesTitle">
+    <div class="modal-box run-preview-panel">
+      <div class="pane-head"><h1 id="runProfilesTitle">Run &amp; Preview</h1><button class="chip-btn" data-close="dlgRunProfiles">Close</button></div>
+      <div class="row-actions">
+        <select id="runProfileSelect" aria-label="Saved profile"></select>
+        <input id="runProfileName" aria-label="Profile name" placeholder="Profile name" maxlength="60">
+        <button id="btnSaveRunProfile" class="chip-btn">Save profile</button>
+        <button id="btnStartRunProfile" class="primary-btn">Run profile</button>
+      </div>
+      <p id="runProfileStatus" class="muted" role="status"></p>
+      <div id="runServices" class="settings-stack"></div>
+    </div>
+  </dialog>
+  <dialog id="dlgSharedPreview" aria-labelledby="sharedPreviewTitle">
+    <div class="modal-box shared-preview-panel">
+      <div class="pane-head"><h1 id="sharedPreviewTitle">Shared Preview</h1><button class="chip-btn" data-close="dlgSharedPreview">Back to chat</button></div>
+      <p id="sharedPreviewStatus" class="muted" role="status"></p>
+      <img id="sharedPreviewFrame" alt="Live tab on the Bridge" hidden>
+      <form id="sharedPreviewText" class="row-actions">
+        <input id="sharedPreviewTextInput" aria-label="Text to enter in the selected field" maxlength="512" placeholder="Text for selected field">
+        <button class="chip-btn" type="submit">Type</button>
+      </form>
+      <div class="row-actions">
+        <button class="chip-btn" data-shared-key="Tab">Tab</button>
+        <button class="chip-btn" data-shared-key="Enter">Enter</button>
+        <button class="chip-btn" data-shared-key="Backspace">Backspace</button>
+        <button class="chip-btn" data-shared-scroll="-340">Scroll up</button>
+        <button class="chip-btn" data-shared-scroll="340">Scroll down</button>
+        <button class="primary-btn" id="btnReturnSharedPreview">Return control to AI</button>
+      </div>
+    </div>
+  </dialog>
   <script type="module" src="/ui/app.js"></script>
 </body>
 </html>

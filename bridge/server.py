@@ -567,6 +567,23 @@ class Handler(BaseHTTPRequestHandler):
                 obj=self._body()
                 decision=str(obj.get('decision','deny'))
                 return self.reply(200,self.core.resolve_approval(tid,aid,decision))
+            if len(seg)==5 and seg[3]=='preview-handoff' and method=='POST':
+                payload = self._body(max_bytes=4096)
+                if not isinstance(payload, dict):
+                    raise BridgeError('Expected a Preview handoff object')
+                seq = payload.get('request_seq')
+                if self.account_auth:
+                    session = self._account_session()
+                    owner = (session['issuer'], session['subject'])
+                else:
+                    owner = 'device'
+                handoff = self.core.preview_handoffs
+                if seg[4]=='take':
+                    return self.reply(200, handoff.open(tid, seq, owner))
+                if seg[4]=='input':
+                    return self.reply(200, handoff.interact(tid, seq, owner, payload.get('event')))
+                if seg[4] in ('return', 'dismiss'):
+                    return self.reply(202, handoff.finish(tid, seq, owner, seg[4]=='return'))
             if len(seg)==5 and seg[3:]==['browser','continue'] and method=='POST':
                 obj=self._body()
                 return self.reply(202,self.core.continue_browser_request(tid,obj.get('request_seq')))
@@ -704,6 +721,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200,self.core.terminal_resize(name,int(obj.get('cols',80)),int(obj.get('rows',24))))
                 if seg[4]=='stop' and method=='POST':
                     return self.reply(200,self.core.terminal_stop(name))
+            if len(seg)==4 and seg[3]=='run-preview':
+                if method=='GET':
+                    return self.reply(200, self.core.run_preview.status(name))
+                if method=='PUT':
+                    return self.reply(200, self.core.run_preview.save(name, self._body().get('profiles')))
+                if method=='POST':
+                    return self.reply(202, self.core.run_preview.start(name, self._body().get('profile')))
             if len(seg)>=4 and seg[3]=='preview':
                 if len(seg)==4 and method=='GET':return self.reply(200,self.core.preview(name))
                 if len(seg)==5 and seg[4]=='access' and method=='GET':

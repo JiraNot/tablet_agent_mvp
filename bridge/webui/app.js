@@ -195,18 +195,21 @@ $('accountSignOut').addEventListener('click', () => safeRun(async () => {
 function closeSidebarMobile() {
   $('appShell').classList.remove('sidebar-open-mobile');
   $('sidebarBackdrop').hidden = true;
+  $('btnToggleSidebar').setAttribute('aria-expanded', String(window.innerWidth > 860 && !$('appShell').classList.contains('sidebar-collapsed')));
 }
 
 $('btnToggleSidebar').addEventListener('click', () => {
   if (window.innerWidth <= 860) {
     const open = $('appShell').classList.toggle('sidebar-open-mobile');
     $('sidebarBackdrop').hidden = !open;
+    $('btnToggleSidebar').setAttribute('aria-expanded', String(open));
   } else {
     const collapsed = $('appShell').classList.toggle('sidebar-collapsed');
     $('btnToggleSidebar').setAttribute('aria-expanded', String(!collapsed));
   }
 });
 $('sidebarBackdrop').addEventListener('click', closeSidebarMobile);
+window.matchMedia?.('(max-width: 860px)').addEventListener('change', closeSidebarMobile);
 
 $('btnTheme').addEventListener('click', () => {
   state.theme = state.theme === 'dark' ? 'light' : 'dark';
@@ -236,13 +239,24 @@ document.querySelectorAll('.tab-btn[data-view]').forEach((btn) => {
   btn.addEventListener('click', () => switchView(btn.dataset.view));
 });
 
+const workspaceToolsButton = $('btnWorkspaceTools');
+workspaceToolsButton.addEventListener('click', () => {
+  const open = workspaceToolsButton.getAttribute('aria-expanded') === 'true';
+  workspaceToolsButton.setAttribute('aria-expanded', String(!open));
+});
+$('workspaceTools').addEventListener('click', event => {
+  if (event.target.closest('button')) workspaceToolsButton.setAttribute('aria-expanded', 'false');
+});
+
 async function switchView(view) {
+  workspaceToolsButton.setAttribute('aria-expanded', 'false');
   if (state.view === 'files' && view !== 'files' && isEnvFile(state.editingFile) && !$('fileEditor').readOnly) {
     setEnvironmentVisibility(false);
   }
   state.view = view;
+  $('appShell').classList.toggle('settings-open', view === 'settings');
   const main = $('mainContent');
-  if (main.classList.contains('split-mode') && view !== 'chat' && view !== 'preview') {
+  if (main.classList.contains('split-mode') && view !== 'chat' && view !== 'preview' && view !== 'settings') {
     main.classList.remove('split-mode');
     const splitBtn = $('btnSplitView');
     if (splitBtn) { splitBtn.classList.remove('active'); splitBtn.setAttribute('aria-pressed', 'false'); }
@@ -645,7 +659,7 @@ async function loadSelectedTask(reset = false) {
   if (active) {
     startTaskStream(id);
   } else if (task.queued_count && ['PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION'].includes(st)
-      && !['user.question', 'browser.request'].includes(latestChatInteraction()?.kind)) {
+      && !['user.question', 'browser.request', 'preview.handoff'].includes(latestChatInteraction()?.kind)) {
     state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1500);
   }
 }
@@ -988,7 +1002,7 @@ function renderMarkdownInto(container, markdown) {
         tbl.className = 'md-table';
         const thead = document.createElement('thead');
         const hr = document.createElement('tr');
-        for (const h of tableLines[0].split('|').map((x) => x.trim()).filter(Boolean)) {
+        for (const h of tableLines[0].slice(1, -1).split('|').map((x) => x.trim())) {
           const th = document.createElement('th');
           appendInlineMarkdown(th, h);
           hr.appendChild(th);
@@ -997,7 +1011,7 @@ function renderMarkdownInto(container, markdown) {
         const tbody = document.createElement('tbody');
         for (let r = 2; r < tableLines.length; r++) {
           const tr = document.createElement('tr');
-          for (const c of tableLines[r].split('|').map((x) => x.trim()).filter(Boolean)) {
+          for (const c of tableLines[r].slice(1, -1).split('|').map((x) => x.trim())) {
             const td = document.createElement('td');
             appendInlineMarkdown(td, c);
             tr.appendChild(td);
@@ -1043,7 +1057,7 @@ function renderMarkdownInto(container, markdown) {
 
 function latestChatInteraction() {
   return state.events.findLast(({kind}) =>
-    ['browser.request', 'user.question', 'user', 'question.cancelled'].includes(kind));
+    ['browser.request', 'user.question', 'user', 'question.cancelled', 'preview.handoff', 'preview.dismissed'].includes(kind));
 }
 
 function waitingForQuestion() {
@@ -1394,7 +1408,7 @@ function renderChat() {
         card.appendChild(open);
       }
       feed.appendChild(card);
-    } else if (kind === 'browser.request') {
+    } else if (kind === 'browser.request' || kind === 'preview.handoff' || kind === 'preview.dismissed') {
       flushTrace();
     } else if (kind === 'user.question' || kind === 'question.cancelled') {
       flushTrace();
@@ -1421,6 +1435,8 @@ function renderChat() {
   flushTrace();
   const browserRequest = renderBrowserRequest(stName);
   if (browserRequest) feed.appendChild(browserRequest);
+  const sharedPreview = sharedPreviewCard();
+  if (sharedPreview) feed.appendChild(sharedPreview);
   const question = renderQuestion(stName);
   if (question) feed.appendChild(question);
   if (!isActive && state.selectedProject && ['COMPLETED', 'NEEDS_VERIFICATION', 'FAILED'].includes(stName)) {
@@ -1916,7 +1932,19 @@ $('newProjectForm').addEventListener('submit', async (e) => {
 });
 
 // Files View
+const fileView = $('view-files');
+$('btnFilesEditor').addEventListener('click', () => {
+  fileView.classList.add('file-editor-open');
+  $('btnFilesBack').focus();
+});
+$('btnFilesBack').addEventListener('click', () => {
+  fileView.classList.remove('file-editor-open');
+  $('fileSearchInput').focus();
+});
+
 function clearFileEditor() {
+  fileView.classList.remove('file-editor-open');
+  $('btnFilesEditor').hidden = true;
   state.fileReadRequest += 1;
   state.editingFile = '';
   state.envDraft = '';
@@ -2025,20 +2053,6 @@ $('btnFilesUp').addEventListener('click', () => safeRun(() => {
   return loadFiles(state.fileDir.split('/').slice(0, -1).join('/') || '.');
 }));
 
-$('btnNewFile').addEventListener('click', () => safeRun(async () => {
-  if (!state.selectedProject) return showToast('Select a project first');
-  const rel = prompt('New file path (relative to project root, e.g. src/helper.js):');
-  if (!rel || !rel.trim()) return;
-  const clean = rel.trim().replace(/^\/+/, '');
-  await api('PUT', `/v1/projects/${encodeURIComponent(state.selectedProject)}/file?path=${encodeURIComponent(clean)}`, {
-    content: '',
-    create_dirs: true,
-  });
-  await loadFiles(state.fileDir);
-  await openFile(clean);
-  showToast(`Created ${clean}`);
-}));
-
 let fileSearchTimer = null;
 $('fileSearchInput').addEventListener('input', () => {
   clearTimeout(fileSearchTimer);
@@ -2124,6 +2138,8 @@ async function openFile(rel) {
   const res = await api('GET', `/v1/projects/${encodeURIComponent(project)}/file?path=${encodeURIComponent(rel)}`);
   if (project !== state.selectedProject || request !== state.fileReadRequest) return;
   state.editingFile = rel;
+  fileView.classList.add('file-editor-open');
+  $('btnFilesEditor').hidden = false;
   $('editingFileLabel').textContent = rel;
   if (hidden) state.envDraft = res.content || '';
   $('fileEditor').value = hidden ? '' : res.content || '';
@@ -2439,10 +2455,10 @@ async function loadPreview(forceReload = false) {
 }
 
 async function maybeAutoOpenPreview(reloadIfOpen = false) {
-  if (!state.selectedProject) return;
+  if (!state.selectedProject || state.view === 'settings') return;
   const root = repositoryToolRoot();
   const p = await api('GET', `${root}/preview`).catch(() => null);
-  if (root !== repositoryToolRoot()) return;
+  if (root !== repositoryToolRoot() || state.view === 'settings') return;
   const running = Boolean(p?.status === 'running' && p?.url);
   if (!running) return;
   const main = $('mainContent');
@@ -2813,30 +2829,114 @@ $('btnCoolifySync').addEventListener('click', async () => {
   } catch (err) { $('coolifyOutput').textContent = err.message; }
 });
 
-// Settings Dialog (5-tab APK parity)
-function switchSettingsTab(tab) {
-  document.querySelectorAll('[data-settings-tab]').forEach((b) => {
-    const active = b.dataset.settingsTab === tab;
-    b.classList.toggle('active', active);
-    b.setAttribute('aria-selected', String(active));
-  });
-  const map = {
-    runtime: 'settingsPaneRuntime',
-    agents: 'settingsPaneAgents',
-    instructions: 'settingsPaneInstructions',
-    security: 'settingsPaneSecurity',
-    guide: 'settingsPaneGuide',
-  };
-  for (const [k, id] of Object.entries(map)) {
-    const el = $(id);
-    if (el) el.hidden = k !== tab;
+let settingsSection = 'connection';
+let settingsReturnView = 'chat';
+let settingsTrigger = null;
+let settingsRequest = 0;
+
+function switchSettingsTab(section, focus = false) {
+  settingsSection = section;
+  for (const button of document.querySelectorAll('[data-settings-tab]')) {
+    if (button.dataset.settingsTab === section) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  for (const pane of document.querySelectorAll('[data-settings-pane]')) {
+    pane.hidden = pane.dataset.settingsPane !== section;
+  }
+  if (focus) {
+    $('settingsLayout').classList.remove('settings-categories');
+    $(`settings-${section}-title`).focus();
+    $('settingsDetail').scrollTop = 0;
+  }
+  return loadSettingsSection(section);
+}
+
+async function testSettingsBridge() {
+  const status = $('settingsBridgeStatus');
+  status.textContent = 'Checking…';
+  status.dataset.status = '';
+  $('settingsBridgeUrl').textContent = window.location.origin;
+  try {
+    const response = await fetch('/health', { cache: 'no-store' });
+    if (!response.ok || !(await response.json()).ok) throw new Error();
+    status.textContent = 'Connected';
+    status.dataset.status = 'online';
+  } catch {
+    status.textContent = 'Bridge unavailable';
+    status.dataset.status = 'offline';
   }
 }
-document.querySelectorAll('[data-settings-tab]').forEach((b) => {
-  b.addEventListener('click', () => switchSettingsTab(b.dataset.settingsTab));
-});
 
-function applySecretsSummary(sec) {
+async function loadSettingsSection(section) {
+  const request = ++settingsRequest;
+  const current = () => request === settingsRequest && state.view === 'settings';
+  if (section === 'connection') return testSettingsBridge();
+  if (section === 'projects') {
+    const project = state.selectedProject;
+    const editor = $('settingsInstructionsEditor');
+    const save = $('btnSettingsSaveInstructions');
+    save.disabled = true;
+    editor.disabled = true;
+    $('settingsProjectName').textContent = project || 'No project selected';
+    if (!project) { editor.value = ''; return; }
+    const instructions = await api('GET', `/v1/projects/${encodeURIComponent(project)}/instructions`);
+    if (!current() || project !== state.selectedProject) return;
+    editor.value = instructions.content || '';
+    editor.dataset.project = project;
+    editor.disabled = false;
+    save.disabled = false;
+    return;
+  }
+  const optional = (path) => api('GET', path).catch(() => null);
+  if (section === 'agents') {
+    const [agents, slm, auth, secrets] = await Promise.all(
+      ['/v1/agents', '/v1/slm/status', '/v1/server/auth-status', '/v1/settings/secrets'].map(optional));
+    if (!current()) return;
+    renderSettingsDiagnostics(agents?.agents || [], slm, auth);
+    if (secrets) applySecretsSummary(secrets, 'providers');
+    return;
+  }
+  const [settings, secrets] = await Promise.all(
+    ['/v1/settings', '/v1/settings/secrets'].map(optional));
+  if (!current()) return;
+  if (secrets) applySecretsSummary(secrets, section === 'account' ? 'github' : 'coolify');
+  if (section === 'account') {
+    if (settings) $('chkCodexBypass').checked = Boolean(settings.codex_proot_sandbox_bypass);
+    return;
+  }
+  $('webhookStatusText').textContent = settings?.notify_webhook_configured ? 'Configured' : 'Not configured';
+  return loadServerOps();
+}
+
+async function openSettings(section = 'connection', trigger = null) {
+  if (state.view !== 'settings') {
+    settingsReturnView = state.view;
+    settingsTrigger = trigger;
+  }
+  closeSidebarMobile();
+  await switchView('settings');
+  $('settingsLayout').classList.toggle('settings-categories', section === 'connection');
+  $('settingsTitle').focus();
+  await switchSettingsTab(section, section !== 'connection');
+}
+for (const button of document.querySelectorAll('[data-settings-tab]')) {
+  button.addEventListener('click', () => safeRun(() => switchSettingsTab(button.dataset.settingsTab, true)));
+}
+$('btnSettingsCategories').addEventListener('click', () => {
+  $('settingsLayout').classList.add('settings-categories');
+  document.querySelector('[data-settings-tab][aria-current="page"]')?.focus();
+});
+$('btnExitSettings').addEventListener('click', () => safeRun(async () => {
+  settingsRequest++;
+  for (const field of document.querySelectorAll('[data-settings-credentials] input[type="password"]')) field.value = '';
+  await switchView(settingsReturnView);
+  settingsTrigger?.focus();
+}));
+$('btnSettingsTestBridge').addEventListener('click', testSettingsBridge);
+$('btnSettingsPairDevice').addEventListener('click', () => $('btnToken').click());
+$('btnSettingsAccount').addEventListener('click', () => $('btnToken').click());
+
+function applySecretsSummary(sec, group) {
   const s = sec?.keys || {};
   const setBadge = (id, info) => {
     const el = $(id);
@@ -2850,9 +2950,11 @@ function applySecretsSummary(sec) {
   setBadge('badgeGeminiKey', s.GEMINI_API_KEY);
   setBadge('badgeGithubToken', s.GITHUB_TOKEN);
   setBadge('badgeCoolifyToken', s.COOLIFY_TOKEN);
-  $('secretGithubUser').value = sec?.github_user || '';
-  $('secretGithubEmail').value = sec?.github_email || '';
-  $('secretCoolifyUrl').value = sec?.coolify_url || '';
+  if (group === 'github') {
+    $('secretGithubUser').value = sec?.github_user || '';
+    $('secretGithubEmail').value = sec?.github_email || '';
+  }
+  if (group === 'coolify') $('secretCoolifyUrl').value = sec?.coolify_url || '';
 }
 
 function makeDiagCard(title, badgeText, isOk, subtitle) {
@@ -2927,7 +3029,7 @@ function updateSlmProgressUi(prog) {
     txt.textContent = `Downloading ${prog.model}: ${pct}% (${prog.downloaded_mb || 0} / ${prog.total_mb || '?'} MB)`;
     clearTimeout(slmPollTimer);
     slmPollTimer = setTimeout(() => {
-      if ($('dlgSettings').open) {
+      if (state.view === 'settings' && settingsSection === 'agents') {
         api('GET', '/v1/slm/status').then((s) => renderSettingsDiagnostics(null, s, null)).catch(() => {});
       }
     }, 1500);
@@ -2962,62 +3064,38 @@ async function refreshAuthStatus() {
   renderSettingsDiagnostics(null, null, res);
 }
 
-$('btnSettings').addEventListener('click', () => safeRun(async () => {
-  switchSettingsTab('runtime');
-  const [st, ag, slm, sec, auth] = await Promise.all([
-    api('GET', '/v1/settings'),
-    api('GET', '/v1/agents'),
-    api('GET', '/v1/slm/status'),
-    api('GET', '/v1/settings/secrets').catch(() => null),
-    api('GET', '/v1/server/auth-status').catch(() => null),
-  ]);
-  $('chkCodexBypass').checked = Boolean(st.codex_proot_sandbox_bypass);
-  $('webhookStatusText').textContent = st.notify_webhook_configured
-    ? `Configured (${st.notify_webhook_hint || 'active'})`
-    : 'Not configured';
-  renderSettingsDiagnostics(ag.agents || [], slm, auth);
-  if (sec) applySecretsSummary(sec);
-  if (state.selectedProject) {
-    const instr = await api('GET', `/v1/projects/${encodeURIComponent(state.selectedProject)}/instructions`).catch(() => null);
-    $('settingsInstructionsEditor').value = instr?.content || '';
-  } else {
-    $('settingsInstructionsEditor').value = '';
-  }
-  $('dlgSettings').showModal();
-}));
-
+$('btnSettings').addEventListener('click', (event) => safeRun(() => openSettings('connection', event.currentTarget)));
 $('btnRefreshAuthStatus').addEventListener('click', () => safeRun(refreshAuthStatus));
 
-$('secretsForm').addEventListener('submit', (e) => {
-  e.preventDefault();
-  safeRun(async () => {
-    const payload = {
-      GITHUB_USER: $('secretGithubUser').value.trim(),
-      GITHUB_EMAIL: $('secretGithubEmail').value.trim(),
-      COOLIFY_URL: $('secretCoolifyUrl').value.trim(),
-    };
-    const secretMap = [
-      ['OPENAI_API_KEY', 'secretOpenaiKey'],
-      ['ANTHROPIC_API_KEY', 'secretAnthropicKey'],
-      ['GEMINI_API_KEY', 'secretGeminiKey'],
-      ['GITHUB_TOKEN', 'secretGithubToken'],
-      ['COOLIFY_TOKEN', 'secretCoolifyToken'],
-    ];
-    for (const [key, id] of secretMap) {
-      const val = $(id).value.trim();
-      if (val) payload[key] = val;
-    }
-    const res = await api('PUT', '/v1/settings/secrets', payload);
-    for (const [, id] of secretMap) $(id).value = '';
-    applySecretsSummary(res);
-    showToast('Server credentials saved');
+const settingsCredentialFields = {
+  github: { GITHUB_TOKEN: 'secretGithubToken', GITHUB_USER: 'secretGithubUser', GITHUB_EMAIL: 'secretGithubEmail' },
+  providers: { OPENAI_API_KEY: 'secretOpenaiKey', ANTHROPIC_API_KEY: 'secretAnthropicKey', GEMINI_API_KEY: 'secretGeminiKey' },
+  coolify: { COOLIFY_URL: 'secretCoolifyUrl', COOLIFY_TOKEN: 'secretCoolifyToken' },
+};
+for (const form of document.querySelectorAll('[data-settings-credentials]')) {
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    return safeRun(async () => {
+      const fields = Object.entries(settingsCredentialFields[form.dataset.settingsCredentials]);
+      const payload = {};
+      for (const [key, id] of fields) {
+        const field = $(id);
+        if (field.type !== 'password' || field.value.trim()) payload[key] = field.value.trim();
+      }
+      if (!Object.keys(payload).length) return;
+      const summary = await api('PUT', '/v1/settings/secrets', payload);
+      for (const [, id] of fields) if ($(id).type === 'password') $(id).value = '';
+      applySecretsSummary(summary, form.dataset.settingsCredentials);
+      showToast('Settings saved');
+    });
   });
-});
+}
 
 $('btnSettingsSaveInstructions').addEventListener('click', () => safeRun(async () => {
-  if (!state.selectedProject) return showToast('Select a project first');
+  const editor = $('settingsInstructionsEditor');
+  if (editor.disabled || !state.selectedProject || editor.dataset.project !== state.selectedProject) return;
   await api('PUT', `/v1/projects/${encodeURIComponent(state.selectedProject)}/instructions`, {
-    content: $('settingsInstructionsEditor').value,
+    content: editor.value,
   });
   showToast('AGENTS.md saved');
 }));
@@ -3114,14 +3192,11 @@ async function loadServerOps() {
   if (logs && logs.length) {
     $('opsLogBox').textContent = logs.join('\n');
   }
-  if ((job.running || cjob.running) && $('dlgServerOps').open) {
+  if ((job.running || cjob.running) && state.view === 'settings' && settingsSection === 'server') {
     opsTimer = setTimeout(() => safeRun(loadServerOps), 2000);
   }
 }
-$('btnServerOps').addEventListener('click', () => safeRun(async () => {
-  await loadServerOps();
-  $('dlgServerOps').showModal();
-}));
+$('btnServerOps').addEventListener('click', (event) => safeRun(() => openSettings('server', event.currentTarget)));
 $('btnOpsRefresh').addEventListener('click', () => safeRun(loadServerOps));
 
 function renderAdbDevices(res) {
@@ -3289,3 +3364,227 @@ async function syncWorkspaceLists() {
 }
 setInterval(syncWorkspaceLists, 8000);
 window.addEventListener('focus', syncWorkspaceLists);
+
+// Project run profiles and per-repository tools.
+const runProfilesDialog = $('dlgRunProfiles');
+let runProfilesProject = '';
+let runProfilesData;
+let runProfilesPoll;
+const runProfilesPath = () => `/v1/projects/${encodeURIComponent(runProfilesProject)}/run-preview`;
+
+function renderRunServices() {
+  const profile = runProfilesData.profiles[Number($('runProfileSelect').value) - 1];
+  $('runProfileName').value = profile?.name || '';
+  $('runServices').textContent = '';
+  for (const repo of Object.keys(runProfilesData.repositories)) {
+    const service = profile?.services.find(item => item.repository === repo);
+    const row = document.createElement('section');
+    row.className = 'card run-service';
+    row.dataset.repository = repo;
+    const title = document.createElement('h3');
+    title.textContent = repo || runProfilesProject;
+    const status = document.createElement('span');
+    status.className = 'muted run-service-status';
+    const controls = document.createElement('div');
+    controls.className = 'row-actions';
+    for (const action of ['Run', 'Stop', 'Logs', 'Preview']) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'chip-btn';
+      button.textContent = action;
+      button.addEventListener('click', () => safeRun(async () => {
+        const project = runProfilesProject;
+        const root = `/v1/projects/${encodeURIComponent(project)}` + (repo ? `/repos/${encodeURIComponent(repo)}` : '');
+        if (action === 'Preview') {
+          if (state.selectedProject !== project) return;
+          if (repo !== state.selectedRepository) {
+            state.selectedRepository = repo;
+            $('repositorySelect').value = repo;
+            resetRepositoryTools();
+          }
+          runProfilesDialog.close();
+          await switchView('preview');
+        } else if (action === 'Logs') {
+          const data = await api('GET', root + '/preview');
+          row.querySelector('pre').textContent = (data.logs || []).join('\n') || 'No output yet.';
+          row.querySelector('pre').hidden = false;
+        } else {
+          await api('POST', root + '/preview/' + (action === 'Run' ? 'start' : 'stop'), {});
+          await refreshRunProfiles();
+        }
+      }));
+      controls.appendChild(button);
+    }
+    const include = document.createElement('label');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'run-include';
+    checkbox.checked = Boolean(service);
+    include.append(checkbox, document.createTextNode(' Include in profile'));
+    const health = document.createElement('input');
+    health.className = 'run-health';
+    health.setAttribute('aria-label', 'Health check path');
+    health.value = service?.health_path || '/';
+    const after = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = 'Wait for';
+    after.appendChild(legend);
+    for (const dependency of Object.keys(runProfilesData.repositories).filter(name => name !== repo)) {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.className = 'run-after';
+      input.value = dependency;
+      input.checked = service?.after.includes(dependency) || false;
+      label.append(input, document.createTextNode(' ' + dependency));
+      after.appendChild(label);
+    }
+    const logs = document.createElement('pre');
+    logs.className = 'mono-box';
+    logs.hidden = true;
+    row.append(title, status, controls, include, health);
+    if (after.children.length > 1) row.appendChild(after);
+    row.appendChild(logs);
+    $('runServices').appendChild(row);
+  }
+}
+
+async function refreshRunProfiles(render = false) {
+  const project = runProfilesProject;
+  const result = await api('GET', runProfilesPath());
+  if (project !== runProfilesProject) return;
+  runProfilesData = result;
+  if (render) {
+    $('runProfileSelect').replaceChildren(new Option('New profile', '0'));
+    result.profiles.forEach((profile, index) => $('runProfileSelect').add(new Option(profile.name, String(index + 1))));
+    renderRunServices();
+  }
+  $('runProfileStatus').textContent = result.run ? result.run.profile + ' · ' + result.run.status : '';
+  for (const row of $('runServices').children) {
+    const repo = row.dataset.repository;
+    const service = result.repositories[repo];
+    const runStatus = result.run?.services[repo];
+    row.querySelector('.run-service-status').textContent =
+      runStatus ? `${service.status} · ${runStatus}` : service.status;
+  }
+}
+$('btnRunProfiles').addEventListener('click', () => safeRun(async () => {
+  if (!state.selectedProject) throw new Error('Select a project first');
+  runProfilesProject = state.selectedProject;
+  await refreshRunProfiles(true);
+  runProfilesDialog.showModal();
+  runProfilesPoll = setInterval(() => refreshRunProfiles().catch(() => {}), 1800);
+}));
+runProfilesDialog.addEventListener('close', () => clearInterval(runProfilesPoll));
+$('runProfileSelect').addEventListener('change', () => safeRun(async () => {
+  renderRunServices();
+  await refreshRunProfiles();
+}));
+$('btnSaveRunProfile').addEventListener('click', () => safeRun(async () => {
+  const name = $('runProfileName').value.trim();
+  const services = [...$('runServices').children].filter(row => row.querySelector('.run-include').checked).map(row => ({
+    repository: row.dataset.repository,
+    health_path: row.querySelector('.run-health').value.trim(),
+    after: [...row.querySelectorAll('.run-after:checked')].map(field => field.value),
+  }));
+  const selected = Number($('runProfileSelect').value) - 1;
+  const profiles = runProfilesData.profiles.slice();
+  if (selected < 0) profiles.push({ name, services });
+  else profiles[selected] = { name, services };
+  await api('PUT', runProfilesPath(), { profiles });
+  await refreshRunProfiles(true);
+  $('runProfileSelect').value = String(selected < 0 ? profiles.length : selected + 1);
+  renderRunServices();
+  await refreshRunProfiles();
+}));
+$('btnStartRunProfile').addEventListener('click', () => safeRun(async () => {
+  const profile = runProfilesData.profiles[Number($('runProfileSelect').value) - 1];
+  if (!profile) throw new Error('Save and select a profile before running');
+  await api('POST', runProfilesPath(), { profile: profile.name });
+  await refreshRunProfiles();
+}));
+
+// The browser lives on the Bridge. Closing this viewer does not release it.
+const sharedPreviewDialog = $('dlgSharedPreview');
+let sharedPreviewRequest;
+let sharedPreviewPoll;
+let sharedPreviewBusy = false;
+const previewHandoffPath = (request, action) => `/v1/tasks/${encodeURIComponent(request.task)}/preview-handoff/${action}`;
+function sharedPreviewCard() {
+  const event = latestChatInteraction();
+  if (event?.kind !== 'preview.handoff' || !state.selectedTask) return null;
+  const request = { task: state.selectedTask, request_seq: event.seq };
+  const card = document.createElement('div');
+  card.className = 'msg-assistant-card';
+  const title = document.createElement('strong');
+  title.textContent = 'Shared project Preview';
+  const controls = document.createElement('div');
+  controls.className = 'row-actions';
+  for (const action of ['take', 'dismiss']) {
+    const button = document.createElement('button');
+    button.className = 'chip-btn';
+    button.textContent = action === 'take' ? 'Take control' : 'Dismiss';
+    button.addEventListener('click', () => safeRun(async () => {
+      await api('POST', previewHandoffPath(request, action), { request_seq: request.request_seq });
+      if (action === 'dismiss') return loadSelectedTask(true);
+      sharedPreviewRequest = request;
+      $('sharedPreviewFrame').hidden = true;
+      $('sharedPreviewStatus').textContent = 'You control this tab. AI is waiting.';
+      sharedPreviewDialog.showModal();
+      await sharedPreviewInput({ kind: 'frame' });
+      sharedPreviewPoll = setInterval(() => sharedPreviewInput({ kind: 'frame' }), 1600);
+    }));
+    controls.appendChild(button);
+  }
+  card.append(title, controls);
+  return card;
+}
+
+async function sharedPreviewInput(event) {
+  const request = sharedPreviewRequest;
+  if (!request || sharedPreviewBusy) return false;
+  sharedPreviewBusy = true;
+  try {
+    const frame = await api('POST', previewHandoffPath(request, 'input'), { request_seq: request.request_seq, event });
+    if (request !== sharedPreviewRequest) return false;
+    $('sharedPreviewFrame').src = 'data:image/jpeg;base64,' + frame.image;
+    $('sharedPreviewFrame').hidden = false;
+    $('sharedPreviewStatus').textContent = 'You control this tab. AI is waiting.';
+    return true;
+  } catch (error) {
+    $('sharedPreviewStatus').textContent = error.message + ' AI is still waiting.';
+    return false;
+  } finally {
+    sharedPreviewBusy = false;
+  }
+}
+$('sharedPreviewFrame').addEventListener('click', event => {
+  const rect = event.currentTarget.getBoundingClientRect();
+  const width = Math.min(rect.width, rect.height * 1.5);
+  const height = width / 1.5;
+  const x = (event.clientX - rect.left - (rect.width - width) / 2) / width;
+  const y = (event.clientY - rect.top - (rect.height - height) / 2) / height;
+  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) sharedPreviewInput({ kind: 'tap', x, y });
+});
+$('sharedPreviewText').addEventListener('submit', async event => {
+  event.preventDefault();
+  const field = $('sharedPreviewTextInput');
+  if (await sharedPreviewInput({ kind: 'text', text: field.value })) field.value = '';
+});
+document.querySelectorAll('[data-shared-key]').forEach(button => button.addEventListener('click', () =>
+  sharedPreviewInput({ kind: 'key', key: button.dataset.sharedKey })));
+document.querySelectorAll('[data-shared-scroll]').forEach(button => button.addEventListener('click', () =>
+  sharedPreviewInput({ kind: 'scroll', x: 0.5, y: 0.5, dy: Number(button.dataset.sharedScroll) })));
+$('btnReturnSharedPreview').addEventListener('click', () => safeRun(async () => {
+  const request = sharedPreviewRequest;
+  if (!request) return;
+  await api('POST', previewHandoffPath(request, 'return'), { request_seq: request.request_seq });
+  sharedPreviewDialog.close();
+  await loadSelectedTask(true);
+}));
+sharedPreviewDialog.addEventListener('close', () => {
+  clearInterval(sharedPreviewPoll);
+  sharedPreviewRequest = null;
+  $('sharedPreviewTextInput').value = '';
+  $('sharedPreviewFrame').removeAttribute('src');
+});

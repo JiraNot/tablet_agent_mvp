@@ -12,8 +12,8 @@ android {
         applicationId = "com.tabletagent.local"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.1.15"
+        versionCode = 19
+        versionName = "0.1.18"
         manifestPlaceholders["accountHost"] = providers.gradleProperty("omnidevAccountHost").orElse("omnidev.invalid").get()
     }
     buildTypes {

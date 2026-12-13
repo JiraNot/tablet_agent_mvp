@@ -462,8 +462,8 @@ fun AionClaudeSidebar(
 
             var pendingDeleteProject by remember { mutableStateOf<String?>(null) }
 
-            Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                projects.take(10).forEach { proj ->
+            Column(Modifier.heightIn(max = 140.dp).verticalScroll(rememberScrollState())) {
+                projects.forEach { proj ->
                     val name = proj.optString("name")
                     val isSelected = name == selectedProject
                     val bgMod = if (isSelected) {
@@ -723,6 +723,9 @@ fun AionClaudeSidebar(
 fun ClaudeCodeTopBar(
     sidebarOpen: Boolean,
     onToggleSidebar: () -> Unit,
+    showSplit: Boolean = true,
+    compactTools: Boolean = false,
+    shortWorkspace: Boolean = false,
     selectedProject: String,
     currentTask: JSONObject?,
     isNewChatMode: Boolean,
@@ -758,7 +761,7 @@ fun ClaudeCodeTopBar(
         Column {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = if (shortWorkspace) 4.dp else 10.dp)
             ) {
                 IconButton(onClick = onToggleSidebar, modifier = Modifier.size(34.dp)) {
                     Icon(
@@ -836,7 +839,7 @@ fun ClaudeCodeTopBar(
                                 modifier = Modifier
                                     .clickable {
                                         val next = when (workspaceView) {
-                                            0 -> 1
+                                            0 -> if (showSplit) 1 else 2
                                             1 -> 2
                                             2 -> 0
                                             else -> 0
@@ -884,7 +887,7 @@ fun ClaudeCodeTopBar(
                                 Triple(3, "Quick Files", Icons.Default.FolderOpen),
                                 Triple(5, "Linux PTY Terminal", Icons.Default.Terminal),
                                 Triple(6, "Visual UI Canvas", Icons.Default.DashboardCustomize)
-                            ).forEach { (idx, label, icon) ->
+                            ).filter { showSplit || it.first != 1 }.forEach { (idx, label, icon) ->
                                 DropdownMenuItem(
                                     leadingIcon = { Icon(icon, null, Modifier.size(16.dp)) },
                                     text = { Text(label, style = MaterialTheme.typography.bodySmall) },
@@ -902,6 +905,37 @@ fun ClaudeCodeTopBar(
                         }
                     }
 
+                    if (compactTools && (selectedProject.isNotBlank() || apks.isNotEmpty())) {
+                        var toolsOpen by remember { mutableStateOf(false) }
+                        Box {
+                            IconButton(onClick = { toolsOpen = true }) {
+                                Icon(Icons.Default.MoreVert, "Workspace tools")
+                            }
+                            DropdownMenu(expanded = toolsOpen, onDismissRequest = { toolsOpen = false }) {
+                                val actions = buildList<Pair<String, () -> Unit>> {
+                                    if (selectedProject.isNotBlank()) {
+                                        add("Git" to onOpenGit)
+                                        add("Coolify" to onOpenCoolify)
+                                        add("Skills" to onOpenSkills)
+                                        add("MCP" to onOpenMcp)
+                                        add("Offline SLM" to onOpenSlm)
+                                        add("Generate image" to onOpenImageGen)
+                                        add("Hermes Memory" to onViewMemory)
+                                        add("Export .zip" to onExportProject)
+                                    }
+                                    if (apks.isNotEmpty() && !downloadingApk) {
+                                        add("Install APK" to { onInstallApk(apks.first().optString("path")) })
+                                    }
+                                }
+                                actions.forEach { (label, action) ->
+                                    DropdownMenuItem(text = { Text(label) }, onClick = {
+                                        toolsOpen = false
+                                        action()
+                                    })
+                                }
+                            }
+                        }
+                    } else if (!compactTools) {
                     // Compact Icon Button for Quick Files
                     Box(
                         contentAlignment = Alignment.Center,
@@ -1105,6 +1139,7 @@ fun ClaudeCodeTopBar(
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )
                         }
+                    }
                     }
                 }
             }
@@ -1390,6 +1425,7 @@ internal fun apkVersionLabel(apk: JSONObject): String {
 }
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 fun AionClaudeAgentPane(
     prompt: String,
     onPrompt: (String) -> Unit,
@@ -1436,6 +1472,7 @@ fun AionClaudeAgentPane(
     onRetryLastPrompt: (() -> Unit)? = null,
     onOpenFileInWorkspace: ((String) -> Unit)? = null,
     onProceedPlan: (() -> Unit)? = null,
+    onSharedPreview: (Long) -> Unit = {},
     onBrowserContinue: (Long) -> Unit = {},
     continuingBrowserRequest: Boolean = false,
     onAnswerQuestion: (Long, Int?, String?) -> Unit,
@@ -2661,7 +2698,7 @@ fun AionClaudeAgentPane(
         val isRunning = currentTaskStatus in listOf("QUEUED", "PLANNING", "WAITING_APPROVAL", "EXECUTING", "VERIFYING", "REPAIRING")
         val pendingApproval = approvals.firstOrNull { it.optString("status") == "PENDING" }
         val interaction = events.lastOrNull {
-            it.optString("kind") in setOf("browser.request", "user.question", "user", "question.cancelled")
+            it.optString("kind") in setOf("browser.request", "user.question", "user", "question.cancelled", "preview.handoff", "preview.dismissed")
         }
         val question = remember(interaction, currentTaskStatus) {
             if (currentTaskStatus == "NEEDS_VERIFICATION" && interaction?.optString("kind") == "user.question") {
@@ -2669,9 +2706,88 @@ fun AionClaudeAgentPane(
             } else null
         }
 
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+        val compactChat = maxWidth < 520.dp
+        val shortChat = maxHeight < 380.dp
         Column(
             modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
         ) {
+            val hasPlanActions = currentTaskStatus == "PLANNED" && !isRunning
+            // Plan Ready Action Card (Artifact + Proceed & Build)
+            val planActions: @Composable () -> Unit = {
+                val planArtifactPath = remember(events) {
+                    events.lastOrNull { it.optString("kind") == "plan.artifact" }
+                        ?.optString("message", "")
+                        ?.ifBlank { null }
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Column(if (compactChat) Modifier.fillMaxWidth() else Modifier.weight(1f)) {
+                            Text(
+                                "Plan Ready to Implement",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (planArtifactPath != null) {
+                                Text(
+                                    planArtifactPath,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clickable(enabled = onOpenFileInWorkspace != null) {
+                                        onOpenFileInWorkspace?.invoke(planArtifactPath)
+                                    }
+                                )
+                            }
+                        }
+                        if (planArtifactPath != null && onOpenFileInWorkspace != null) {
+                            OutlinedButton(
+                                onClick = { onOpenFileInWorkspace(planArtifactPath) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(Icons.Default.Description, null, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Artifact", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (prompt.isBlank()) onPrompt("Revise plan: ")
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text("Revise", style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (onProceedPlan != null) {
+                            Button(
+                                onClick = { onProceedPlan() },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Proceed & Build", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+
             // Top Compact Workflow Stepper & Approval Banner
             Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
                 PhaseStepperBar(
@@ -2681,6 +2797,14 @@ fun AionClaudeAgentPane(
                     gitStatus = gitStatus,
                     waitingForAnswer = question != null,
                 )
+
+                if (interaction?.optString("kind") == "preview.handoff") {
+                    val sequence = interaction.optLong("seq")
+                    OutlinedButton(
+                        enabled = canRun && !isRunning && sequence > 0,
+                        onClick = { onSharedPreview(sequence) },
+                    ) { Text("Take control of shared Preview") }
+                }
 
                 val browserEvent = interaction
                 if (browserEvent?.optString("kind") == "browser.request") {
@@ -2732,11 +2856,12 @@ fun AionClaudeAgentPane(
             val liveText = liveStream?.optString("text", "") ?: ""
             val hasLivePreviewCard = isRunning && liveText.isNotBlank() && (liveKind == "message" || liveKind == "thought")
             val canScrollDown by remember { derivedStateOf { listState.canScrollForward } }
+            val lastChatItem = groupedTurns.size + (if (hasLivePreviewCard) 1 else 0) + (if (shortChat && hasPlanActions) 1 else 0)
             val scrollScope = rememberCoroutineScope()
 
             LaunchedEffect(userTurnCount) {
                 if (userTurnCount > 0 && groupedTurns.isNotEmpty()) {
-                    listState.scrollToItem(groupedTurns.size)
+                    listState.scrollToItem(lastChatItem)
                 }
             }
             LaunchedEffect(lastEventSeq, liveText.length) {
@@ -2745,8 +2870,7 @@ fun AionClaudeAgentPane(
                         it >= groupedTurns.size - 2
                     } ?: true
                     if (isNearBottom) {
-                        val extra = if (hasLivePreviewCard) 1 else 0
-                        listState.scrollToItem(groupedTurns.size + extra)
+                        listState.scrollToItem(lastChatItem)
                     }
                 }
             }
@@ -2958,14 +3082,14 @@ fun AionClaudeAgentPane(
                         )
                     }
                 }
+                if (shortChat && hasPlanActions) item(key = "compact-plan-actions") { planActions() }
             }
 
             if (canScrollDown) {
                 Surface(
                     onClick = {
                         scrollScope.launch {
-                            val targetIdx = maxOf(0, groupedTurns.size + (if (hasLivePreviewCard) 1 else 0))
-                            listState.animateScrollToItem(targetIdx)
+                            listState.animateScrollToItem(lastChatItem)
                         }
                     },
                     shape = RoundedCornerShape(50),
@@ -2986,90 +3110,10 @@ fun AionClaudeAgentPane(
             }
             }
 
-            // Plan Ready Action Card (Artifact + Proceed & Build)
-            if (currentTaskStatus == "PLANNED" && !isRunning) {
-                val planArtifactPath = remember(events) {
-                    events.lastOrNull { it.optString("kind") == "plan.artifact" }
-                        ?.optString("message", "")
-                        ?.ifBlank { null }
-                }
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.AssignmentTurnedIn,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "Plan Ready to Implement",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            if (planArtifactPath != null) {
-                                Text(
-                                    planArtifactPath,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.clickable(enabled = onOpenFileInWorkspace != null) {
-                                        onOpenFileInWorkspace?.invoke(planArtifactPath)
-                                    }
-                                )
-                            }
-                        }
-                        if (planArtifactPath != null && onOpenFileInWorkspace != null) {
-                            OutlinedButton(
-                                onClick = { onOpenFileInWorkspace(planArtifactPath) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) {
-                                Icon(Icons.Default.Description, null, modifier = Modifier.size(13.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Artifact", style = MaterialTheme.typography.labelSmall)
-                            }
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                if (prompt.isBlank()) onPrompt("Revise plan: ")
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("Revise", style = MaterialTheme.typography.labelSmall)
-                        }
-                        if (onProceedPlan != null) {
-                            Spacer(Modifier.width(6.dp))
-                            Button(
-                                onClick = { onProceedPlan() },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) {
-                                Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Proceed & Build", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-            }
+            if (!shortChat && hasPlanActions) planActions()
 
             // Android App Builder Ready Card in active chat thread
-            if (apks.isNotEmpty()) {
+            if (!shortChat && apks.isNotEmpty()) {
                 val firstApk = apks.first()
                 Surface(
                     color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -3173,7 +3217,7 @@ fun AionClaudeAgentPane(
                                 modifier = Modifier.fillMaxWidth().focusRequester(composerFocus),
                                 decorationBox = { innerTextField ->
                                     Box(
-                                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 4.dp, vertical = 8.dp),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = if (shortChat) 32.dp else 44.dp).padding(horizontal = 4.dp, vertical = 6.dp),
                                         contentAlignment = Alignment.CenterStart
                                     ) {
                                         if (prompt.isEmpty()) {
@@ -3414,6 +3458,7 @@ fun AionClaudeAgentPane(
                 }
             }
         }
+    }
     }
 }
 
