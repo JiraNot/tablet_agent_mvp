@@ -5,6 +5,8 @@ const state = {
   theme: localStorage.getItem('omnidev_theme') || 'light',
   projects: [],
   tasks: [],
+  archivedTasks: [],
+  showArchived: false,
   agents: [],
   skills: [],
   selectedProject: localStorage.getItem('omnidev_project') || '',
@@ -18,6 +20,7 @@ const state = {
   afterSeq: 0,
   fileDir: '.',
   editingFile: '',
+  envDraft: '',
   fileListRequest: 0,
   fileReadRequest: 0,
   pendingAttachments: [],
@@ -30,6 +33,38 @@ const state = {
 };
 
 document.documentElement.dataset.theme = state.theme;
+
+const chatDrafts = new Map();
+const chatDraftKey = (project = state.selectedProject, task = state.selectedTask) =>
+  'omnidev_draft:' + JSON.stringify([project, task]);
+
+function readChatDraft(key) {
+  if (chatDrafts.has(key)) return chatDrafts.get(key);
+  try { return localStorage.getItem(key) || ''; } catch { return ''; }
+}
+
+function storeChatDraft(key, value) {
+  chatDrafts.set(key, value);
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch { /* Storage can be unavailable in private browsing. */ }
+}
+
+let displayedDraftKey;
+function syncChatDraft() {
+  const key = chatDraftKey();
+  if (key === displayedDraftKey) return;
+  displayedDraftKey = key;
+  $('promptInput').value = readChatDraft(key);
+}
+
+function setChatDraft(value) {
+  const key = chatDraftKey();
+  displayedDraftKey = key;
+  $('promptInput').value = value;
+  storeChatDraft(key, value);
+}
 
 function showToast(msg) {
   const el = $('toast');
@@ -114,6 +149,9 @@ document.querySelectorAll('.tab-btn[data-view]').forEach((btn) => {
 });
 
 async function switchView(view) {
+  if (state.view === 'files' && view !== 'files' && isEnvFile(state.editingFile) && !$('fileEditor').readOnly) {
+    setEnvironmentVisibility(false);
+  }
   state.view = view;
   const main = $('mainContent');
   if (main.classList.contains('split-mode') && view !== 'chat' && view !== 'preview') {
@@ -225,6 +263,7 @@ function renderProjects() {
       state.selectedProject = p.name;
       localStorage.setItem('omnidev_project', p.name);
       state.selectedTask = '';
+      syncChatDraft();
       renderProjects();
       await loadProjectData();
       await safeRun(() => switchView(state.view));
@@ -255,15 +294,13 @@ function renderRepositories() {
     : repos[0] || '';
   if (projectChanged) {
     renderPlanActions(null);
+    state.showArchived = false;
+    state.archivedTasks = [];
     state.fileDir = '.';
-    state.editingFile = '';
     state.fileListRequest += 1;
-    state.fileReadRequest += 1;
     $('fileList').textContent = '';
     $('filesPathLabel').textContent = '.';
-    $('editingFileLabel').textContent = '';
-    $('fileEditor').value = '';
-    $('btnSaveFile').disabled = true;
+    clearFileEditor();
   }
   if (projectChanged || repository !== state.selectedRepository) {
     state.repositoryProject = state.selectedProject;
@@ -329,14 +366,53 @@ async function loadProjectData() {
   await loadSelectedTask(true);
 }
 
+let archivedRequest = 0;
+async function loadArchivedConversations() {
+  const project = state.selectedProject;
+  const request = ++archivedRequest;
+  state.archivedTasks = [];
+  renderTasks();
+  if (!project) return;
+  const response = await api('GET', `/v1/tasks?project=${encodeURIComponent(project)}&archived=true`);
+  if (project !== state.selectedProject || !state.showArchived || request !== archivedRequest) return;
+  state.archivedTasks = response.tasks || [];
+  renderTasks();
+}
+
+$('btnArchivedConversations').addEventListener('click', () => safeRun(async () => {
+  state.showArchived = !state.showArchived;
+  if (state.showArchived) await loadArchivedConversations();
+  else renderTasks();
+}));
+
+async function updateConversation(project, taskId, action) {
+  if (project !== state.selectedProject) return;
+  const path = `/v1/tasks/${encodeURIComponent(taskId)}`;
+  if (action === 'delete') {
+    if (!confirm('Permanently delete this conversation and its history?')) return;
+    await api('DELETE', path);
+  } else {
+    await api('POST', path + '/archive', { archived: action === 'archive' });
+  }
+  if (project !== state.selectedProject) return;
+  if (state.showArchived) await loadArchivedConversations();
+  await loadProjectData();
+}
+
 function renderTasks() {
-  $('taskCount').textContent = String(state.tasks.length);
+  const project = state.selectedProject;
+  const archived = state.showArchived;
+  const tasks = archived ? state.archivedTasks : state.tasks;
+  $('btnArchivedConversations').setAttribute('aria-pressed', String(archived));
+  $('btnArchivedConversations').textContent = archived ? 'Back to conversations' : 'Archived conversations';
+  $('taskCount').textContent = String(tasks.length);
   const ul = $('taskList');
   ul.textContent = '';
-  for (const t of state.tasks) {
+  for (const t of tasks) {
     const li = document.createElement('li');
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.disabled = archived;
     btn.className = 'nav-item' + (t.id === state.selectedTask ? ' active' : '');
     const wrap = document.createElement('div');
     const title = document.createElement('div');
@@ -354,11 +430,35 @@ function renderTasks() {
       closeSidebarMobile();
     });
     li.appendChild(btn);
+    if (['PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED', 'CANCELLED', 'BLOCKED_SETUP', 'INTERRUPTED'].includes(t.status)) {
+      li.classList.add('conversation-row');
+      const actions = document.createElement('select');
+      actions.className = 'chip-btn';
+      actions.setAttribute('aria-label', `Actions for ${title.textContent}`);
+      for (const [label, value] of [
+        ['Actions', ''], archived ? ['Restore', 'restore'] : ['Archive', 'archive'], ['Delete', 'delete'],
+      ]) {
+        const option = document.createElement('option');
+        option.textContent = label;
+        option.value = value;
+        actions.appendChild(option);
+      }
+      actions.addEventListener('change', () => safeRun(async () => {
+        const action = actions.value;
+        actions.value = '';
+        if (!action) return;
+        actions.disabled = true;
+        try { await updateConversation(project, t.id, action); }
+        finally { actions.disabled = false; }
+      }));
+      li.appendChild(actions);
+    }
     ul.appendChild(li);
   }
 }
 
 $('btnNewSession').addEventListener('click', () => {
+  state.showArchived = false;
   state.selectedTask = '';
   renderTasks();
   safeRun(() => loadSelectedTask(true));
@@ -381,6 +481,7 @@ function renderPlanActions(task = state.activeTaskObj) {
 }
 
 async function loadSelectedTask(reset = false) {
+  syncChatDraft();
   const request = ++state.taskLoadRequest;
   const id = state.selectedTask;
   const project = state.selectedProject;
@@ -396,6 +497,7 @@ async function loadSelectedTask(reset = false) {
     state.eventSource.close();
     state.eventSource = null;
   }
+  if (reset || !id) renderApprovals([]);
   if (!id) {
     state.activeTaskObj = null;
     $('activeTaskTitle').textContent = 'New Session';
@@ -415,10 +517,6 @@ async function loadSelectedTask(reset = false) {
   const st = task.status || '';
   const active = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING', 'WAITING_APPROVAL'].includes(st);
   $('taskStatusBanner').hidden = false;
-  const statusText = st === 'NEEDS_VERIFICATION'
-    ? 'Done · Manual verification needed'
-    : (task.verify_summary || (active ? `Running (${st.toLowerCase()})…` : `Status: ${st}`));
-  $('taskStatusText').textContent = task.verification ? `${statusText} — ${task.verification}` : statusText;
   const badge = $('taskStatusBadge');
   badge.textContent = st;
   badge.className = 'status-badge ' + (
@@ -435,6 +533,12 @@ async function loadSelectedTask(reset = false) {
     state.afterSeq = Math.max(state.afterSeq, Number(ev.seq || 0));
   }
 
+  const statusText = st === 'NEEDS_VERIFICATION'
+    ? 'Done · Manual verification needed'
+    : (task.verify_summary || (active ? `Running (${st.toLowerCase()})…` : `Status: ${st}`));
+  $('taskStatusText').textContent = waitingForQuestion()
+    ? 'Waiting for your answer'
+    : (task.verification ? `${statusText} — ${task.verification}` : statusText);
   renderPlanActions(task);
 
   const appr = await api('GET', `/v1/tasks/${encodeURIComponent(id)}/approvals`);
@@ -444,6 +548,9 @@ async function loadSelectedTask(reset = false) {
 
   if (active) {
     startTaskStream(id);
+  } else if (task.queued_count && ['PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION'].includes(st)
+      && !['user.question', 'browser.request'].includes(latestChatInteraction()?.kind)) {
+    state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1500);
   }
 }
 
@@ -458,15 +565,19 @@ function startTaskStream(tid) {
   }
   const es = new EventSource(`/v1/tasks/${encodeURIComponent(tid)}/stream?after=${state.afterSeq}`);
   state.eventSource = es;
+  const isCurrent = () => state.eventSource === es && state.selectedTask === tid;
   es.addEventListener('task_event', (msg) => {
+    if (!isCurrent()) return;
     try {
       const ev = JSON.parse(msg.data);
       const seq = Number(ev.seq || 0);
       if (seq > state.afterSeq) {
         state.events.push(ev);
         state.afterSeq = seq;
-        if (ev.kind === 'approval') {
-          api('GET', `/v1/tasks/${encodeURIComponent(tid)}/approvals`).then((r) => renderApprovals(r.approvals || [])).catch(() => {});
+        if (ev.kind === 'approval' || ev.kind === 'approval_resolved') {
+          api('GET', `/v1/tasks/${encodeURIComponent(tid)}/approvals`).then((r) => {
+            if (isCurrent()) renderApprovals(r.approvals || []);
+          }).catch(() => {});
         }
         if (isServerPreviewHint(ev.message)) {
           setTimeout(() => maybeAutoOpenPreview(false).catch(() => {}), 700);
@@ -476,6 +587,7 @@ function startTaskStream(tid) {
     } catch { /* ignore */ }
   });
   es.addEventListener('task_status', (msg) => {
+    if (!isCurrent()) return;
     es.close();
     if (state.eventSource === es) state.eventSource = null;
     loadSelectedTask(false).catch(() => {});
@@ -483,6 +595,7 @@ function startTaskStream(tid) {
     setTimeout(() => maybeAutoOpenPreview(true).catch(() => {}), 600);
   });
   es.onerror = () => {
+    if (!isCurrent()) return;
     es.close();
     if (state.eventSource === es) state.eventSource = null;
     state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1800);
@@ -494,37 +607,87 @@ function renderApprovals(list) {
   const pending = list.filter((a) => a.status === 'PENDING');
   bar.textContent = '';
   bar.hidden = pending.length === 0;
-  for (const a of pending) {
-    const row = document.createElement('div');
-    row.className = 'approval-card';
-    const txt = document.createElement('span');
-    txt.textContent = `Approval required: ${a.tool_name || a.action || a.id} — ${a.reason || ''}`;
-    const actions = document.createElement('div');
-    actions.className = 'row-actions';
-    const allow = document.createElement('button');
-    allow.type = 'button';
-    allow.className = 'primary-btn small';
-    allow.textContent = 'Allow';
-    allow.addEventListener('click', () => resolveApproval(a.id, 'allow'));
-    const deny = document.createElement('button');
-    deny.type = 'button';
-    deny.className = 'danger-btn small';
-    deny.textContent = 'Deny';
-    deny.addEventListener('click', () => resolveApproval(a.id, 'deny'));
-    actions.append(allow, deny);
-    row.append(txt, actions);
-    bar.appendChild(row);
+  for (const approval of pending) bar.appendChild(approvalCard(approval));
+}
+
+const decidingApprovals = new Set();
+function approvalCard(approval) {
+  const taskId = approval.task_id;
+  const row = document.createElement('div');
+  row.className = 'approval-card';
+  const details = document.createElement('div');
+  const heading = document.createElement('strong');
+  const label = (approval.type || 'Approval required').replaceAll('_', ' ');
+  heading.textContent = [approval.project, label].filter(Boolean).join(' · ');
+  details.appendChild(heading);
+  if (approval.project) {
+    const meta = document.createElement('div');
+    meta.className = 'muted';
+    meta.textContent = [approval.agent, approval.mode].filter(Boolean).join(' · ');
+    details.appendChild(meta);
+  }
+  const target = document.createElement('pre');
+  target.className = 'approval-target';
+  target.textContent = approval.target;
+  target.tabIndex = 0;
+  target.setAttribute('aria-label', 'Approval request details');
+  details.appendChild(target);
+  const actions = document.createElement('div');
+  actions.className = 'row-actions';
+  for (const decision of ['deny', 'allow']) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = decision === 'allow' ? 'primary-btn small' : 'danger-btn small';
+    button.textContent = decision === 'allow' ? 'Allow' : 'Deny';
+    button.disabled = !taskId || decidingApprovals.has(approval.id);
+    button.addEventListener('click', () => resolveApproval(taskId, approval.id, decision, actions));
+    actions.appendChild(button);
+  }
+  row.append(details, actions);
+  return row;
+}
+
+async function resolveApproval(taskId, id, decision, actions) {
+  if (decidingApprovals.has(id)) return;
+  decidingApprovals.add(id);
+  for (const button of actions.children) button.disabled = true;
+  try {
+    const result = await api('POST', `/v1/tasks/${encodeURIComponent(taskId)}/approvals/${encodeURIComponent(id)}`, { decision });
+    showToast(result.status === 'ALLOWED' ? 'Request allowed.' : 'Request denied.');
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    decidingApprovals.delete(id);
+    for (const button of actions.children) button.disabled = false;
+    if ($('dlgApprovals').open) await loadApprovalInbox();
+    if (state.selectedTask === taskId) await safeRun(() => loadSelectedTask(false));
   }
 }
 
-async function resolveApproval(aid, decision) {
+let approvalInboxRequest = 0;
+async function loadApprovalInbox() {
+  const request = ++approvalInboxRequest;
+  const status = $('approvalInboxStatus');
+  const list = $('approvalInboxList');
+  status.textContent = 'Checking pending approvals…';
   try {
-    await api('POST', `/v1/tasks/${encodeURIComponent(state.selectedTask)}/approvals/${encodeURIComponent(aid)}`, { decision });
-    await loadSelectedTask(false);
+    const result = await api('GET', '/v1/approvals/pending');
+    if (request !== approvalInboxRequest) return;
+    list.textContent = '';
+    for (const approval of result.approvals) list.appendChild(approvalCard(approval));
+    status.textContent = result.approvals.length ? '' : 'No pending approvals.';
   } catch (err) {
-    showToast(err.message);
+    if (request !== approvalInboxRequest) return;
+    list.textContent = '';
+    status.textContent = err.message;
   }
 }
+
+$('btnApprovalsInbox').addEventListener('click', () => {
+  $('dlgApprovals').showModal();
+  return loadApprovalInbox();
+});
+$('btnRefreshApprovals').addEventListener('click', loadApprovalInbox);
 
 $('btnCancelTask').addEventListener('click', async () => {
   if (!state.selectedTask) return;
@@ -782,8 +945,17 @@ function renderMarkdownInto(container, markdown) {
   }
 }
 
+function latestChatInteraction() {
+  return state.events.findLast(({kind}) =>
+    ['browser.request', 'user.question', 'user', 'question.cancelled'].includes(kind));
+}
+
+function waitingForQuestion() {
+  return state.activeTaskObj?.status === 'NEEDS_VERIFICATION' && latestChatInteraction()?.kind === 'user.question';
+}
+
 function renderBrowserRequest(taskStatus) {
-  const event = [...state.events].reverse().find(({kind}) => kind === 'browser.request' || kind === 'user');
+  const event = latestChatInteraction();
   const task = state.selectedTask;
   const project = state.selectedProject;
   if (!task || event?.kind !== 'browser.request') return null;
@@ -846,8 +1018,121 @@ function renderBrowserRequest(taskStatus) {
   return card;
 }
 
+let questionDraft;
+
+function renderQuestion(taskStatus) {
+  const event = latestChatInteraction();
+  const task = state.selectedTask;
+  const project = state.selectedProject;
+  if (!task || event?.kind !== 'user.question' || taskStatus !== 'NEEDS_VERIFICATION') return null;
+  let request;
+  try {
+    request = JSON.parse(event.message);
+    if (!request?.question || !Array.isArray(request.options)) return null;
+  } catch {
+    return null;
+  }
+
+  const key = `${task}:${event.seq}`;
+  if (questionDraft?.key !== key) questionDraft = { key, choice: null, answer: '' };
+  const draft = questionDraft;
+  const card = document.createElement('form');
+  card.className = 'msg-assistant-card question-card';
+  const options = document.createElement('fieldset');
+  const legend = document.createElement('legend');
+  legend.textContent = request.question;
+  options.append(legend);
+  const controls = document.createElement('div');
+  controls.className = 'browser-request-actions';
+  const send = document.createElement('button');
+  send.className = 'primary-btn';
+  send.type = 'submit';
+  send.textContent = 'Send answer';
+  const cancel = document.createElement('button');
+  cancel.className = 'ghost-btn';
+  cancel.type = 'button';
+  cancel.textContent = 'Cancel question';
+  const field = document.createElement('textarea');
+  field.rows = 2;
+  field.maxLength = 2000;
+  field.value = draft.answer;
+  const custom = document.createElement('label');
+  custom.textContent = request.options.length ? 'Or write your own answer' : 'Your answer';
+  custom.append(field);
+  const update = () => {
+    send.disabled = state.sendingPrompt || (draft.choice === null && !draft.answer.trim());
+    cancel.disabled = state.sendingPrompt;
+    options.disabled = state.sendingPrompt;
+    field.disabled = state.sendingPrompt;
+  };
+
+  request.options.forEach((choice, index) => {
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'question-choice';
+    radio.checked = draft.choice === index;
+    const label = document.createElement('label');
+    label.className = 'question-choice';
+    const description = document.createElement('span');
+    description.textContent = choice;
+    if (request.recommended === index) {
+      const reason = document.createElement('small');
+      reason.textContent = request.reason ? `Recommended · ${request.reason}` : 'Recommended';
+      description.append(reason);
+    }
+    radio.addEventListener('change', () => {
+      draft.choice = index;
+      draft.answer = field.value = '';
+      update();
+    });
+    label.append(radio, description);
+    options.append(label);
+  });
+  field.addEventListener('input', () => {
+    draft.answer = field.value;
+    draft.choice = null;
+    options.querySelectorAll('input').forEach((radio) => { radio.checked = false; });
+    update();
+  });
+
+  async function respond(decision) {
+    if (state.sendingPrompt || state.selectedTask !== task || state.selectedProject !== project) return;
+    state.sendingPrompt = true;
+    update();
+    try {
+      const next = await api('POST', `/v1/tasks/${encodeURIComponent(task)}/question`,
+        { request_seq: event.seq, ...decision });
+      if (state.selectedTask === task && state.selectedProject === project) {
+        state.taskLoadRequest += 1;
+        state.activeTaskObj = next;
+        await loadProjectData();
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.sendingPrompt = false;
+      update();
+      // A task refresh can replace the form while the response is in flight.
+      const currentForm = $('chatFeed').querySelector('.question-card');
+      if (currentForm && currentForm !== card) currentForm.dispatchEvent(new Event('question-ready'));
+      renderAttachments();
+    }
+  }
+  card.addEventListener('question-ready', update);
+  card.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!send.disabled) respond(draft.choice === null ? { answer: draft.answer.trim() } : { choice: draft.choice });
+  });
+  cancel.addEventListener('click', () => respond({ cancel: true }));
+  controls.append(send, cancel);
+  card.append(options, custom, controls);
+  update();
+  return card;
+}
+
 function renderChat() {
   const feed = $('chatFeed');
+  updateSendButtons();
   feed.textContent = '';
   if (!state.events.length) {
     const empty = document.createElement('div');
@@ -879,7 +1164,7 @@ function renderChat() {
       btn.append(stEl, spEl);
       btn.addEventListener('click', () => {
         $('modeSelect').value = pr.mode;
-        $('promptInput').value = pr.prompt;
+        setChatDraft(pr.prompt);
         $('promptInput').focus();
       });
       grid.appendChild(btn);
@@ -965,7 +1250,7 @@ function renderChat() {
       av.textContent = 'U';
       row.append(bubble, av);
       feed.appendChild(row);
-    } else if (kind === 'message' || kind === 'assistant_message' || kind === 'agent_message' || kind === 'result' || kind === 'error' || kind === 'verification') {
+    } else if (['message', 'assistant_message', 'agent_message', 'result', 'error', 'verification', 'coolify_report'].includes(kind)) {
       flushTrace();
       const card = document.createElement('div');
       card.className = 'msg-assistant-card';
@@ -977,24 +1262,52 @@ function renderChat() {
       av.className = 'avatar-badge avatar-agent';
       av.textContent = kind === 'error' ? '!' : (kind === 'verification' ? '✓' : agentInitial);
       const lbl = document.createElement('span');
-      lbl.textContent = kind === 'error' ? 'Error' : (kind === 'verification' ? 'Verification' : agentTitle);
+      lbl.textContent = kind === 'coolify_report' ? 'Coolify' : kind === 'error' ? 'Error' : (kind === 'verification' ? 'Verification' : agentTitle);
       author.append(av, lbl);
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'ghost-btn small';
       copyBtn.textContent = 'Copy';
-      copyBtn.addEventListener('click', async () => {
-        await navigator.clipboard?.writeText(text);
-        showToast('Copied');
-      });
+      copyBtn.title = 'Copy selected text or the full message';
       head.append(author, copyBtn);
       const body = document.createElement('div');
       body.className = `msg-assistant-body md-body${kind === 'error' ? ' msg-error' : ''}${kind === 'verification' ? ' msg-verify' : ''}`;
-      renderMarkdownInto(body, text);
+      const selectedText = () => {
+        const selection = window.getSelection();
+        return selection && body.contains(selection.anchorNode) && body.contains(selection.focusNode)
+          ? selection.toString() : '';
+      };
+      copyBtn.addEventListener('pointerdown', (event) => {
+        if (selectedText()) event.preventDefault();
+      });
+      copyBtn.addEventListener('click', () => safeRun(async () => {
+        const portion = selectedText();
+        if (!navigator.clipboard) return showToast('Use your browser’s Copy command');
+        await navigator.clipboard.writeText(portion || text);
+        showToast(portion ? 'Selection copied' : 'Message copied');
+      }));
+      if (kind === 'coolify_report') body.textContent = text;
+      else renderMarkdownInto(body, text);
       card.append(head, body);
+      if (kind === 'coolify_report') {
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'chip-btn';
+        open.textContent = 'Open Coolify';
+        open.addEventListener('click', openCoolifyDialog);
+        card.appendChild(open);
+      }
       feed.appendChild(card);
     } else if (kind === 'browser.request') {
       flushTrace();
+    } else if (kind === 'user.question' || kind === 'question.cancelled') {
+      flushTrace();
+      if (kind === 'question.cancelled') {
+        const status = document.createElement('p');
+        status.className = 'muted';
+        status.textContent = text;
+        feed.append(status);
+      }
     } else if (kind === 'thought' || kind === 'reasoning') {
       flushTrace();
       const det = document.createElement('details');
@@ -1012,6 +1325,8 @@ function renderChat() {
   flushTrace();
   const browserRequest = renderBrowserRequest(stName);
   if (browserRequest) feed.appendChild(browserRequest);
+  const question = renderQuestion(stName);
+  if (question) feed.appendChild(question);
   if (!isActive && state.selectedProject && ['COMPLETED', 'NEEDS_VERIFICATION', 'FAILED'].includes(stName)) {
     appendInlineModifiedFilesCard(feed).catch(() => {});
   }
@@ -1094,15 +1409,17 @@ async function appendInlineModifiedFilesCard(feed) {
   feed.appendChild(card);
 }
 
-$('composerForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
+async function submitChat(checkCoolify = false) {
   const project = state.selectedProject;
   if (!project) return showToast('Select or create a project first');
   if (state.uploadsInProgress || state.sendingPrompt) return;
+  if (waitingForQuestion()) return showToast('Answer or cancel the question first');
   const draft = $('promptInput').value;
   const task = state.selectedTask;
-  let prompt = draft.trim();
-  const attachments = state.pendingAttachments.filter((item) => item.project === project);
+  const key = chatDraftKey(project, task);
+  storeChatDraft(key, draft);
+  let prompt = checkCoolify ? '/coolify' : draft.trim();
+  const attachments = checkCoolify ? [] : state.pendingAttachments.filter((item) => item.draftKey === key);
   if (!prompt && !attachments.length) return;
 
   if (attachments.length) {
@@ -1117,19 +1434,29 @@ $('composerForm').addEventListener('submit', async (e) => {
     const res = await api('POST', '/v1/tasks', {
       project,
       prompt,
-      mode: $('modeSelect').value,
+      mode: checkCoolify ? 'plan' : $('modeSelect').value,
       agent: $('agentSelect').value,
       model: $('modelSelect').value,
       task_id: task,
-      use_worktree: $('worktreeCheck').checked,
+      queue_if_busy: Boolean(task && !checkCoolify),
+      use_worktree: !checkCoolify && $('worktreeCheck').checked,
     });
     state.pendingAttachments = state.pendingAttachments.filter((item) => !attachments.includes(item));
+    if (!checkCoolify && readChatDraft(key) === draft) {
+      storeChatDraft(key, '');
+      if (chatDraftKey() === key && $('promptInput').value === draft) $('promptInput').value = '';
+    }
+    if (res.queued) showToast('Message queued');
     if (state.selectedProject !== project) return;
-    if ($('promptInput').value === draft) $('promptInput').value = '';
     if (state.selectedTask === task) {
       state.taskLoadRequest += 1;
       state.activeTaskObj = res;
       state.selectedTask = res.id;
+      if (checkCoolify && !task && readChatDraft(key) && !readChatDraft(chatDraftKey())) {
+        storeChatDraft(chatDraftKey(), readChatDraft(key));
+        storeChatDraft(key, '');
+      }
+      syncChatDraft();
       localStorage.setItem('omnidev_task', res.id);
     }
     await loadProjectData();
@@ -1140,7 +1467,13 @@ $('composerForm').addEventListener('submit', async (e) => {
     renderPlanActions();
     renderAttachments();
   }
+}
+
+$('composerForm').addEventListener('submit', (event) => {
+  event.preventDefault();
+  return submitChat();
 });
+$('btnCheckCoolify').addEventListener('click', () => submitChat(true));
 
 $('fileAttachInput').addEventListener('change', (e) => {
   const files = Array.from(e.target.files || []);
@@ -1161,6 +1494,7 @@ $('promptInput').addEventListener('paste', (e) => {
 async function uploadAttachments(files, fromClipboard = false) {
   if (!files.length) return;
   const project = state.selectedProject;
+  const draftKey = chatDraftKey();
   if (!project) return showToast('Select a project first');
   state.uploadsInProgress += 1;
   renderAttachments();
@@ -1181,7 +1515,7 @@ async function uploadAttachments(files, fromClipboard = false) {
           filename,
           data_b64: b64,
         });
-        state.pendingAttachments.push({ project, path: res.path, name });
+        state.pendingAttachments.push({ draftKey, path: res.path, name });
         renderAttachments();
       });
     }
@@ -1191,9 +1525,30 @@ async function uploadAttachments(files, fromClipboard = false) {
   }
 }
 
+function updateSendButtons() {
+  const task = state.activeTaskObj;
+  const send = $('btnSend');
+  const active = task?.id === state.selectedTask &&
+    ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'REPAIRING', 'WAITING_APPROVAL'].includes(task.status);
+  send.disabled = state.sendingPrompt || state.uploadsInProgress > 0 || waitingForQuestion();
+  send.title = active ? 'Queue message' : 'Send';
+  send.setAttribute('aria-label', send.title);
+  $('btnCheckCoolify').disabled = $('btnSend').disabled;
+  const queue = $('btnChatQueue');
+  queue.hidden = !task?.queued_count;
+  queue.textContent = task?.queued_count ? `${task.queued_count} queued · Clear queue` : '';
+}
+
+$('btnChatQueue').addEventListener('click', () => safeRun(async () => {
+  const task = state.selectedTask;
+  if (!task || !confirm('Clear all queued messages in this conversation?')) return;
+  await api('DELETE', `/v1/tasks/${encodeURIComponent(task)}/queue`);
+  if (task === state.selectedTask) await loadSelectedTask(false);
+}));
+
 function renderAttachments() {
-  $('btnSend').disabled = state.sendingPrompt || state.uploadsInProgress > 0;
-  const attachments = state.pendingAttachments.filter((item) => item.project === state.selectedProject);
+  updateSendButtons();
+  const attachments = state.pendingAttachments.filter((item) => item.draftKey === chatDraftKey());
   const row = $('attachmentsRow');
   row.textContent = '';
   row.hidden = attachments.length === 0;
@@ -1233,7 +1588,7 @@ $('promptInput').addEventListener('keydown', (e) => {
 $('btnProceedBuild').addEventListener('click', () => {
   if (!selectedPlan() || state.uploadsInProgress) return;
   $('modeSelect').value = 'build';
-  $('promptInput').value = 'Proceed with the approved plan and implement all steps.';
+  setChatDraft('Proceed with the approved plan and implement all steps.');
   $('composerForm').requestSubmit();
 });
 $('btnRevisePlan').addEventListener('click', () => {
@@ -1251,6 +1606,7 @@ $('btnViewPlanArtifact').addEventListener('click', () => safeRun(async () => {
 let atMentionTimer = null;
 $('promptInput').addEventListener('input', () => {
   const val = $('promptInput').value;
+  storeChatDraft(chatDraftKey(), val);
   const pop = $('slashPopover');
   if (val.startsWith('/')) {
     const q = val.slice(1).toLowerCase();
@@ -1263,7 +1619,7 @@ $('promptInput').addEventListener('input', () => {
       btn.className = 'nav-item';
       btn.textContent = `/${s.id} — ${s.description}`;
       btn.addEventListener('click', () => {
-        $('promptInput').value = `/${s.id} `;
+        setChatDraft(`/${s.id} `);
         pop.hidden = true;
         $('promptInput').focus();
       });
@@ -1300,7 +1656,7 @@ $('promptInput').addEventListener('input', () => {
           btn.textContent = `📄 @${p}`;
           btn.addEventListener('click', () => {
             const cur = $('promptInput').value;
-            $('promptInput').value = cur.replace(/@([a-zA-Z0-9_.\-/]*)$/, `@${p} `);
+            setChatDraft(cur.replace(/@([a-zA-Z0-9_.\-/]*)$/, `@${p} `));
             pop.hidden = true;
             $('promptInput').focus();
           });
@@ -1464,6 +1820,50 @@ $('newProjectForm').addEventListener('submit', async (e) => {
 });
 
 // Files View
+function clearFileEditor() {
+  state.fileReadRequest += 1;
+  state.editingFile = '';
+  state.envDraft = '';
+  $('editingFileLabel').textContent = 'Select a file to inspect or edit';
+  $('fileEditor').value = '';
+  $('fileEditor').placeholder = '';
+  $('fileEditor').readOnly = true;
+  $('btnRevealEnv').hidden = true;
+  $('btnSaveFile').disabled = true;
+}
+
+function isEnvFile(path) {
+  return path.split('/').some(part => /^\.env(?:\.|$)/i.test(part));
+}
+
+async function manageFile(action, path, name) {
+  const project = state.selectedProject;
+  const dir = state.fileDir;
+  if (!project) return;
+  const result = await api('POST', `/v1/projects/${encodeURIComponent(project)}/files`, { action, path, name });
+  if (project !== state.selectedProject || dir !== state.fileDir) return;
+  if (action === 'rename' || action === 'delete') {
+    state.fileReadRequest += 1;
+    if (state.editingFile === path || state.editingFile.startsWith(path + '/')) clearFileEditor();
+  }
+  await loadFiles(dir);
+  if (project !== state.selectedProject || dir !== state.fileDir) return;
+  if (action === 'create_file' || action === 'open_env') await openFile(result.path);
+}
+
+function createFileEntry(action) {
+  if (!state.selectedProject) return;
+  const name = action === 'open_env' ? '.env' :
+    prompt(action === 'create_folder' ? 'Folder name' : 'File name')?.trim();
+  if (!name) return;
+  if (name.includes('/') || name === '.' || name === '..') throw new Error('Enter a single name');
+  return manageFile(action, state.fileDir === '.' ? name : `${state.fileDir}/${name}`);
+}
+
+$('btnOpenEnv').addEventListener('click', () => safeRun(() => createFileEntry('open_env')));
+$('btnNewFile').addEventListener('click', () => safeRun(() => createFileEntry('create_file')));
+$('btnNewFolder').addEventListener('click', () => safeRun(() => createFileEntry('create_folder')));
+
 async function loadFiles(dir = '.') {
   const project = state.selectedProject;
   if (!project) return;
@@ -1487,8 +1887,30 @@ async function loadFiles(dir = '.') {
       return isDirectory ? loadFiles(path) : openFile(path);
     }));
     li.appendChild(btn);
+    li.classList.add('file-row');
+    const actions = document.createElement('select');
+    actions.className = 'chip-btn file-entry-actions';
+    actions.setAttribute('aria-label', `Actions for ${f.name}`);
+    const options = [['Actions', '']];
+    if (!isEnvFile(f.path)) options.push(['Rename', 'rename']);
+    options.push(['Delete', 'delete']);
+    for (const [label, action] of options) {
+      const option = document.createElement('option');
+      option.textContent = label;
+      option.value = action;
+      actions.appendChild(option);
+    }
+    actions.addEventListener('change', () => safeRun(() => {
+      const action = actions.value;
+      actions.value = '';
+      if (project !== state.selectedProject || dir !== state.fileDir) return;
+      if (action === 'rename') {
+        const name = prompt('New name', f.name)?.trim();
+        if (name && name !== f.name) return manageFile(action, f.path, name);
+      }
+      if (action === 'delete' && confirm(`Delete ${f.path}?`)) return manageFile(action, f.path);
+    }));
     if (f.downloadable) {
-      li.classList.add('file-row');
       const download = document.createElement('a');
       download.className = 'chip-btn file-download';
       download.textContent = 'Download';
@@ -1497,6 +1919,7 @@ async function loadFiles(dir = '.') {
       download.download = f.name;
       li.appendChild(download);
     }
+    li.appendChild(actions);
     ul.appendChild(li);
   }
 }
@@ -1599,20 +2022,38 @@ $('fileEditor').addEventListener('keydown', (e) => {
 async function openFile(rel) {
   const project = state.selectedProject;
   if (!project) return;
-  const request = ++state.fileReadRequest;
+  clearFileEditor();
+  const request = state.fileReadRequest;
+  const hidden = isEnvFile(rel);
   const res = await api('GET', `/v1/projects/${encodeURIComponent(project)}/file?path=${encodeURIComponent(rel)}`);
   if (project !== state.selectedProject || request !== state.fileReadRequest) return;
   state.editingFile = rel;
   $('editingFileLabel').textContent = rel;
-  $('fileEditor').value = res.content || '';
-  $('btnSaveFile').disabled = false;
+  if (hidden) state.envDraft = res.content || '';
+  $('fileEditor').value = hidden ? '' : res.content || '';
+  $('fileEditor').readOnly = hidden;
+  $('fileEditor').placeholder = hidden ? 'Values hidden. Select Edit values to reveal and edit.' : '';
+  $('btnRevealEnv').hidden = !hidden;
+  $('btnRevealEnv').textContent = 'Edit values';
+  $('btnSaveFile').disabled = hidden;
+}
+
+function setEnvironmentVisibility(reveal) {
+  const editor = $('fileEditor');
+  if (!reveal) state.envDraft = editor.value;
+  editor.value = reveal ? state.envDraft : '';
+  editor.readOnly = !reveal;
+  $('btnRevealEnv').textContent = reveal ? 'Hide values' : 'Edit values';
+  $('btnSaveFile').disabled = !reveal;
   updateEditorGutter();
 }
+
+$('btnRevealEnv').addEventListener('click', () => setEnvironmentVisibility($('fileEditor').readOnly));
 
 $('btnSaveFile').addEventListener('click', async () => {
   const project = state.selectedProject;
   const path = state.editingFile;
-  if (!project || !path) return;
+  if (!project || !path || $('fileEditor').readOnly) return;
   try {
     await api('PUT', `/v1/projects/${encodeURIComponent(project)}/file?path=${encodeURIComponent(path)}`, {
       content: $('fileEditor').value,
@@ -1981,7 +2422,7 @@ document.querySelectorAll('[data-viewport]').forEach((b) => {
       const text = e.results?.[0]?.[0]?.transcript || '';
       if (text) {
         const inp = $('promptInput');
-        inp.value = inp.value ? `${inp.value.trimEnd()} ${text}` : text;
+        setChatDraft(inp.value ? `${inp.value.trimEnd()} ${text}` : text);
         inp.focus();
       }
     };
@@ -2105,36 +2546,85 @@ function selectedCoolifyAppUuid() {
 $('coolifyAppSelect').addEventListener('change', () => {
   if ($('coolifyAppSelect').value) $('coolifyAppUuid').value = $('coolifyAppSelect').value;
 });
-$('btnCoolify').addEventListener('click', () => $('dlgCoolify').showModal());
+let coolifyOverviewRequest = 0;
+let coolifyAppsProject = '';
+let coolifyApps = [];
+async function loadCoolifyApps(useConnectionFields = false) {
+  const project = state.selectedProject;
+  const request = ++coolifyOverviewRequest;
+  coolifyApps = [];
+  $('coolifyLinkActions').hidden = true;
+  $('btnLinkCoolify').disabled = true;
+  $('coolifyOutput').textContent = 'Checking Coolify…';
+  try {
+    const res = await api('POST', '/v1/coolify/overview', {
+      project,
+      ...(useConnectionFields && { url: $('coolifyUrl').value.trim(), token: $('coolifyToken').value.trim() }),
+    });
+    if (request !== coolifyOverviewRequest || project !== state.selectedProject) return;
+    coolifyAppsProject = project;
+    coolifyApps = (res.apps || []).filter(app => app.uuid);
+    for (const choices of [$('coolifyAppChoice'), $('coolifyAppSelect')]) {
+      choices.textContent = '';
+      const empty = document.createElement('option');
+      empty.value = '';
+      empty.textContent = 'Choose an application';
+      choices.appendChild(empty);
+      for (const app of coolifyApps) {
+        const option = document.createElement('option');
+        option.value = app.uuid;
+        option.textContent = [app.name || app.uuid, app.git_branch, app.linked && 'Linked'].filter(Boolean).join(' · ');
+        choices.appendChild(option);
+      }
+      choices.value = res.linked_uuid || '';
+    }
+    $('coolifyAppUuid').value = res.linked_uuid || '';
+    $('coolifyLinkActions').hidden = !project || !coolifyApps.length;
+    $('btnLinkCoolify').disabled = !$('coolifyAppChoice').value;
+    $('coolifyOutput').textContent = res.linked_uuid
+      ? 'This project has a linked app. Use Check Coolify in chat for its latest deployment.'
+      : (coolifyApps.length ? 'Coolify is connected. Choose the app for this project.' : 'Coolify has no applications available.');
+    $('coolifyDetails').hidden = !useConnectionFields;
+    $('coolifyDetailsText').textContent = useConnectionFields ? JSON.stringify(res, null, 2) : '';
+  } catch (err) {
+    if (request === coolifyOverviewRequest) $('coolifyOutput').textContent = err.message;
+  }
+}
+
+function openCoolifyDialog() {
+  $('coolifyDetails').hidden = true;
+  $('coolifyDetailsText').textContent = '';
+  $('dlgCoolify').showModal();
+  return loadCoolifyApps();
+}
+$('btnCoolify').addEventListener('click', openCoolifyDialog);
 $('btnCoolifyTest').addEventListener('click', async () => {
   try {
     const res = await api('POST', '/v1/coolify/test', coolifyBody());
     $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
   } catch (err) { $('coolifyOutput').textContent = err.message; }
 });
-$('btnCoolifyOverview').addEventListener('click', async () => {
+$('btnCoolifyOverview').addEventListener('click', () => loadCoolifyApps(true));
+$('coolifyAppChoice').addEventListener('change', () => {
+  $('btnLinkCoolify').disabled = !$('coolifyAppChoice').value;
+});
+$('btnLinkCoolify').addEventListener('click', async () => {
+  const project = state.selectedProject;
+  const app = coolifyApps.find(candidate => candidate.uuid === $('coolifyAppChoice').value);
+  if (!project || project !== coolifyAppsProject || !app || $('btnLinkCoolify').disabled) return;
+  $('btnLinkCoolify').disabled = true;
   try {
-    const res = await api('POST', '/v1/coolify/overview', coolifyBody());
-    const sel = $('coolifyAppSelect');
-    sel.textContent = '<option value="">— Select or enter App UUID —</option>';
-    const firstOpt = document.createElement('option');
-    firstOpt.value = '';
-    firstOpt.textContent = '— Select or enter App UUID —';
-    sel.textContent = '';
-    sel.appendChild(firstOpt);
-    const apps = res.applications || res.apps || [];
-    for (const a of apps) {
-      const opt = document.createElement('option');
-      opt.value = a.uuid || '';
-      opt.textContent = `${a.name || a.uuid} (${a.status || 'unknown'})`;
-      sel.appendChild(opt);
+    await api('POST', '/v1/coolify/link', {
+      project, app_uuid: app.uuid, app_name: app.name, fqdn: app.fqdn,
+      git_branch: app.git_branch, build_pack: app.build_pack, status: app.status,
+    });
+    if (project === state.selectedProject) await loadCoolifyApps();
+  } catch (err) {
+    if (project === state.selectedProject) {
+      $('coolifyOutput').textContent = err.message;
+      $('btnLinkCoolify').disabled = !$('coolifyAppChoice').value;
     }
-    if (res.linked?.app_uuid) {
-      $('coolifyAppUuid').value = res.linked.app_uuid;
-      sel.value = res.linked.app_uuid;
-    }
-    $('coolifyOutput').textContent = JSON.stringify(res, null, 2);
-  } catch (err) { $('coolifyOutput').textContent = err.message; }
+  }
 });
 $('btnCoolifyDeployments').addEventListener('click', async () => {
   try {

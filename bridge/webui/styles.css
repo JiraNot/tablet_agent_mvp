@@ -631,6 +631,29 @@ body {
   background: transparent;
 }
 
+.approval-card > div:first-child { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; }
+.approval-card .row-actions { flex-shrink: 0; }
+.approval-target {
+  margin: 4px 0;
+  padding: 6px 8px;
+  max-block-size: 7rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+#approvalInboxList .approval-card {
+  align-items: stretch;
+  flex-direction: column;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+#approvalInboxList .row-actions { justify-content: flex-end; }
+
 .composer {
   position: relative;
   inline-size: min(920px, 100%);
@@ -757,12 +780,31 @@ body {
   gap: 4px;
 }
 
+.file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px 10px;
+}
+
+.file-entry-actions {
+  max-width: 6em;
+}
+
 .file-row .nav-item {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.conversation-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.conversation-row .nav-item { flex: 1; min-width: 0; }
+.conversation-row select { max-width: 6em; }
 
 .file-download {
   text-decoration: none;
@@ -1394,3 +1436,21 @@ dialog.wide-dialog {
 .browser-request > p { margin: 0; }
 .browser-request-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .browser-request-actions > a { text-decoration: none; }
+.question-card { display: grid; gap: 12px; }
+.question-card fieldset { border: 0; display: grid; gap: 6px; padding: 0; min-width: 0; }
+.question-card legend { font-weight: 650; padding: 0 0 8px; overflow-wrap: anywhere; }
+.question-choice {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.question-choice:has(input:checked) { border-color: currentColor; }
+.question-choice small { display: block; color: var(--muted); }
+.question-card > label { display: grid; gap: 4px; }
+.question-card textarea { width: 100%; resize: vertical; }
+.md-body { user-select: text; }

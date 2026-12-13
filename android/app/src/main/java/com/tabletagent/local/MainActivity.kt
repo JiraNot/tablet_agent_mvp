@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -59,6 +60,8 @@ import com.tabletagent.local.ui.AionClaudeSidebar
 import com.tabletagent.local.ui.ClaudeCodeTopBar
 import com.tabletagent.local.ui.CodeEditorWithLineNumbers
 import com.tabletagent.local.ui.CoolifyDialog
+import com.tabletagent.local.ui.ApprovalsInboxDialog
+import com.tabletagent.local.ui.ApprovalRequestTarget
 import com.tabletagent.local.ui.GitHubUnifiedAccountCard
 import com.tabletagent.local.ui.SkillsDialog
 import com.tabletagent.local.ui.HapticFeedbackHelper
@@ -146,6 +149,9 @@ fun TabletAgentApp() {
     var online by remember { mutableStateOf(false) }
     var projects by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selectedProject by rememberSaveable { mutableStateOf("") }
+    var showArchivedConversations by remember(selectedProject) { mutableStateOf(false) }
+    var archivedConversations by remember(selectedProject) { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var conversationChangeInProgress by remember { mutableStateOf(false) }
     val repositories = projects.firstOrNull { it.optString("name") == selectedProject }
         ?.optJSONArray("repositories")
         ?.let { names -> List(names.length()) { names.getString(it) } }
@@ -166,6 +172,9 @@ fun TabletAgentApp() {
     var files by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var filesProject by remember { mutableStateOf("") }
     var fileDir by rememberSaveable { mutableStateOf(".") }
+    var filesDir by remember { mutableStateOf("") }
+    var filesRefresh by remember { mutableIntStateOf(0) }
+    var fileRequest by remember { mutableIntStateOf(0) }
     var fileName by remember { mutableStateOf("") }
     var fileBody by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
@@ -203,11 +212,13 @@ fun TabletAgentApp() {
     }
     var gitReviewDialog by remember { mutableStateOf(false) }
     var showCoolifyDialog by remember { mutableStateOf(false) }
+    var showApprovalsInbox by remember { mutableStateOf(false) }
     var showSkillsDialog by remember { mutableStateOf(false) }
     var showMcpDialog by remember { mutableStateOf(false) }
     var showSlmManagerDialog by remember { mutableStateOf(false) }
     var pickerExpanded by remember { mutableStateOf(false) }
-    var prompt by rememberSaveable { mutableStateOf("") }
+    val chatDrafts = remember(context) { ChatDrafts(context) }
+    var prompt by chatDrafts.conversation(selectedProject, selectedTask)
     var mode by rememberSaveable { mutableStateOf("plan") }
     var availableAgents by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selectedAgent by rememberSaveable { mutableStateOf("codex") }
@@ -348,6 +359,14 @@ fun TabletAgentApp() {
                         ) {
                             throw java.io.IOException("The APK version changed during download. Refresh and try again.")
                         }
+                        if (packageInfo.packageName == context.packageName) {
+                            val installed = context.packageManager.getPackageInfo(context.packageName, 0)
+                            val archiveCode = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(packageInfo)
+                            val installedCode = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(installed)
+                            if (archiveCode < installedCode) {
+                                throw java.io.IOException("This APK is Build $archiveCode. Build $installedCode is already installed.")
+                            }
+                        }
                         if (!pending.renameTo(latest)) throw java.io.IOException("Could not save the downloaded APK")
                         context.cacheDir.listFiles()?.forEach { file ->
                             if (file != latest && file.name.startsWith("install_") && file.extension == "apk") file.delete()
@@ -473,44 +492,90 @@ fun TabletAgentApp() {
         }
     }
 
-    val sendPromptHandler: suspend (String) -> Boolean = send@{ textToSend ->
+    suspend fun submitChatPrompt(textToSend: String, checkCoolify: Boolean = false): Boolean {
         val cleanText = textToSend.trim()
         val project = selectedProject
-        if (cleanText.isBlank() || !online || activeToken.isBlank() || project.isBlank()) return@send false
+        if (cleanText.isBlank() || !online || activeToken.isBlank() || project.isBlank()) return false
 
-        val originalDraft = prompt
         val originalConversation = selectedTask
-        val taskMode = mode
-        val taskId = try {
+        val draft = chatDrafts.conversation(project, originalConversation)
+        val originalDraft = draft.text
+        val taskMode = if (checkCoolify) "plan" else mode
+        val response = try {
             api.startTask(
                 project, cleanText, taskMode, selectedAgent,
                 if (selectedModel == "default") "" else selectedModel,
                 if (isNewChatMode) "" else originalConversation,
-            ).getString("id")
+                queueIfBusy = !checkCoolify && originalConversation.isNotBlank(),
+            )
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             notify(e)
-            return@send false
+            return false
         }
 
+        val taskId = response.getString("id")
+        if (!checkCoolify && draft.text == originalDraft) draft.text = ""
         if (selectedProject == project && selectedTask == originalConversation) {
+            if (checkCoolify && originalConversation.isBlank() && draft.text.isNotBlank()) {
+                val reportDraft = chatDrafts.conversation(project, taskId)
+                if (reportDraft.text.isBlank()) {
+                    reportDraft.text = draft.text
+                    draft.text = ""
+                }
+            }
             selectedTask = taskId
             isNewChatMode = false
-            if (prompt == originalDraft) prompt = ""
             error = ""
         }
-        runCatching { AgentForegroundService.start(context, taskId, project, taskMode.uppercase(), cleanText) }
-            .onFailure { notify(it) }
+        if (response.optBoolean("queued")) {
+            Toast.makeText(context, "Message queued", Toast.LENGTH_SHORT).show()
+        } else {
+            runCatching { AgentForegroundService.start(context, taskId, project, taskMode.uppercase(), cleanText) }
+                .onFailure { notify(it) }
+        }
         scope.launch {
             runCatching { api.tasks(project).objects() }.onSuccess { refreshed ->
                 if (selectedProject == project) tasks = refreshed
             }.onFailure { notify(it) }
         }
-        true
+        return true
+    }
+    val sendPromptHandler: suspend (String) -> Boolean = { submitChatPrompt(it) }
+    val clearChatQueue: (String) -> Unit = { taskId ->
+        val project = selectedProject
+        scope.launch {
+            runCatching {
+                api.clearChatQueue(taskId)
+                api.tasks(project).objects()
+            }.onSuccess { if (selectedProject == project) tasks = it }.onFailure { notify(it) }
+        }
     }
 
     var continuingBrowserRequest by remember { mutableStateOf(false) }
+    var answeringQuestion by remember { mutableStateOf(false) }
+    val onAnswerQuestion: (Long, Int?, String?) -> Unit = { seq, choice, answer ->
+        if (online && selectedTask.isNotBlank() && !answeringQuestion) {
+            val taskId = selectedTask
+            val project = selectedProject
+            answeringQuestion = true
+            scope.launch {
+                try {
+                    val task = api.answerQuestion(taskId, seq, choice, answer)
+                    if (choice != null || answer != null) {
+                        AgentForegroundService.start(context, taskId, project, task.optString("mode").uppercase(), "Continue after answer")
+                    }
+                    val refreshed = api.tasks(project).objects()
+                    if (selectedProject == project) tasks = refreshed
+                } catch (e: Exception) {
+                    notify(e)
+                } finally {
+                    answeringQuestion = false
+                }
+            }
+        }
+    }
     val onBrowserContinue: (Long) -> Unit = { seq ->
         if (online && selectedTask.isNotBlank() && !continuingBrowserRequest) {
             val taskId = selectedTask
@@ -527,6 +592,59 @@ fun TabletAgentApp() {
                     continuingBrowserRequest = false
                 }
             }
+        }
+    }
+
+    LaunchedEffect(selectedProject, showArchivedConversations, activeToken) {
+        val project = selectedProject
+        if (showArchivedConversations && project.isNotBlank() && activeToken.isNotBlank()) {
+            runCatching { api.tasks(project, archived = true).objects() }
+                .onSuccess { if (selectedProject == project) archivedConversations = it }
+                .onFailure { if (it !is kotlinx.coroutines.CancellationException) notify(it) }
+        }
+    }
+
+    fun manageConversation(taskId: String, archived: Boolean?) {
+        val project = selectedProject
+        if (conversationChangeInProgress || project.isBlank()) return
+        conversationChangeInProgress = true
+        scope.launch {
+            try {
+                if (archived == null) api.deleteConversation(taskId) else api.archiveConversation(taskId, archived)
+                if (selectedProject != project) return@launch
+                if (selectedTask == taskId) {
+                    selectedTask = ""
+                    isNewChatMode = true
+                    events = emptyList()
+                    eventCursor = 0
+                    liveStream = null
+                    approvals = emptyList()
+                }
+                val visible = api.tasks(project).objects()
+                val archivedRows = if (showArchivedConversations) api.tasks(project, archived = true).objects() else emptyList()
+                if (selectedProject == project) {
+                    tasks = visible
+                    if (showArchivedConversations) archivedConversations = archivedRows
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                notify(failure)
+            } finally {
+                conversationChangeInProgress = false
+            }
+        }
+    }
+
+    fun respondToChatApproval(approvalId: String, allow: Boolean) {
+        val taskId = selectedTask
+        if (approvals.none { it.optString("id") == approvalId && it.optString("task_id") == taskId }) return
+        scope.launch {
+            runCatching {
+                api.respondApproval(taskId, approvalId, allow)
+                val updated = api.approvals(taskId).objects()
+                if (selectedTask == taskId) approvals = updated
+            }.onFailure { notify(it) }
         }
     }
 
@@ -681,9 +799,12 @@ fun TabletAgentApp() {
                         }
 
                         if (selectedTask.isNotBlank()) {
+                            val eventTask = selectedTask
+                            val eventProject = selectedProject
                             var keepPaging = true
                             while (keepPaging) {
-                                val page = api.eventsPage(selectedTask, eventCursor)
+                                val page = api.eventsPage(eventTask, eventCursor)
+                                if (selectedTask != eventTask || selectedProject != eventProject) break
                                 val fresh = page.optJSONArray("events")?.objects() ?: emptyList()
                                 val gap = page.optBoolean("gap_detected", false)
                                 val prefix = if (gap) {
@@ -695,7 +816,7 @@ fun TabletAgentApp() {
                                     }
                                     val merged = events + prefix + fresh
                                     events = if (merged.size > 600) {
-                                        val importantKinds = setOf("user", "message", "thought", "reasoning", "error")
+                                        val importantKinds = setOf("user", "message", "thought", "reasoning", "error", "coolify_report", "user.question", "question.cancelled", "browser.request")
                                         val important = merged.filter { it.optString("kind").lowercase() in importantKinds }
                                         val others = merged.filter { it.optString("kind").lowercase() !in importantKinds }.takeLast(250)
                                         (important + others).sortedBy { it.optInt("seq", 0) }
@@ -706,9 +827,10 @@ fun TabletAgentApp() {
                                 liveStream = page.optJSONObject("live_stream")
                                 keepPaging = page.optBoolean("has_more", false) && fresh.isNotEmpty()
                             }
-                            if (activeTask != null || pollTick == 0) {
+                            if (selectedTask == eventTask && selectedProject == eventProject && (activeTask != null || pollTick == 0)) {
                                 runCatching {
-                                    val appArr = api.approvals(selectedTask)
+                                    val appArr = api.approvals(eventTask)
+                                    if (selectedTask != eventTask || selectedProject != eventProject) return@runCatching
                                     val appRaw = appArr.toString()
                                     if (appRaw != lastApprovalsRaw) {
                                         lastApprovalsRaw = appRaw
@@ -779,11 +901,12 @@ fun TabletAgentApp() {
         }
     }
 
-    LaunchedEffect(tab, selectedProject, fileDir) {
+    LaunchedEffect(tab, selectedProject, fileDir, filesRefresh, activeToken) {
         val project = selectedProject
+        val dir = fileDir
         if (tab == 3 && activeToken.isNotBlank() && project.isNotBlank()) {
-            runCatching { api.files(project, fileDir).objects() }
-                .onSuccess { files = it; filesProject = project }
+            runCatching { api.files(project, dir).objects() }
+                .onSuccess { files = it; filesProject = project; filesDir = dir }
                 .onFailure { notify(it) }
         }
     }
@@ -888,7 +1011,7 @@ fun TabletAgentApp() {
                                 }.onFailure { notify(it) }
                             }
                         },
-                        tasks = tasks,
+                        tasks = if (showArchivedConversations) archivedConversations else tasks,
                         selectedTask = selectedTask,
                         isNewChatMode = isNewChatMode,
                         onNewChat = {
@@ -898,6 +1021,10 @@ fun TabletAgentApp() {
                             selectedTask = tid; isNewChatMode = false
                             if (tab > 1) tab = 0
                         },
+                        showArchivedConversations = showArchivedConversations,
+                        onToggleArchivedConversations = { showArchivedConversations = !showArchivedConversations },
+                        onArchiveConversation = { manageConversation(it, !showArchivedConversations) },
+                        onDeleteConversation = { manageConversation(it, null) },
                         darkTheme = darkTheme,
                         onToggleTheme = { darkTheme = !darkTheme },
                         onOpenSettings = { settingsSection = 0; tab = 4 }
@@ -920,6 +1047,7 @@ fun TabletAgentApp() {
                         },
                         onOpenGit = { gitReviewInitialTab = 0; gitReviewDialog = true },
                         onOpenDevOps = { settingsSection = 5; tab = 4 },
+                        onOpenApprovals = { showApprovalsInbox = true },
                         onOpenCoolify = { showCoolifyDialog = true },
                         onOpenSkills = { showSkillsDialog = true },
                         onOpenMcp = { showMcpDialog = true },
@@ -1013,7 +1141,7 @@ fun TabletAgentApp() {
                                 tasks = tasks, selectedTask = selectedTask,
                                 isNewChatMode = isNewChatMode,
                                 onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
-                                events = events, approvals = approvals,
+                                events = events, approvals = approvals.filter { it.optString("task_id") == selectedTask },
                                 liveStream = liveStream,
                                 canRun = online && activeToken.isNotBlank() && selectedProject.isNotBlank(),
                                 onCancel = {
@@ -1025,22 +1153,8 @@ fun TabletAgentApp() {
                                         }.onFailure { notify(it) }
                                     }
                                 },
-                                onApprove = { aid ->
-                                    scope.launch {
-                                        runCatching {
-                                            api.respondApproval(selectedTask, aid, true)
-                                            approvals = api.approvals(selectedTask).objects()
-                                        }.onFailure { notify(it) }
-                                    }
-                                },
-                                onDeny = { aid ->
-                                    scope.launch {
-                                        runCatching {
-                                            api.respondApproval(selectedTask, aid, false)
-                                            approvals = api.approvals(selectedTask).objects()
-                                        }.onFailure { notify(it) }
-                                    }
-                                },
+                                onApprove = { respondToChatApproval(it, allow = true) },
+                                onDeny = { respondToChatApproval(it, allow = false) },
                                 gitStatus = commitStatus,
                                 onCommitClick = { gitReviewInitialTab = 0; gitReviewDialog = true },
                                 onPushClick = { gitReviewInitialTab = 1; gitReviewDialog = true },
@@ -1057,8 +1171,12 @@ fun TabletAgentApp() {
                                 onProceedPlan = proceedPlanHandler,
                                 onBrowserContinue = onBrowserContinue,
                                 continuingBrowserRequest = continuingBrowserRequest,
+                                onAnswerQuestion = onAnswerQuestion,
+                                answeringQuestion = answeringQuestion,
                                 loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
-                                onSendPrompt = sendPromptHandler
+                                onSendPrompt = sendPromptHandler,
+                                onClearChatQueue = clearChatQueue,
+                                onOpenCoolifyReport = { showCoolifyDialog = true },
                             )
                             1 -> BoxWithConstraints(Modifier.fillMaxSize()) {
                                 val density = LocalDensity.current
@@ -1095,7 +1213,7 @@ fun TabletAgentApp() {
                                             tasks = tasks, selectedTask = selectedTask,
                                             isNewChatMode = isNewChatMode,
                                             onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
-                                            events = events, approvals = approvals,
+                                            events = events, approvals = approvals.filter { it.optString("task_id") == selectedTask },
                                             liveStream = liveStream,
                                             canRun = online && activeToken.isNotBlank() && selectedProject.isNotBlank(),
                                             onCancel = {
@@ -1107,22 +1225,8 @@ fun TabletAgentApp() {
                                                     }.onFailure { notify(it) }
                                                 }
                                             },
-                                            onApprove = { aid ->
-                                                scope.launch {
-                                                    runCatching {
-                                                        api.respondApproval(selectedTask, aid, true)
-                                                        approvals = api.approvals(selectedTask).objects()
-                                                    }.onFailure { notify(it) }
-                                                }
-                                            },
-                                            onDeny = { aid ->
-                                                scope.launch {
-                                                    runCatching {
-                                                        api.respondApproval(selectedTask, aid, false)
-                                                        approvals = api.approvals(selectedTask).objects()
-                                                    }.onFailure { notify(it) }
-                                                }
-                                            },
+                                            onApprove = { respondToChatApproval(it, allow = true) },
+                                            onDeny = { respondToChatApproval(it, allow = false) },
                                             gitStatus = commitStatus,
                                             onCommitClick = { gitReviewInitialTab = 0; gitReviewDialog = true },
                                             onPushClick = { gitReviewInitialTab = 1; gitReviewDialog = true },
@@ -1139,8 +1243,12 @@ fun TabletAgentApp() {
                                             onProceedPlan = proceedPlanHandler,
                                             onBrowserContinue = onBrowserContinue,
                                             continuingBrowserRequest = continuingBrowserRequest,
+                                            onAnswerQuestion = onAnswerQuestion,
+                                            answeringQuestion = answeringQuestion,
                                             loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
-                                            onSendPrompt = sendPromptHandler
+                                            onSendPrompt = sendPromptHandler,
+                                            onClearChatQueue = clearChatQueue,
+                                            onOpenCoolifyReport = { showCoolifyDialog = true },
                                         )
                                     }
 
@@ -1219,17 +1327,38 @@ fun TabletAgentApp() {
                                 onStop = { changePreview(false) },
                                 enabled = online && selectedProject.isNotBlank()
                             )
-                            3 -> FilesScreen(if (filesProject == selectedProject) files else emptyList(), fileDir, fileName, fileBody,
-                                project = selectedProject, api = api,
-                                onFolder = { fileDir = it; fileName = "" },
-                                onDownload = ::downloadWorkspaceFile,
-                                onFile = { path -> scope.launch { runCatching { api.file(selectedProject, path) }
-                                    .onSuccess { fileName = path; fileBody = it.optString("content", "") }
-                                    .onFailure { notify(it) } } },
-                                onEdit = { fileBody = it },
-                                onSave = { scope.launch { runCatching { api.saveFile(selectedProject, fileName, fileBody) }
-                                    .onSuccess { error = "Saved $fileName" }
-                                    .onFailure { notify(it) } } })
+                            3 -> key(selectedProject) {
+                                FilesScreen(
+                                    if (filesProject == selectedProject && filesDir == fileDir) files else emptyList(),
+                                    fileDir, fileName, fileBody, project = selectedProject, api = api,
+                                    onFolder = { fileDir = it; fileRequest++ },
+                                    onDownload = ::downloadWorkspaceFile,
+                                    onFile = { path ->
+                                        val project = selectedProject
+                                        val request = ++fileRequest
+                                        scope.launch {
+                                            runCatching { api.file(project, path) }
+                                                .onSuccess {
+                                                    if (selectedProject == project && fileRequest == request) {
+                                                        fileName = path
+                                                        fileBody = it.optString("content")
+                                                    }
+                                                }
+                                                .onFailure { notify(it) }
+                                        }
+                                    },
+                                    onInvalidated = { path ->
+                                        fileRequest++
+                                        if (fileName == path || fileName.startsWith("$path/")) {
+                                            fileName = ""
+                                            fileBody = ""
+                                        }
+                                    },
+                                    onRefresh = { filesRefresh++ },
+                                    onMessage = { error = it },
+                                    onError = { notify(it) },
+                                )
+                            }
                             4 -> SettingsScreen(
                     section = settingsSection,
                     deviceDiagnostics = deviceDiagnostics,
@@ -1840,6 +1969,11 @@ fun TabletAgentApp() {
             notify = notify
         )
     }
+    if (showApprovalsInbox) {
+        ApprovalsInboxDialog(api, onDismiss = { showApprovalsInbox = false }) { taskId, approvalId ->
+            if (taskId == selectedTask) approvals = approvals.filterNot { it.optString("id") == approvalId }
+        }
+    }
     if (showCoolifyDialog) {
         CoolifyDialog(
             api = api,
@@ -1848,6 +1982,11 @@ fun TabletAgentApp() {
             onOpenSettings = {
                 showCoolifyDialog = false
                 tab = 4
+            },
+            onCheckInChat = {
+                showCoolifyDialog = false
+                tab = 0
+                scope.launch { submitChatPrompt("/coolify", checkCoolify = true) }
             },
             onSendDeployPrompt = { deployPrompt ->
                 showCoolifyDialog = false
@@ -1983,11 +2122,7 @@ private fun AgentScreen(prompt: String, onPrompt: (String) -> Unit, mode: String
                         )
                     }
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        pendingApproval.optString("target"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer
-                    )
+                    ApprovalRequestTarget(pendingApproval.optString("target"))
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(onClick = { onDeny(pendingApproval.optString("id")) }) {
@@ -2661,19 +2796,35 @@ private fun LocalPreview(
     })
 }
 
+private enum class FileAction(val wireName: String, val title: String) {
+    OpenEnv("open_env", ".env"),
+    CreateFile("create_file", "New file"),
+    CreateFolder("create_folder", "New folder"),
+    Rename("rename", "Rename"),
+    Delete("delete", "Delete")
+}
+
+private data class FileActionRequest(val action: FileAction, val path: String)
+
+private fun isEnvironmentPath(path: String) = path.split('/').any {
+    it.equals(".env", ignoreCase = true) || it.startsWith(".env.", ignoreCase = true)
+}
+
 @Composable
 private fun FilesScreen(
     files: List<JSONObject>,
     dir: String,
     selected: String,
     body: String,
-    project: String = "",
-    api: LocalApi? = null,
+    project: String,
+    api: LocalApi,
     onFolder: (String) -> Unit,
     onFile: (String) -> Unit,
     onDownload: (String) -> Unit,
-    onEdit: (String) -> Unit,
-    onSave: () -> Unit
+    onInvalidated: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onMessage: (String) -> Unit,
+    onError: (Throwable) -> Unit
 ) {
     var openTabs by rememberSaveable { mutableStateOf(if (selected.isNotBlank()) listOf(selected) else emptyList()) }
     var activeTab by rememberSaveable { mutableStateOf(selected) }
@@ -2682,7 +2833,11 @@ private fun FilesScreen(
     var showExplorer by rememberSaveable { mutableStateOf(true) }
     val tabBodies = remember { mutableStateMapOf<String, String>() }
     val scope = rememberCoroutineScope()
-    var maskSecrets by rememberSaveable { mutableStateOf(true) }
+    var maskSecrets by remember(activeTab) { mutableStateOf(true) }
+    var fileAction by remember(dir) { mutableStateOf<FileActionRequest?>(null) }
+    var entryName by remember { mutableStateOf("") }
+    var changingEntry by remember { mutableStateOf(false) }
+    val currentDir by rememberUpdatedState(dir)
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
 
@@ -2698,28 +2853,16 @@ private fun FilesScreen(
     }
 
     fun openFileInTab(path: String) {
-        scope.launch {
-            if (!openTabs.contains(path)) {
-                openTabs = openTabs + path
-            }
-            activeTab = path
-            if (!tabBodies.containsKey(path) && api != null && project.isNotBlank()) {
-                runCatching {
-                    val res = api.file(project, path)
-                    tabBodies[path] = res.optString("content", "")
-                }
-            }
-            onFile(path)
-        }
+        if (path in tabBodies) activeTab = path else onFile(path)
     }
 
-    fun closeTab(path: String) {
+    fun closeTab(path: String, invalidate: Boolean = true) {
         val nextTabs = openTabs.filter { it != path }
+        if (invalidate) onInvalidated(path)
         openTabs = nextTabs
         tabBodies.remove(path)
         if (activeTab == path) {
             activeTab = nextTabs.lastOrNull() ?: ""
-            if (activeTab.isNotBlank()) onFile(activeTab)
         }
         if (splitTab == path) {
             splitTab = nextTabs.firstOrNull { it != activeTab }
@@ -2727,14 +2870,72 @@ private fun FilesScreen(
     }
 
     fun saveTabContent(path: String, content: String) {
-        if (api != null && project.isNotBlank()) {
-            scope.launch {
-                runCatching {
-                    api.saveFile(project, path, content)
+        if (project.isBlank() || path.isBlank() || path !in tabBodies) return
+        scope.launch {
+            runCatching { api.saveFile(project, path, content) }
+                .onSuccess { onMessage("Saved $path") }
+                .onFailure(onError)
+        }
+    }
+
+    fun manageEntry(action: FileAction, path: String, name: String? = null) {
+        if (changingEntry || project.isBlank()) return
+        changingEntry = true
+        val origin = dir
+        scope.launch {
+            try {
+                val result = api.manageFile(project, action.wireName, path, name)
+                if (action == FileAction.Rename || action == FileAction.Delete) {
+                    onInvalidated(path)
+                    openTabs.filter { it == path || it.startsWith("$path/") }.forEach { closeTab(it, invalidate = false) }
                 }
+                onRefresh()
+                if (origin == currentDir && (action == FileAction.CreateFile || action == FileAction.OpenEnv)) {
+                    openFileInTab(result.getString("path"))
+                }
+            } catch (ex: kotlinx.coroutines.CancellationException) {
+                throw ex
+            } catch (ex: Exception) {
+                onError(ex)
+            } finally {
+                changingEntry = false
             }
         }
-        if (path == selected) onSave()
+    }
+
+    fun chooseAction(action: FileAction, path: String = "") {
+        entryName = if (action == FileAction.Rename) path.substringAfterLast('/') else ""
+        fileAction = FileActionRequest(action, path)
+    }
+
+    fileAction?.let { request ->
+        val deleting = request.action == FileAction.Delete
+        val newName = entryName.trim()
+        val validName = newName.isNotEmpty() && '/' !in newName && newName !in listOf(".", "..")
+        AlertDialog(
+            onDismissRequest = { fileAction = null },
+            title = { Text(request.action.title) },
+            text = {
+                if (deleting) {
+                    Text("Delete ${request.path}? Only empty folders can be deleted.")
+                } else {
+                    OutlinedTextField(entryName, { entryName = it }, singleLine = true, label = { Text("Name") })
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = deleting || validName, onClick = {
+                    fileAction = null
+                    when (request.action) {
+                        FileAction.Delete -> manageEntry(request.action, request.path)
+                        FileAction.Rename -> if (newName != request.path.substringAfterLast('/')) {
+                            manageEntry(request.action, request.path, newName)
+                        }
+                        else -> manageEntry(request.action, if (dir == ".") newName else "$dir/$newName")
+                    }
+                }) { Text(if (deleting) "Delete" else "Confirm") }
+            },
+            dismissButton = { TextButton(onClick = { fileAction = null }) { Text("Cancel") } }
+        )
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -2775,8 +2976,7 @@ private fun FilesScreen(
                             color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                             border = BorderStroke(1.dp, if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier.clickable {
-                                activeTab = tabPath
-                                onFile(tabPath)
+                                openFileInTab(tabPath)
                             }
                         ) {
                             Row(
@@ -2836,12 +3036,13 @@ private fun FilesScreen(
         }
 
         // Main Editor Body
+        val secondPath = splitTab ?: openTabs.firstOrNull { it != activeTab }.orEmpty()
         Row(Modifier.weight(1f).fillMaxWidth()) {
             // Collapsible Left File Explorer Drawer
             if (showExplorer) {
                 Column(Modifier.width(260.dp).fillMaxHeight().padding(end = 8.dp)) {
                     // Global Search (Grep)
-                    if (api != null && project.isNotBlank()) {
+                    if (project.isNotBlank()) {
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { q ->
@@ -2894,6 +3095,19 @@ private fun FilesScreen(
                         }
                     }
 
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                        TextButton(enabled = !changingEntry && project.isNotBlank(), onClick = {
+                            val path = if (dir == ".") ".env" else "$dir/.env"
+                            manageEntry(FileAction.OpenEnv, path)
+                        }) { Text(".env") }
+                        TextButton(enabled = !changingEntry && project.isNotBlank(), onClick = {
+                            chooseAction(FileAction.CreateFile)
+                        }) { Text("New file") }
+                        TextButton(enabled = !changingEntry && project.isNotBlank(), onClick = {
+                            chooseAction(FileAction.CreateFolder)
+                        }) { Text("New folder") }
+                    }
+
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
                         Text(dir, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f), maxLines = 1)
                         if (dir != ".") {
@@ -2910,25 +3124,33 @@ private fun FilesScreen(
                             val path = f.optString("path")
                             val clipboard = LocalClipboardManager.current
                             val open = { if (isDir) onFolder(path) else openFileInTab(path) }
+                            var actionsOpen by remember { mutableStateOf(false) }
+                            val fileMenu: @Composable (() -> Unit) -> Unit = { dismiss ->
+                                DropdownMenuItem(text = { Text("Copy path") }, onClick = {
+                                    clipboard.setText(AnnotatedString(path))
+                                    dismiss()
+                                })
+                                if (!isEnvironmentPath(path)) {
+                                    DropdownMenuItem(text = { Text("Rename") }, enabled = !changingEntry, onClick = {
+                                        dismiss()
+                                        chooseAction(FileAction.Rename, path)
+                                    })
+                                }
+                                DropdownMenuItem(text = { Text("Delete") }, enabled = !changingEntry, onClick = {
+                                    dismiss()
+                                    chooseAction(FileAction.Delete, path)
+                                })
+                                if (f.optBoolean("downloadable")) {
+                                    DropdownMenuItem(text = { Text("Download") }, onClick = {
+                                        dismiss()
+                                        onDownload(path)
+                                    })
+                                }
+                            }
                             WorkspaceContextMenu(
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = open,
-                                menu = { dismiss ->
-                                    DropdownMenuItem(text = { Text(if (isDir) "Open folder" else "Open file") }, onClick = {
-                                        dismiss()
-                                        open()
-                                    })
-                                    DropdownMenuItem(text = { Text("Copy path") }, onClick = {
-                                        clipboard.setText(AnnotatedString(path))
-                                        dismiss()
-                                    })
-                                    if (f.optBoolean("downloadable")) {
-                                        DropdownMenuItem(text = { Text("Download") }, onClick = {
-                                            dismiss()
-                                            onDownload(path)
-                                        })
-                                    }
-                                }
+                                menu = fileMenu
                             ) {
                                 Row(
                                     Modifier.fillMaxWidth().padding(vertical = 6.dp, horizontal = 4.dp),
@@ -2941,6 +3163,14 @@ private fun FilesScreen(
                                     if (f.optBoolean("downloadable")) {
                                         IconButton(onClick = { onDownload(path) }) {
                                             Icon(Icons.Default.Download, "Download ${f.optString("name")}")
+                                        }
+                                    }
+                                    Box {
+                                        IconButton(onClick = { actionsOpen = true }) {
+                                            Icon(Icons.Default.MoreVert, "Actions for ${f.optString("name")}")
+                                        }
+                                        DropdownMenu(expanded = actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                                            fileMenu { actionsOpen = false }
                                         }
                                     }
                                 }
@@ -2962,10 +3192,10 @@ private fun FilesScreen(
                         Text("Select a file from the explorer or search to edit", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-            } else if (!isSplitView) {
+            } else if (!isSplitView || secondPath.isBlank() || isEnvironmentPath(activeTab) || isEnvironmentPath(secondPath)) {
                 // Single Full Width Editor Pane
-                val currentContent = tabBodies[activeTab] ?: body
-                val isEnv = activeTab.substringAfterLast('/').startsWith(".env")
+                val currentContent = tabBodies[activeTab].orEmpty()
+                val isEnv = isEnvironmentPath(activeTab)
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
@@ -2978,10 +3208,11 @@ private fun FilesScreen(
                                 TextButton(onClick = { maskSecrets = !maskSecrets }) {
                                     Icon(if (maskSecrets) Icons.Default.Visibility else Icons.Default.VisibilityOff, null, Modifier.size(14.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text(if (maskSecrets) "Reveal" else "Mask", fontSize = 11.sp)
+                                    Text(if (maskSecrets) "Edit values" else "Hide values", fontSize = 11.sp)
                                 }
                             }
                             Button(
+                                enabled = !isEnv || !maskSecrets,
                                 onClick = { saveTabContent(activeTab, currentContent) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 modifier = Modifier.height(30.dp)
@@ -2992,39 +3223,31 @@ private fun FilesScreen(
                             }
                         }
                     }
-                    val displayValue = if (isEnv && maskSecrets) {
-                        currentContent.lines().joinToString("\n") { line ->
-                            if (line.contains('=') && !line.trimStart().startsWith('#')) {
-                                line.substringBefore('=') + "=••••••••••••"
-                            } else line
-                        }
-                    } else currentContent
+                    val displayValue = if (isEnv && maskSecrets) "# Values hidden. Select Edit values." else currentContent
 
                     CodeEditorWithLineNumbers(
                         value = displayValue,
                         onValueChange = { newVal ->
                             if (!isEnv || !maskSecrets) {
                                 tabBodies[activeTab] = newVal
-                                if (activeTab == selected) onEdit(newVal)
                             }
                         },
                         filePath = activeTab,
                         readOnly = isEnv && maskSecrets,
                         modifier = Modifier.weight(1f).fillMaxWidth()
                     )
-                    KeyboardAccessoryBar(
+                    if (!isEnv || !maskSecrets) KeyboardAccessoryBar(
                         onInsertText = { insertText ->
                             val current = tabBodies[activeTab] ?: body
                             val updated = current + insertText
                             tabBodies[activeTab] = updated
-                            if (activeTab == selected) onEdit(updated)
                         }
                     )
                 }
             } else {
                 // 2-Column Split-View Side-by-Side Editors
-                val pane1Content = tabBodies[activeTab] ?: body
-                val pane2Path = splitTab ?: openTabs.firstOrNull { it != activeTab } ?: activeTab
+                val pane1Content = tabBodies[activeTab].orEmpty()
+                val pane2Path = secondPath
                 val pane2Content = tabBodies[pane2Path] ?: ""
 
                 Row(Modifier.weight(1f).fillMaxHeight(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3046,7 +3269,6 @@ private fun FilesScreen(
                             value = pane1Content,
                             onValueChange = { newVal ->
                                 tabBodies[activeTab] = newVal
-                                if (activeTab == selected) onEdit(newVal)
                             },
                             filePath = activeTab,
                             modifier = Modifier.fillMaxSize()
@@ -4713,7 +4935,12 @@ fun GitReviewDialog(
 
     if (showPushDialog) {
         val ctx = LocalContext.current
-        val hasGh = SecureSecrets.hasKey(ctx, SecureSecrets.KEY_GITHUB)
+        val hasDeviceGitHub = SecureSecrets.hasKey(ctx, SecureSecrets.KEY_GITHUB)
+        val hasServerGitHub = statusObj?.optBoolean("github_auth_configured") == true
+        val hasGh = hasDeviceGitHub || hasServerGitHub
+        val originTracking = statusObj?.optJSONObject("origin_tracking")?.takeIf { it.optString("branch") == currentBranch }
+        val originBehind = originTracking?.optInt("behind") ?: 0
+        val needsIntegration = !createNewRepoMode && originBehind > 0
         val ghUser = SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB_USER)
         var pushError by remember(showPushDialog) { mutableStateOf("") }
 
@@ -4745,7 +4972,11 @@ fun GitReviewDialog(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Icon(Icons.Default.CheckCircle, null, tint = Color(0xFF10B981), modifier = Modifier.size(14.dp))
-                                Text("GitHub Account: @${ghUser.ifBlank { "authorized" }}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF10B981))
+                                Text(
+                                    if (hasDeviceGitHub) "GitHub account: @${ghUser.ifBlank { "authorized" }}"
+                                    else "GitHub is configured on the Bridge",
+                                    fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF10B981)
+                                )
                             }
                         }
                     } else {
@@ -4801,6 +5032,12 @@ fun GitReviewDialog(
                         Text("Branch: ${currentBranch.ifBlank { "HEAD" }} -> origin", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         if (originUrl.isNotBlank()) {
                             Text("Remote: $originUrl", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (originTracking != null) {
+                            Text("Last fetched origin/$currentBranch · Ahead ${originTracking.optInt("ahead")} · Behind $originBehind")
+                        }
+                        if (needsIntegration) {
+                            Text("Review and integrate the remote commits before pushing.", color = MaterialTheme.colorScheme.error)
                         }
                         Text("Pushes strictly over secure loopback authorization. Force-push is disabled.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
@@ -4882,7 +5119,7 @@ fun GitReviewDialog(
                             }
                         }
                     },
-                    enabled = !pushing && hasGh && (!createNewRepoMode || newRepoName.isNotBlank()),
+                    enabled = !pushing && hasGh && !needsIntegration && (!createNewRepoMode || newRepoName.isNotBlank()),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
                 ) {
                     if (pushing) {

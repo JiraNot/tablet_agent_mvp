@@ -216,6 +216,121 @@ class ApprovalsTests(unittest.TestCase):
         self.assertFalse(any(event['kind'] == 'browser.request' for event in self.core.events(task_id)))
         self.assertFalse(any('private-example' in event['message'] for event in self.core.events(task_id)))
 
+    def test_question_waits_for_one_answer_then_resumes_same_task(self):
+        from unittest.mock import patch
+        with patch.object(self.core, '_worker'):
+            task = self.core.start_task('proj', 'Choose a layout', mode='plan')
+            tid = task['id']
+            directive = 'USER_QUESTION: {"question":"Which layout?","options":["Wide","Compact"],"recommended":1,"reason":"Fits on phones"}'
+            self.core.append(tid, 'message', directive)
+            verification = self.core._interaction_wait_message(tid)
+            self.assertEqual(verification, 'Waiting for your answer.')
+            self.core.set_status(tid, 'NEEDS_VERIFICATION', result=directive, verification=verification)
+            self.assertEqual(self.core.task(tid)['status'], 'NEEDS_VERIFICATION')
+            self.assertEqual(self.core.task(tid)['result'], '')
+            event = next(row for row in self.core.events(tid) if row['kind'] == 'user.question')
+            self.assertEqual(json.loads(event['message'])['recommended'], 1)
+            with self.assertRaises(BridgeError) as blocked:
+                self.core.start_task('proj', 'Skip it', mode='plan', task_id=tid)
+            self.assertEqual(blocked.exception.status, 409)
+            with self.assertRaises(BridgeError):
+                self.core.answer_question(tid, {'request_seq': event['seq'], 'choice': 2})
+            resumed = self.core.answer_question(tid, {'request_seq': event['seq'], 'choice': 1})
+            self.assertEqual(resumed['id'], tid)
+            self.assertEqual(resumed['status'], 'QUEUED')
+            self.assertEqual([row['message'] for row in self.core.events(tid) if row['kind'] == 'user'],
+                             ['Question: Which layout?\nUser answer: Compact'])
+            with self.assertRaises(BridgeError) as duplicate:
+                self.core.answer_question(tid, {'request_seq': event['seq'], 'choice': 1})
+            self.assertEqual(duplicate.exception.status, 409)
+
+    def test_build_question_pauses_before_verification_and_after_worker_cleanup(self):
+        from unittest.mock import patch
+
+        def run(task_id, *args, **kwargs):
+            text = 'USER_QUESTION: {"question":"Which target?"}'
+            self.core.append(task_id, 'message', text)
+            return 0, text
+
+        def cleanup(project, task_id):
+            self.assertEqual(self.core.task(task_id)['status'], 'EXECUTING')
+
+        with patch.object(self.core.adapters['codex'], 'is_available', return_value=True), \
+                patch.object(self.core, '_run', side_effect=run), \
+                patch.object(self.core, 'cleanup_worktree', side_effect=cleanup) as cleaned, \
+                patch.object(self.core, '_detect_verify_command') as verifier:
+            tid = self.core.start_task('proj', '/grill-me Pick target', mode='build')['id']
+            for _ in range(150):
+                if self.core.task(tid)['status'] == 'NEEDS_VERIFICATION':
+                    break
+                time.sleep(0.01)
+            task = self.core.task(tid)
+            self.assertEqual(task['verification'], 'Waiting for your answer.')
+            self.assertEqual(task['status'], 'NEEDS_VERIFICATION')
+            self.assertNotIn('USER_QUESTION', task['result'])
+            cleaned.assert_called_once_with('proj', tid)
+            verifier.assert_not_called()
+
+    def test_question_freeform_cancel_and_fenced_examples(self):
+        from unittest.mock import patch
+        directive = 'USER_QUESTION: {"question":"What size?"}'
+        with patch.object(self.core, '_worker'):
+            for decision in ({'answer': '72 pixels'}, {'cancel': True}):
+                tid = self.core.start_task('proj', 'Fixture question', mode='plan')['id']
+                self.core.append(tid, 'message', '```json\n' + directive + '\n```')
+                self.assertFalse(any(e['kind'] == 'user.question' for e in self.core.events(tid)))
+                self.core.append(tid, 'message', directive)
+                verification = self.core._interaction_wait_message(tid)
+                self.assertTrue(verification)
+                self.core.set_status(tid, 'NEEDS_VERIFICATION', verification=verification)
+                event = next(e for e in self.core.events(tid) if e['kind'] == 'user.question')
+                result = self.core.answer_question(tid, {'request_seq': event['seq'], **decision})
+                self.assertEqual(result['status'], 'CANCELLED' if 'cancel' in decision else 'QUEUED')
+
+    def test_inbox_uses_live_requests_across_projects_and_rejects_wrong_task(self):
+        server, core = create_server(self.root / 'inbox', 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_address[1]}'
+        for project in ('one', 'two', 'expired'):
+            core.create_project(project)
+            with core._db() as db:
+                db.execute(
+                    'INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+                    (project, project, 'Fixture', 'codex', 'build', 'EXECUTING', time.time(), time.time()),
+                )
+        outcomes = {}
+        threads = []
+        for project, timeout in [('expired', 0), ('one', 3), ('two', 3)]:
+            def ask(project=project, timeout=timeout):
+                outcomes[project] = core.request_approval(project, 'command_execution', 'echo API_KEY=fixture-secret', timeout)
+            worker = threading.Thread(target=ask)
+            worker.start()
+            threads.append(worker)
+        deadline = time.monotonic() + 2
+        while len(core.pending_approvals()) < 2 and time.monotonic() < deadline:
+            time.sleep(.01)
+        path = base + '/v1/approvals/pending'
+        with self.assertRaises(HTTPError) as unauthenticated:
+            urlopen(path, timeout=3)
+        self.assertEqual(unauthenticated.exception.code, 401)
+        unauthenticated.exception.close()
+        with urlopen(Request(path, headers={'Authorization': 'Bearer ' + core.token}), timeout=3) as response:
+            rows = json.load(response)['approvals']
+        self.assertEqual({row['project'] for row in rows}, {'one', 'two'})
+        self.assertNotIn('fixture-secret', json.dumps(rows))
+        one, two = sorted(rows, key=lambda row: row['project'])
+        with self.assertRaises(BridgeError) as wrong_task:
+            core.resolve_approval('two', one['id'], 'allow')
+        self.assertEqual(wrong_task.exception.status, 404)
+        self.assertEqual(core.resolve_approval('one', one['id'], 'deny')['status'], 'DENIED')
+        self.assertEqual(core.resolve_approval('one', one['id'], 'allow')['status'], 'DENIED')
+        self.assertEqual(core.resolve_approval('two', two['id'], 'allow')['status'], 'ALLOWED')
+        for worker in threads:
+            worker.join(timeout=3)
+        self.assertEqual(outcomes, {'one': False, 'two': True, 'expired': False})
+        self.assertEqual(core.pending_approvals(), [])
 
 if __name__ == '__main__':
     unittest.main()

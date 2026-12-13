@@ -37,6 +37,7 @@
           <span>Conversations</span>
           <span class="count-pill" id="taskCount">0</span>
         </div>
+        <button type="button" class="chip-btn" id="btnArchivedConversations" aria-pressed="false">Archived conversations</button>
         <ul class="nav-list" id="taskList"></ul>
       </div>
 
@@ -69,6 +70,7 @@
             <button type="button" class="chip-btn" id="btnSplitView" title="Side-by-side Chat + Preview" aria-pressed="false">◫ Split</button>
           </div>
           <div class="tool-buttons">
+            <button type="button" class="chip-btn" id="btnApprovalsInbox">Approvals</button>
             <label id="repositoryPicker" hidden>Repository <select id="repositorySelect"></select></label>
             <button type="button" class="chip-btn" id="btnInstructions">AGENTS.md</button>
             <button type="button" class="chip-btn" id="btnMemory">Memory</button>
@@ -120,9 +122,11 @@
             <form class="composer" id="composerForm">
               <div class="slash-popover" id="slashPopover" hidden></div>
               <div class="attachments-row" id="attachmentsRow" hidden></div>
+              <button type="button" class="ghost-btn" id="btnChatQueue" hidden></button>
               <textarea id="promptInput" rows="2" placeholder="Ask Codex or Claude CLI… (type / for skills)" aria-label="Prompt"></textarea>
               <div class="composer-controls">
                 <div class="composer-left">
+                  <button type="button" class="chip-btn" id="btnCheckCoolify">Check Coolify</button>
                   <label class="icon-btn file-label" title="Attach file or image">
                     +
                     <input type="file" id="fileAttachInput" hidden multiple>
@@ -166,6 +170,11 @@
               <div class="file-search-bar">
                 <input type="search" id="fileSearchInput" placeholder="Search files or text…" aria-label="Search files">
               </div>
+              <div class="file-actions">
+                <button type="button" class="chip-btn" id="btnOpenEnv">.env</button>
+                <button type="button" class="chip-btn" id="btnNewFile">New file</button>
+                <button type="button" class="chip-btn" id="btnNewFolder">New folder</button>
+              </div>
               <ul class="file-list" id="fileList"></ul>
             </div>
             <div class="pane-main">
@@ -175,12 +184,13 @@
                   <span class="badge-pill" id="fileEditorMeta" hidden></span>
                 </div>
                 <div class="row-actions">
+                  <button type="button" class="chip-btn" id="btnRevealEnv" hidden>Edit values</button>
                   <button type="button" class="primary-btn small" id="btnSaveFile" disabled>Save</button>
                 </div>
               </div>
               <div class="editor-with-lines">
                 <pre class="editor-gutter" id="fileEditorGutter" aria-hidden="true">1</pre>
-                <textarea class="code-editor" id="fileEditor" spellcheck="false" aria-label="File editor"></textarea>
+              <textarea class="code-editor" id="fileEditor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="File editor" readonly></textarea>
               </div>
             </div>
           </div>
@@ -410,6 +420,20 @@
     </div>
   </dialog>
 
+  <dialog id="dlgApprovals" class="wide-dialog" aria-labelledby="dlgApprovalsTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgApprovalsTitle">Pending approvals</h1>
+        <button type="button" class="icon-btn" data-close="dlgApprovals" aria-label="Close">✕</button>
+      </div>
+      <div class="row-actions">
+        <button type="button" class="chip-btn" id="btnRefreshApprovals">Refresh</button>
+        <span id="approvalInboxStatus" role="status"></span>
+      </div>
+      <div id="approvalInboxList" class="stack-list"></div>
+    </div>
+  </dialog>
+
   <!-- COOLIFY DIALOG -->
   <dialog id="dlgCoolify" class="wide-dialog" aria-labelledby="dlgCoolifyTitle">
     <div class="modal-box">
@@ -441,7 +465,15 @@
           <button type="button" class="chip-btn" id="btnCoolifySync">Sync Runtime</button>
         </div>
       </div>
-      <pre class="mono-box" id="coolifyOutput">Configure Coolify URL &amp; Token above or save them in Settings.</pre>
+      <div class="row-actions" id="coolifyLinkActions" hidden>
+        <select id="coolifyAppChoice" aria-label="Coolify application"></select>
+        <button type="button" class="chip-btn" id="btnLinkCoolify" disabled>Link to project</button>
+      </div>
+      <p id="coolifyOutput" role="status"></p>
+      <details id="coolifyDetails" hidden>
+        <summary>Application and database details</summary>
+        <pre class="mono-box" id="coolifyDetailsText"></pre>
+      </details>
     </div>
   </dialog>
 

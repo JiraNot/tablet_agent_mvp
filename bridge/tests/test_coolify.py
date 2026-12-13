@@ -2,6 +2,7 @@ import io
 import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,6 +18,60 @@ class CoolifyIntegrationTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_chat_report_reads_only_the_linked_app_and_never_replays_raw_logs(self):
+        self.core.create_project('demo')
+        self.core.create_project('other')
+        self.core.coolify_link('demo', 'demo_app')
+        self.core.coolify_link('other', 'other_app')
+        deployments = {'deployments': [
+            {'deployment_uuid': 'older', 'created_at': '2026-12-11T01:00:00Z', 'status': 'finished'},
+            {'deployment_uuid': 'latest', 'created_at': '2026-12-12T01:00:00Z', 'status': 'failed'},
+        ]}
+        logs = {'logs': [{'output': 'failed to read Dockerfile\nfixture-private-text'}]}
+        with mock.patch.object(self.core, '_coolify_request', side_effect=[deployments, logs]) as request, \
+             mock.patch.object(self.core.adapters['codex'], 'is_available') as adapter:
+            task = self.core.start_task('demo', 'ทำไม deploy ล่าสุดล้ม?', use_worktree=True)
+            report = self.wait_for_chat_report(task['id'])
+            self.assertEqual(report['status'], 'COMPLETED')
+            self.assertIn('Check the Dockerfile path', report['result'])
+            self.assertNotIn('fixture-private-text', json.dumps(self.core.events(task['id'])))
+            self.assertNotIn('fixture-private-text', report['result'])
+            self.assertEqual([call.args[2] for call in request.call_args_list],
+                             ['/deployments/applications/demo_app', '/deployments/latest'])
+            adapter.assert_not_called()
+
+    def wait_for_chat_report(self, task_id):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            task = self.core.task(task_id)
+            if task['status'] in ('COMPLETED', 'FAILED', 'BLOCKED_SETUP'):
+                return task
+            time.sleep(.02)
+        self.fail('Coolify report did not finish')
+
+    def test_chat_report_handles_unlinked_empty_success_and_api_errors(self):
+        self.core.create_project('demo')
+        with mock.patch.object(self.core, '_coolify_request', return_value=[]):
+            first = self.wait_for_chat_report(self.core.start_task('demo', '/coolify')['id'])
+        self.assertIn('no linked app', first['result'])
+        self.core.coolify_link('demo', 'demo_app')
+        with mock.patch.object(self.core, '_coolify_request', side_effect=BridgeError('fixture-private-error', 502)):
+            failed = self.wait_for_chat_report(self.core.start_task('demo', '/coolify', task_id=first['id'])['id'])
+        self.assertEqual(failed['status'], 'FAILED')
+        self.assertIn('could not be checked', failed['error'])
+        self.assertNotIn('fixture-private-error', json.dumps(self.core.events(first['id'])))
+        for deployments, detail in [
+            ([], 'no deployments'),
+            ([{'uuid': 'newest', 'status': 'finished'}], 'Finished'),
+        ]:
+            with self.subTest(detail=detail), mock.patch.object(
+                self.core, '_coolify_request', return_value=deployments
+            ) as request:
+                report = self.wait_for_chat_report(self.core.start_task('demo', '/coolify status')['id'])
+                self.assertIn(detail, report['result'])
+                request.assert_called_once()
+        self.assertFalse(self.core._is_coolify_report_prompt('Check Coolify and deploy the app'))
 
     def test_coolify_base_url_validation(self):
         self.assertEqual(

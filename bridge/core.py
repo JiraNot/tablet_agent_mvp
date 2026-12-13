@@ -4,6 +4,7 @@ This is a self-contained Android MVP bridge, not a production multi-tenant servi
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -29,6 +30,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 ALLOWED_MODES = {'plan', 'build'}
+COOLIFY_REPORT_PROMPTS = {
+    '/coolify', '/coolify status', '/coolify logs',
+    'check coolify', 'check coolify status', 'coolify status', 'coolify logs',
+    'why did the latest deploy fail', 'why did the latest deployment fail',
+    'เช็ค coolify', 'เช็ก coolify', 'ตรวจสถานะ coolify', 'ดู log coolify',
+    'ทำไม deploy ล่าสุดล้ม', 'ทำไม deploy ล่าสุดล้มเหลว',
+}
 TERMINAL = {'PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED', 'CANCELLED', 'BLOCKED_SETUP', 'INTERRUPTED'}
 MAX_LOG_CHARS = 6000
 MAX_FILE_BYTES = 256 * 1024
@@ -556,8 +564,9 @@ class LocalCore:
         self.thread_candidates: dict[str, str] = {}
         self.previews: dict[str, dict[str, Any]] = {}
         self.terminals: dict[str, dict[str, Any]] = {}
-        self.approval_events: dict[str, threading.Event] = {}
+        self.approval_events: dict[str, tuple[threading.Event, float]] = {}
         self.task_queues: dict[str, list[dict[str, Any]]] = {}
+        self.chat_queue_ready: set[str] = set()
         self.active_worktrees: dict[str, Path] = {}
         self.live_streams: dict[str, dict[str, Any]] = {}
         self.toolchain_lock = threading.Lock()
@@ -625,6 +634,11 @@ class LocalCore:
                 timestamp REAL NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
+            CREATE TABLE IF NOT EXISTS chat_queue(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
+                prompt TEXT NOT NULL, mode TEXT NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_queue_task ON chat_queue(task_id, id);
             CREATE TABLE IF NOT EXISTS approvals(
                 id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
                 type TEXT NOT NULL, target TEXT NOT NULL,
@@ -672,6 +686,8 @@ class LocalCore:
                 updated_at REAL NOT NULL
             );
             ''')
+            if not any(column['name'] == 'archived_at' for column in db.execute('PRAGMA table_info(tasks)')):
+                db.execute('ALTER TABLE tasks ADD COLUMN archived_at REAL')
 
     def _register_pid(self, key: str, proc: subprocess.Popen, cmd_hint: str):
         pgid = proc.pid
@@ -1420,6 +1436,9 @@ class LocalCore:
 
     def read_file(self, project: str, rel: str) -> dict[str, Any]:
         p = self._file(project, rel)
+        target = p.relative_to(self._project(project).resolve())
+        if Path(rel) != target and not self._download_allowed(target):
+            raise BridgeError('Open protected files by their original path', 403)
         if not p.is_file():
             raise BridgeError('File not found', 404)
         if p.stat().st_size > MAX_FILE_BYTES:
@@ -1454,6 +1473,66 @@ class LocalCore:
                 tmp.unlink(missing_ok=True)
             raise
         return {'path': rel, 'bytes': len(content.encode('utf-8'))}
+
+    def manage_file(self, project: str, action: Any, rel: Any, name: Any = None) -> dict[str, Any]:
+        if action not in ('create_file', 'create_folder', 'open_env', 'rename', 'delete'):
+            raise BridgeError('Unknown file action')
+        if not isinstance(rel, str):
+            raise BridgeError('Expected a file path')
+        base = self._project(project).resolve()
+        with self.lock:
+            path = self._managed_path(project, base, rel)
+            relative = path.relative_to(base)
+            if action == 'open_env' and path.name != '.env':
+                raise BridgeError('Select a folder for the .env file')
+            try:
+                if action == 'create_folder':
+                    path.mkdir()
+                elif action in ('create_file', 'open_env'):
+                    try:
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    except FileExistsError:
+                        if action != 'open_env' or not stat.S_ISREG(path.lstat().st_mode):
+                            raise
+                    else:
+                        os.close(fd)
+                else:
+                    mode = path.lstat().st_mode
+                    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                        raise BridgeError('Only files and folders can be managed', 403)
+                    if action == 'delete':
+                        path.rmdir() if stat.S_ISDIR(mode) else path.unlink()
+                    else:
+                        if not isinstance(name, str) or not name.strip() or '/' in name or name in ('.', '..'):
+                            raise BridgeError('Enter a single file or folder name')
+                        relative = relative.with_name(name)
+                        destination = self._managed_path(project, base, relative.as_posix())
+                        if not self._download_allowed(path.relative_to(base)) or not self._download_allowed(relative):
+                            raise BridgeError('Renaming protected paths is blocked', 403)
+                        if destination.exists():
+                            raise FileExistsError
+                        path.rename(destination)
+            except FileExistsError:
+                raise BridgeError('An entry already exists at this path', 409) from None
+            except (FileNotFoundError, NotADirectoryError):
+                raise BridgeError('File or parent folder not found', 404) from None
+            except OSError as exc:
+                if exc.errno == errno.ENOTEMPTY:
+                    raise BridgeError('Only empty folders can be deleted', 409) from None
+                raise BridgeError('Unable to change this file or folder', 422) from None
+            return {'path': relative.as_posix()}
+
+    def _managed_path(self, project: str, base: Path, rel: str) -> Path:
+        requested = Path(rel)
+        if '..' in requested.parts:
+            raise BridgeError('Parent traversal is blocked', 403)
+        for part in (requested, *requested.parents):
+            if not part.is_absolute() and (base / part).is_symlink():
+                raise BridgeError('Symbolic links cannot be managed', 403)
+        path = self._file(project, rel)
+        if path.parent == base and path.name in self._repository_names(base):
+            raise BridgeError('Registered repository folders are managed by the bridge', 403)
+        return path
 
     def save_attachment(self, project: str, filename: str, data_b64: str) -> dict[str, Any]:
         import base64
@@ -1504,33 +1583,81 @@ class LocalCore:
     def append(self, task: str, kind: str, message: str):
         msg = str(message)
         request = None
+        question = None
         if kind == 'message':
-            msg, request = self._browser_request_details(msg)
+            _, request = self._browser_request_details(msg)
+            msg, question = self._question_details(msg)
+            msg, _ = self._browser_request_details(msg)
         msg = REDACTION.sub('[REDACTED]', msg)[:MAX_LOG_CHARS]
         with self._db() as db:
-            db.execute('INSERT INTO events(task_id,timestamp,kind,message) VALUES(?,?,?,?)', (task, time.time(), kind, msg))
-            if request:
-                db.execute('INSERT INTO events(task_id,timestamp,kind,message) VALUES(?,?,?,?)',
-                           (task, time.time(), 'browser.request', json.dumps(request)))
             db.execute(
-                "DELETE FROM events WHERE task_id=? AND kind NOT IN ('user','message','thought','error') "
+                'INSERT INTO events(task_id,timestamp,kind,message) SELECT id,?,?,? FROM tasks WHERE id=?',
+                (time.time(), kind, msg, task),
+            )
+            if question or request:
+                db.execute(
+                    'INSERT INTO events(task_id,timestamp,kind,message) SELECT id,?,?,? FROM tasks WHERE id=?',
+                    (time.time(), 'user.question' if question else 'browser.request', json.dumps(question or request), task),
+                )
+            db.execute(
+                "DELETE FROM events WHERE task_id=? AND kind NOT IN ('user','message','thought','error','coolify_report','thread','browser.request','user.question','question.cancelled') "
                 "AND seq NOT IN (SELECT seq FROM events WHERE task_id=? ORDER BY seq DESC LIMIT ?)",
                 (task, task, MAX_EVENTS_PER_TASK)
             )
 
-    def _pending_browser_request(self, task_id: str):
+    @staticmethod
+    def _question_details(text: str) -> tuple[str, dict[str, Any] | None]:
+        marker = 'USER_QUESTION: '
+        line = text.rstrip().rsplit('\n', 1)[-1]
+        clean = re.sub(r'(?m)^USER_QUESTION:[^\n]*(?:\n|$)', '', text).rstrip()
+        if not line.startswith(marker) or len(line) > 6000:
+            return clean, None
+        # Ignore directives inside a fenced example.
+        if sum(part.lstrip().startswith('```') for part in text.rstrip().rsplit('\n', 1)[0].splitlines()) % 2:
+            return clean, None
+        try:
+            data = json.loads(line[len(marker):])
+        except (ValueError, RecursionError):
+            return clean, None
+        if not isinstance(data, dict) or data.keys() - {'question', 'options', 'recommended', 'reason'}:
+            return clean, None
+        question, options = data.get('question'), data.get('options', [])
+        if not isinstance(question, str) or not question.strip() or len(question) > 1000:
+            return clean, None
+        if not isinstance(options, list) or len(options) > 6 or any(
+            not isinstance(option, str) or not option.strip() or len(option) > 250 for option in options
+        ):
+            return clean, None
+        options = [REDACTION.sub('[REDACTED]', option.strip()) for option in options]
+        if len(set(options)) != len(options):
+            return clean, None
+        recommended, reason = data.get('recommended'), data.get('reason')
+        if recommended is not None and (type(recommended) is not int or not 0 <= recommended < len(options)):
+            return clean, None
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 500 or recommended is None):
+            return clean, None
+        return clean, {
+            'question': REDACTION.sub('[REDACTED]', question.strip()),
+            'options': options,
+            'recommended': recommended,
+            'reason': REDACTION.sub('[REDACTED]', (reason or '').strip()),
+        }
+
+    def _pending_interaction(self, task_id: str, kind: str):
         with self._db() as db:
             latest = db.execute(
-                "SELECT seq,message,kind FROM events WHERE task_id=? AND kind IN ('browser.request','user') ORDER BY seq DESC LIMIT 1",
+                "SELECT seq,message,kind FROM events WHERE task_id=? AND kind IN "
+                "('browser.request','user.question','user','question.cancelled') ORDER BY seq DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
-        return latest if latest is not None and latest['kind'] == 'browser.request' else None
+        return latest if latest is not None and latest['kind'] == kind else None
 
-    def _wait_for_browser_request(self, task_id: str, output: str) -> bool:
-        if self._pending_browser_request(task_id) is None:
-            return False
-        self.set_status(task_id, 'NEEDS_VERIFICATION', result=output, verification='Waiting for the user to complete a browser step.')
-        return True
+    def _interaction_wait_message(self, task_id: str) -> str:
+        if self._pending_interaction(task_id, 'user.question') is not None:
+            return 'Waiting for your answer.'
+        if self._pending_interaction(task_id, 'browser.request') is not None:
+            return 'Waiting for the user to complete a browser step.'
+        return ''
 
     def continue_browser_request(self, task_id: str, request_seq: Any) -> dict[str, Any]:
         if type(request_seq) is not int or not 0 < request_seq < (1 << 63):
@@ -1539,14 +1666,47 @@ class LocalCore:
             task = self.task(task_id)
             if task['status'] not in {'PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED', 'BLOCKED_SETUP'}:
                 raise BridgeError('Wait for the current turn to finish before continuing', 409)
-            latest = self._pending_browser_request(task_id)
+            latest = self._pending_interaction(task_id, 'browser.request')
             if latest is None or latest['seq'] != request_seq:
                 raise BridgeError('This browser request is no longer current', 409)
             host = json.loads(latest['message'])['host']
             prompt = (f'The user reports completing the browser step at {host}. '
                       'Continue the original task only if the needed access can be verified independently. '
                       'The tablet browser session is not available to the agent.')
-            return self.start_task(task['project'], prompt, task['mode'], task['agent'], task_id=task_id, browser_resume=True)
+            return self.start_task(task['project'], prompt, task['mode'], task['agent'], task_id=task_id, interaction_resume=True)
+
+    def answer_question(self, task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise BridgeError('Question response must be an object')
+        seq = payload.get('request_seq')
+        fields = payload.keys() - {'request_seq'}
+        if type(seq) is not int or not 0 < seq < (1 << 63) or fields not in ({'choice'}, {'answer'}, {'cancel'}):
+            raise BridgeError('Specify one choice, a written answer, or cancel')
+        with self.lock:
+            task = self.task(task_id)
+            latest = self._pending_interaction(task_id, 'user.question')
+            if task['status'] != 'NEEDS_VERIFICATION' or latest is None or latest['seq'] != seq or task['archived_at'] is not None:
+                raise BridgeError('This question is no longer open', 409)
+            question = json.loads(latest['message'])
+            if fields == {'cancel'}:
+                if payload['cancel'] is not True:
+                    raise BridgeError('cancel must be true')
+                self.append(task_id, 'question.cancelled', 'Question cancelled by the user.')
+                self.set_status(task_id, 'CANCELLED', verification='')
+                return self.task(task_id)
+            if fields == {'choice'}:
+                choice = payload['choice']
+                if type(choice) is not int or not 0 <= choice < len(question['options']):
+                    raise BridgeError('Unknown question option')
+                answer = question['options'][choice]
+            else:
+                answer = payload['answer']
+                if not isinstance(answer, str) or not answer.strip() or len(answer) > 2000:
+                    raise BridgeError('Enter an answer up to 2000 characters')
+                answer = REDACTION.sub('[REDACTED]', answer.strip())
+            question_text = question['question']
+            prompt = f'Question: {question_text}\nUser answer: {answer}'
+            return self.start_task(task['project'], prompt, task['mode'], task['agent'], task_id=task_id, interaction_resume=True)
 
     def set_status(self, task: str, status: str, *, error: str | None = None, result: str | None = None, verification: str | None = None):
         cols = ['status=?', 'updated_at=?']; vals: list[Any] = [status, time.time()]
@@ -1554,6 +1714,7 @@ class LocalCore:
             if v is not None:
                 if k == 'result':
                     v, _ = self._browser_request_details(v)
+                    v, _ = self._question_details(v)
                 cols.append(f'{k}=?'); vals.append(REDACTION.sub('[REDACTED]',v)[:6000])
         vals.append(task)
         with self._db() as db:
@@ -1577,21 +1738,75 @@ class LocalCore:
             except Exception:
                 pass
 
-    def tasks(self, project: str | None = None) -> list[dict[str, Any]]:
-        sql = 'SELECT * FROM tasks'; params=[]
+    def tasks(self, project: str | None = None, archived: bool = False) -> list[dict[str, Any]]:
+        sql = ('SELECT tasks.*, (SELECT count(*) FROM chat_queue WHERE task_id=tasks.id) AS queued_count '
+               'FROM tasks WHERE archived_at IS ') + ('NOT NULL' if archived else 'NULL')
+        params = []
         if project:
             self._project(project)
-            sql += ' WHERE project=?'; params.append(project)
+            sql += ' AND project=?'
+            params.append(project)
         sql += ' ORDER BY created_at DESC LIMIT 100'
         with self._db() as db:
             return [dict(r) for r in db.execute(sql,params)]
 
+    def manage_conversation(self, task_id: str, archived: bool | None) -> dict[str, Any]:
+        with self.lock, self._db() as db:
+            task = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if task is None:
+                raise BridgeError('Task not found', 404)
+            if task['status'] not in TERMINAL:
+                raise BridgeError('Wait until this task finishes or cancel it first', 409)
+            if archived is None:
+                db.execute('DELETE FROM chat_queue WHERE task_id=?', (task_id,))
+                db.execute('DELETE FROM approvals WHERE task_id=?', (task_id,))
+                db.execute('DELETE FROM events WHERE task_id=?', (task_id,))
+                db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
+                return {'id': task_id, 'deleted': True}
+            archived_at = (task['archived_at'] or time.time()) if archived else None
+            db.execute('UPDATE tasks SET archived_at=? WHERE id=?', (archived_at, task_id))
+            return dict(task) | {'archived_at': archived_at}
+
     def task(self, task_id: str) -> dict[str, Any]:
         with self._db() as db:
-            r = db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+            r = db.execute(
+                'SELECT tasks.*, (SELECT count(*) FROM chat_queue WHERE task_id=tasks.id) AS queued_count '
+                'FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not r:
             raise BridgeError('Task not found', 404)
         return dict(r)
+
+    def clear_chat_queue(self, task_id: str) -> dict[str, Any]:
+        with self.lock:
+            self.task(task_id)
+            self.chat_queue_ready.discard(task_id)
+            with self._db() as db:
+                db.execute('DELETE FROM chat_queue WHERE task_id=?', (task_id,))
+            return self.task(task_id)
+
+    def _dispatch_chat_queue(self, project: str):
+        with self.lock:
+            if not self.chat_queue_ready:
+                return
+            with self._db() as db:
+                pending = db.execute(
+                    "SELECT q.*, t.agent AS current_agent FROM chat_queue q JOIN tasks t ON t.id=q.task_id "
+                    "WHERE t.project=? AND t.archived_at IS NULL AND t.status IN ('PLANNED','COMPLETED','NEEDS_VERIFICATION') "
+                    "AND q.id=(SELECT min(id) FROM chat_queue WHERE task_id=t.id) ORDER BY q.id", (project,),
+                ).fetchall()
+            for item in pending:
+                task_id = item['task_id']
+                if task_id not in self.chat_queue_ready:
+                    continue
+                if any(self._pending_interaction(task_id, kind) is not None for kind in ('user.question', 'browser.request')):
+                    continue
+                try:
+                    self.start_task(project, item['prompt'], item['mode'], item['agent'], item['model'], task_id,
+                                    interaction_resume=item['agent'] == item['current_agent'], queued_message_id=item['id'])
+                    self.chat_queue_ready.discard(task_id)
+                except BridgeError as err:
+                    if err.status != 409:
+                        self.append(task_id, 'error', 'A queued message could not start. Review or clear the queue.')
 
     def events_page(self, task_id: str, after_seq: int = 0) -> dict[str, Any]:
         self.task(task_id)
@@ -2385,8 +2600,8 @@ class LocalCore:
             with self._db() as db:
                 for t in state_data.get('tasks', []):
                     db.execute(
-                        'INSERT OR REPLACE INTO tasks(id, project, prompt, agent, mode, status, created_at, updated_at, error, result, verification) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                        (t.get('id'), p_name, t.get('prompt',''), t.get('agent','codex'), t.get('mode','build'), t.get('status','COMPLETED'), t.get('created_at', time.time()), t.get('updated_at', time.time()), t.get('error',''), t.get('result',''), t.get('verification',''))
+                        'INSERT OR REPLACE INTO tasks(id, project, prompt, agent, mode, status, created_at, updated_at, error, result, verification, archived_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (t.get('id'), p_name, t.get('prompt',''), t.get('agent','codex'), t.get('mode','build'), t.get('status','COMPLETED'), t.get('created_at', time.time()), t.get('updated_at', time.time()), t.get('error',''), t.get('result',''), t.get('verification',''), t.get('archived_at'))
                     )
                 for ev in state_data.get('events', []):
                     db.execute(
@@ -2508,7 +2723,7 @@ class LocalCore:
                         pass
         return sorted(apks, key=lambda apk: (-apk['updated_at'], apk['path']))
 
-    def start_task(self, project: str, prompt: str, mode: str = 'build', agent: str = 'codex', model: str = '', task_id: str | None = None, use_worktree: bool = False, *, browser_resume: bool = False) -> dict[str, Any]:
+    def start_task(self, project: str, prompt: str, mode: str = 'build', agent: str = 'codex', model: str = '', task_id: str | None = None, use_worktree: bool = False, *, interaction_resume: bool = False, queue_if_busy: bool = False, queued_message_id: int | None = None) -> dict[str, Any]:
         if mode not in ALLOWED_MODES:
             raise BridgeError('Mode must be plan or build')
         if agent not in self.adapters:
@@ -2520,6 +2735,9 @@ class LocalCore:
             raise BridgeError(f'Agent "{agent}" does not support build mode')
         if not prompt.strip() or len(prompt) > 24000:
             raise BridgeError('Prompt length must be 1-24000 characters')
+        coolify_report = self._is_coolify_report_prompt(prompt)
+        if coolify_report:
+            use_worktree = False
         now = time.time()
         clean_tid = (task_id or '').strip()
         is_followup = False
@@ -2532,18 +2750,27 @@ class LocalCore:
             with self._db() as db:
                 if clean_tid:
                     same_busy = db.execute(
-                        "SELECT id FROM tasks WHERE id=? AND status IN ('PLANNING','WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING') LIMIT 1",
+                        "SELECT project, archived_at FROM tasks WHERE id=? AND status IN ('QUEUED','PLANNING','WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING') LIMIT 1",
                         (clean_tid,),
                     ).fetchone()
                     if same_busy:
+                        if queue_if_busy and not coolify_report and same_busy['project'] == project and same_busy['archived_at'] is None:
+                            count = db.execute('SELECT count(*) FROM chat_queue WHERE task_id=?', (clean_tid,)).fetchone()[0]
+                            if count >= 20:
+                                raise BridgeError('Queue is full (20 messages)', 409)
+                            db.execute('INSERT INTO chat_queue(task_id,prompt,mode,agent,model) VALUES(?,?,?,?,?)',
+                                       (clean_tid, prompt, mode, agent, model))
+                            return dict(db.execute('SELECT * FROM tasks WHERE id=?', (clean_tid,)).fetchone()) | {
+                                'queued': True, 'queued_count': count + 1,
+                            }
                         raise BridgeError('This conversation is currently running; wait or cancel first', 409)
                 busy_build = None
-                if mode == 'build':
+                if mode == 'build' and not coolify_report:
                     busy_build = db.execute(
-                        "SELECT id FROM tasks WHERE project=? AND mode='build' AND status IN ('WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING') LIMIT 1",
+                            "SELECT id FROM tasks WHERE project=? AND mode='build' AND status IN ('QUEUED','WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING') LIMIT 1",
                         (project,),
                     ).fetchone()
-                pending_build = mode == 'build' and repositories and self.task_queues.get(project)
+                pending_build = mode == 'build' and not coolify_report and repositories and self.task_queues.get(project)
                 if (busy_build or pending_build) and not clean_tid:
                     if use_worktree and shutil.which('git'):
                         clean_tid = str(uuid.uuid4())
@@ -2560,9 +2787,14 @@ class LocalCore:
                     if clean_tid:
                         existing = db.execute('SELECT * FROM tasks WHERE id=? AND project=?', (clean_tid, project)).fetchone()
                         if existing:
+                            if existing['archived_at'] is not None:
+                                raise BridgeError('Restore the conversation before continuing it', 409)
+                            if (not interaction_resume and existing['status'] == 'NEEDS_VERIFICATION'
+                                    and self._pending_interaction(clean_tid, 'user.question') is not None):
+                                raise BridgeError('Answer or cancel the open question before continuing', 409)
                             is_followup = True
                             prev_agent = existing['agent']
-                            if prev_agent != agent:
+                            if prev_agent != agent and not coolify_report:
                                 last_msg = ""
                                 r_msg = db.execute("SELECT message FROM events WHERE task_id=? AND kind='message' ORDER BY seq DESC LIMIT 1", (clean_tid,)).fetchone()
                                 if r_msg and r_msg['message']:
@@ -2582,16 +2814,20 @@ class LocalCore:
                                 )
                                 self.append(clean_tid, 'log', f"Aion Handoff: Switched agent from {prev_agent} to {agent} with synthesized session context.")
                             db.execute(
-                                'UPDATE tasks SET agent=?, mode=?, status=?, updated_at=?, error=? WHERE id=?',
-                                (agent, mode, 'QUEUED', now, '', clean_tid)
+                                'UPDATE tasks SET agent=?, mode=?, status=?, updated_at=?, error=?, verification=? WHERE id=?',
+                                (agent, mode, 'QUEUED', now, '', '', clean_tid)
                             )
+                            if queued_message_id is not None:
+                                db.execute('DELETE FROM chat_queue WHERE id=? AND task_id=?', (queued_message_id, clean_tid))
                         else:
+                            if queue_if_busy:
+                                raise BridgeError('Conversation not found in this project', 404)
                             clean_tid = str(uuid.uuid4())
                             db.execute('INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', (clean_tid,project,prompt,agent,mode,'QUEUED',now,now))
                     else:
                         clean_tid = str(uuid.uuid4())
                         db.execute('INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', (clean_tid,project,prompt,agent,mode,'QUEUED',now,now))
-                    if repositories and mode == 'build':
+                    if repositories and mode == 'build' and not coolify_report:
                         db.execute("UPDATE tasks SET status='EXECUTING' WHERE id=?", (clean_tid,))
 
         if queued_task:
@@ -2602,7 +2838,7 @@ class LocalCore:
         if is_followup:
             self.append(clean_tid, 'user', prompt)
         self.append(clean_tid, 'status', 'QUEUED')
-        worker_options = {'browser_resume': True} if browser_resume else {}
+        worker_options = {'interaction_resume': True} if interaction_resume else {}
         threading.Thread(target=self._worker, args=(clean_tid, model, turn_prompt_to_use),
                          kwargs=worker_options, daemon=True, name=f'task-{clean_tid[:8]}').start()
         return self.task(clean_tid)
@@ -3072,15 +3308,17 @@ class LocalCore:
     def cancel(self, task_id: str):
         rec=self.task(task_id)
         if rec['status'] in TERMINAL: return rec
-        self.set_status(task_id,'CANCELLED')
         with self.lock:
+            self.set_status(task_id,'CANCELLED')
             proc=self.procs.get(task_id)
             turn_info=self.app_server_turns.get(task_id)
             with self._db() as db:
-                for r in db.execute("SELECT id FROM approvals WHERE task_id=? AND status='PENDING'", (task_id,)):
-                    evt = self.approval_events.get(r['id'])
-                    if evt: evt.set()
+                pending = list(db.execute("SELECT id FROM approvals WHERE task_id=? AND status='PENDING'", (task_id,)))
                 db.execute("UPDATE approvals SET status='DENIED', resolved_at=? WHERE task_id=? AND status='PENDING'", (time.time(), task_id))
+            for row in pending:
+                waiter = self.approval_events.get(row['id'])
+                if waiter:
+                    waiter[0].set()
         if turn_info:
             t_proc, t_tid, t_turn = turn_info
             if t_tid and t_turn and t_proc.stdin and t_proc.poll() is None:
@@ -3094,78 +3332,91 @@ class LocalCore:
         return self.task(task_id)
 
     def request_approval(self, task_id: str, action_type: str, target: str, timeout: float = 120.0) -> bool:
-        rec = self.task(task_id)
-        if rec['status'] in TERMINAL:
-            return False
         approval_id = str(uuid.uuid4())
-        now = time.time()
-        with self._db() as db:
-            db.execute(
-                'INSERT INTO approvals(id, task_id, type, target, status, created_at) VALUES(?,?,?,?,?,?)',
-                (approval_id, task_id, action_type, target, 'PENDING', now)
-            )
         event = threading.Event()
+        target = REDACTION.sub('[REDACTED]', target)
         with self.lock:
-            self.approval_events[approval_id] = event
-        self.set_status(task_id, 'WAITING_APPROVAL')
-        self.append(task_id, 'approval', json.dumps({
-            'id': approval_id,
-            'type': action_type,
-            'target': target,
-            'status': 'PENDING'
-        }))
+            rec = self.task(task_id)
+            if rec['status'] in TERMINAL:
+                return False
+            deadline = time.monotonic() + timeout
+            with self._db() as db:
+                db.execute(
+                    'INSERT INTO approvals(id, task_id, type, target, status, created_at) VALUES(?,?,?,?,?,?)',
+                    (approval_id, task_id, action_type, target, 'PENDING', time.time())
+                )
+            self.approval_events[approval_id] = (event, deadline)
+            self.set_status(task_id, 'WAITING_APPROVAL')
+            self.append(task_id, 'approval', json.dumps({
+                'id': approval_id, 'type': action_type, 'target': target, 'status': 'PENDING'
+            }))
 
-        completed = event.wait(timeout)
+        event.wait(max(0, deadline - time.monotonic()))
         with self.lock:
             self.approval_events.pop(approval_id, None)
-
-        with self._db() as db:
-            row = db.execute('SELECT status FROM approvals WHERE id=?', (approval_id,)).fetchone()
-            status = row['status'] if row else 'DENIED'
-
-        if not completed and status == 'PENDING':
-            status = 'DENIED'
             with self._db() as db:
-                db.execute('UPDATE approvals SET status="DENIED", resolved_at=? WHERE id=?', (time.time(), approval_id))
-            self.append(task_id, 'log', f'Approval request timed out after {int(timeout)}s; action denied.')
+                expired = db.execute(
+                    "UPDATE approvals SET status='DENIED', resolved_at=? WHERE id=? AND status='PENDING'",
+                    (time.time(), approval_id)
+                ).rowcount
+                row = db.execute('SELECT status FROM approvals WHERE id=?', (approval_id,)).fetchone()
+                pending = db.execute(
+                    "SELECT 1 FROM approvals WHERE task_id=? AND status='PENDING'", (task_id,)
+                ).fetchone()
+            if expired:
+                self.append(task_id, 'log', f'Approval request timed out after {int(timeout)}s; action denied.')
+            active = self.task(task_id)['status'] not in TERMINAL
+            if active and not pending:
+                self.set_status(task_id, 'PLANNING' if rec['mode'] == 'plan' else 'EXECUTING')
+            return bool(active and row and row['status'] == 'ALLOWED')
 
-        allowed = (status == 'ALLOWED')
-        if self.task(task_id)['status'] not in TERMINAL:
-            self.set_status(task_id, 'PLANNING' if rec['mode'] == 'plan' else 'EXECUTING')
-        return allowed
+    @staticmethod
+    def _approval_for_display(row: sqlite3.Row) -> dict[str, Any]:
+        approval = dict(row)
+        target = REDACTION.sub('[REDACTED]', approval['target'])
+        approval['target'] = target if len(target) <= 24000 else target[:24000] + '\n[Preview truncated]'
+        return approval
+
+    def pending_approvals(self) -> list[dict[str, Any]]:
+        with self.lock, self._db() as db:
+            rows = db.execute("""
+                SELECT a.*, t.project, t.agent, t.mode
+                FROM approvals a JOIN tasks t ON t.id = a.task_id
+                WHERE a.status = 'PENDING' AND t.status = 'WAITING_APPROVAL'
+                ORDER BY a.created_at, a.id
+            """)
+            now = time.monotonic()
+            active = {key for key, (_, deadline) in self.approval_events.items() if deadline > now}
+            return [self._approval_for_display(row) for row in rows if row['id'] in active]
 
     def approvals(self, task_id: str) -> list[dict[str, Any]]:
         self.task(task_id)
         with self._db() as db:
-            return [dict(r) for r in db.execute('SELECT * FROM approvals WHERE task_id=? ORDER BY created_at ASC', (task_id,))]
+            return [self._approval_for_display(r) for r in db.execute('SELECT * FROM approvals WHERE task_id=? ORDER BY created_at ASC', (task_id,))]
 
     def resolve_approval(self, task_id: str, approval_id: str, decision: str) -> dict[str, Any]:
-        self.task(task_id)
         decision_norm = decision.strip().lower()
         if decision_norm not in {'allow', 'deny'}:
             raise BridgeError('Decision must be "allow" or "deny"')
         status = 'ALLOWED' if decision_norm == 'allow' else 'DENIED'
-        now = time.time()
-        with self._db() as db:
-            row = db.execute('SELECT * FROM approvals WHERE id=? AND task_id=?', (approval_id, task_id)).fetchone()
-            if not row:
-                raise BridgeError('Approval not found', 404)
-            if row['status'] != 'PENDING':
-                return dict(row)
-            db.execute('UPDATE approvals SET status=?, resolved_at=? WHERE id=?', (status, now, approval_id))
-            updated = db.execute('SELECT * FROM approvals WHERE id=?', (approval_id,)).fetchone()
-
-        self.append(task_id, 'approval_resolved', json.dumps({
-            'id': approval_id,
-            'decision': decision_norm,
-            'status': status
-        }))
-
         with self.lock:
-            evt = self.approval_events.get(approval_id)
-            if evt:
-                evt.set()
-        return dict(updated)
+            task = self.task(task_id)
+            with self._db() as db:
+                row = db.execute('SELECT * FROM approvals WHERE id=? AND task_id=?', (approval_id, task_id)).fetchone()
+                if not row:
+                    raise BridgeError('Approval not found', 404)
+                if row['status'] != 'PENDING':
+                    return self._approval_for_display(row)
+                waiter = self.approval_events.get(approval_id)
+                if task['status'] != 'WAITING_APPROVAL' or not waiter or waiter[1] <= time.monotonic():
+                    raise BridgeError('Approval is no longer pending. Refresh to see its status.', 409)
+                db.execute('UPDATE approvals SET status=?, resolved_at=? WHERE id=?', (status, time.time(), approval_id))
+                updated = db.execute('SELECT * FROM approvals WHERE id=?', (approval_id,)).fetchone()
+            self.append(task_id, 'approval_resolved', json.dumps({
+                'id': approval_id, 'decision': decision_norm, 'status': status
+            }))
+            waiter[0].set()
+            return self._approval_for_display(updated)
 
     def _thread_for_project(self, project: str, agent: str = 'codex') -> str | None:
         with self._db() as db:
@@ -3178,14 +3429,19 @@ class LocalCore:
         with self._db() as db:
             db.execute('INSERT INTO agent_threads(project,agent,session_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(project) DO UPDATE SET session_id=excluded.session_id, updated_at=excluded.updated_at', (project,agent,thread_id,time.time()))
 
-    def _worker(self, task_id: str, model: str = '', turn_prompt: str | None = None, *, browser_resume: bool = False):
+    def _worker(self, task_id: str, model: str = '', turn_prompt: str | None = None, *, interaction_resume: bool = False):
         rec=self.task(task_id)
         project_name = rec['project']
         with self.lock:
             project_path = self.active_worktrees.get(task_id) or self._project(project_name)
         if self.task(task_id)['status']=='CANCELLED': return
         image_files = ExitStack()
+        pending_interaction = None
         try:
+            effective_prompt = turn_prompt if (turn_prompt and turn_prompt.strip()) else rec['prompt']
+            if self._is_coolify_report_prompt(effective_prompt):
+                self._run_coolify_report(task_id, project_name)
+                return
             agent_name = rec['agent']
             adapter = self.adapters.get(agent_name)
             if not adapter or not adapter.is_available():
@@ -3217,8 +3473,7 @@ class LocalCore:
             coolify_ctx = self._build_coolify_context_for_project(project_name)
             web_qa_ctx = self._build_web_qa_context()
             os.environ['TABLET_PROJECT'] = project_name
-            effective_prompt = turn_prompt if (turn_prompt and turn_prompt.strip()) else rec['prompt']
-            if browser_resume:
+            if interaction_resume:
                 with self._db() as db:
                     thread_event = db.execute(
                         "SELECT message FROM events WHERE task_id=? AND kind='thread' ORDER BY seq DESC LIMIT 1",
@@ -3235,7 +3490,13 @@ class LocalCore:
                 'with one separate line: BROWSER_REQUEST: https://example.com/login using the actual public HTTPS login page. '
                 'Omit queries, fragments, credentials, and codes. Wait for user confirmation before dependent actions.\n'
             )
-            prompt_text = f'{policy}{browser_policy}{instructions}{memory_ctx}{coolify_ctx}{web_qa_ctx}{skills_ctx}\n\nUser task:\n{effective_prompt}'
+            question_policy = (
+                '\nIf you need an answer from the user, stop the turn with one question. End with one plain line '
+                'USER_QUESTION: {"question":"Your question?","options":["Option A","Option B"],'
+                '"recommended":0,"reason":"Why this option."} using compact JSON. Options can be omitted for a written answer. '
+                'Do not put the directive in a code block. Wait for the reply before any dependent action.\n'
+            )
+            prompt_text = f'{policy}{browser_policy}{question_policy}{instructions}{memory_ctx}{coolify_ctx}{web_qa_ctx}{skills_ctx}\n\nUser task:\n{effective_prompt}'
             settings = self.get_settings()
             sandbox_override = 'danger-full-access' if (agent_name == 'codex' and mode == 'build' and settings.get('codex_proot_sandbox_bypass')) else None
             use_app_server = bool(agent_name == 'codex' and isinstance(adapter, CodexAdapter) and settings.get('codex_use_app_server'))
@@ -3274,7 +3535,7 @@ class LocalCore:
                         db.execute('UPDATE tasks SET agent=? WHERE id=?', (fallback.name, task_id))
                     agent_name = fallback.name
                     adapter = fallback
-                    fb_thread = None if browser_resume else self._thread_for_project(project_name, agent_name)
+                    fb_thread = None if interaction_resume else self._thread_for_project(project_name, agent_name)
                     fb_prompt = f"[Aion Quota Failover from {rec['agent']} to {agent_name}]\n{prompt_text}"
                     fb_images = image_files.enter_context(
                         self._stage_codex_images(project_name, turn_prompt or rec['prompt'])
@@ -3296,7 +3557,9 @@ class LocalCore:
             if rc!=0:
                 self.set_status(task_id,'FAILED',error=f'{adapter.display_name} exited with status {rc}',result=output);return
             self._remember_thread(project_name,task_id, agent_name)
-            if self._wait_for_browser_request(task_id, output):
+            wait_message = self._interaction_wait_message(task_id)
+            if wait_message:
+                pending_interaction = (output, wait_message)
                 return
             if mode=='plan':
                 if output and output.strip():
@@ -3370,8 +3633,10 @@ class LocalCore:
                 if rc:
                     HermesMemoryLedger.record_pitfall(project_path, f"Repair failed on {' '.join(command)}: {verify_output[:120]}")
                     self.set_status(task_id,'FAILED',error='Agent repair attempt failed',verification=verify_output,result=repair_output);return
-                if self._wait_for_browser_request(task_id, repair_output):
+                wait_message = self._interaction_wait_message(task_id)
+                if wait_message:
                     self._remember_thread(project_name, task_id, agent_name)
+                    pending_interaction = (repair_output, wait_message)
                     return
                 HermesMemoryLedger.record_fix(project_path, verify_output, repair_output)
                 self._remember_thread(project_name,task_id, agent_name)
@@ -3391,7 +3656,17 @@ class LocalCore:
                 with self.lock:
                     self.live_streams.pop(task_id, None)
                 self.cleanup_worktree(project_name, task_id)
-                self._dispatch_next_queued_task(project_name)
+                with self.lock:
+                    if pending_interaction is not None:
+                        result, verification = pending_interaction
+                        self.set_status(task_id, 'NEEDS_VERIFICATION', result=result, verification=verification)
+                    finished = self.task(task_id)
+                    if finished['queued_count'] and finished['status'] in {'PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION'}:
+                        self.chat_queue_ready.add(task_id)
+                    else:
+                        self.chat_queue_ready.discard(task_id)
+                    self._dispatch_next_queued_task(project_name)
+                    self._dispatch_chat_queue(project_name)
             except Exception:
                 pass
 
@@ -3672,6 +3947,15 @@ class LocalCore:
             unmerged_res = subprocess.run([git_cmd, 'diff', '--name-only', '--diff-filter=U'],
                                          cwd=base, capture_output=True, text=True, timeout=5)
             conflicted_files = [f.strip() for f in unmerged_res.stdout.splitlines() if f.strip()] if unmerged_res.returncode == 0 else []
+            origin_tracking = None
+            if branch != 'HEAD' and BRANCH_RE.fullmatch(branch):
+                tracked = subprocess.run(
+                    [git_cmd, 'rev-list', '--left-right', '--count', f'refs/remotes/origin/{branch}...HEAD', '--'],
+                    cwd=base, capture_output=True, text=True, timeout=5,
+                )
+                counts = tracked.stdout.split()
+                if tracked.returncode == 0 and len(counts) == 2 and all(count.isdecimal() for count in counts):
+                    origin_tracking = {'branch': branch, 'behind': int(counts[0]), 'ahead': int(counts[1])}
 
             tracking = self._git_tracking_status(git_cmd, base, branch)
             return {
@@ -3683,6 +3967,8 @@ class LocalCore:
                 'has_conflicts': len(conflicted_files) > 0,
                 'conflicted_files': conflicted_files,
                 **tracking,
+                'origin_tracking': origin_tracking,
+                'github_auth_configured': bool(os.environ.get('GITHUB_TOKEN', '').strip()),
             }
         except Exception as e:
             return {'is_git': False, 'branch': '', 'files': [], 'clean': True, 'error': str(e), 'has_conflicts': False, 'conflicted_files': []}
@@ -3835,6 +4121,14 @@ class LocalCore:
             raise BridgeError('Git push timed out after 75 seconds. Check your internet connection.', 504)
         combined = REDACTION.sub('[REDACTED]', (res.stdout + '\n' + res.stderr).strip())
         if res.returncode != 0:
+            diagnostic = combined.casefold()
+            if '(non-fast-forward)' in diagnostic or '(fetch first)' in diagnostic:
+                raise BridgeError('The remote has commits you do not have. Review and integrate them before pushing.', 409)
+            if any(marker in diagnostic for marker in (
+                'authentication failed', 'write access to repository not granted', 'permission denied',
+                'could not read username', 'returned error: 403', 'returned error: 401',
+            )):
+                raise BridgeError('GitHub rejected the push. Check the connection and repository write access.', 403)
             raise BridgeError(f'Git push failed: {combined[:350]}', 422)
         return {'success': True, 'remote': rem, 'branch': target_branch, 'output': combined[:1000]}
 
@@ -4354,6 +4648,11 @@ class LocalCore:
                 try:
                     resolved = fpath.resolve()
                     if not resolved.is_relative_to(base):
+                        continue
+                    relative = resolved.relative_to(base)
+                    if not self._download_allowed(relative) and not (
+                        relative.name == fname == '.env.example' and self._download_allowed(relative.parent)
+                    ):
                         continue
                     if resolved.stat().st_size > MAX_FILE_BYTES:
                         continue
@@ -5461,6 +5760,69 @@ if __name__ == '__main__':
         self.coolify_context_cache.pop(project, None)
         return {'linked': False, 'project': project}
 
+    @staticmethod
+    def _is_coolify_report_prompt(prompt: str) -> bool:
+        text = ' '.join(prompt.casefold().split()).rstrip('?.!').removesuffix('ครับ').strip()
+        return text in COOLIFY_REPORT_PROMPTS
+
+    def _run_coolify_report(self, task_id: str, project: str):
+        self.set_status(task_id, 'PLANNING')
+        failure = ''
+        try:
+            message = self._coolify_report(project)
+        except (BridgeError, OSError, ValueError):
+            failure = 'Coolify API could not be checked. Verify the connection and access to the linked app in Coolify.'
+            message = failure
+        with self.lock:
+            if self.task(task_id)['status'] == 'CANCELLED':
+                return
+            self.append(task_id, 'coolify_report', message)
+            if failure:
+                self.set_status(task_id, 'FAILED', error=failure, result='', verification='')
+            else:
+                self.set_status(task_id, 'COMPLETED', result=message, verification='Read-only Coolify API check completed.')
+
+    def _coolify_report(self, project: str) -> str:
+        link = self._get_coolify_link(project)
+        if not link:
+            apps = self._coolify_request('', '', '/applications')
+            if not isinstance(apps, list):
+                raise BridgeError('Invalid Coolify application list', 502)
+            return 'Coolify is connected. This project has no linked app. Open Coolify and choose an application to check its deployments.'
+        deployments = self.coolify_deployments(app_uuid=link['app_uuid'])['deployments']
+        if not deployments:
+            return 'Coolify is connected. The linked app has no deployments yet.'
+        latest = max(deployments, key=lambda deploy: deploy['created_at'])
+        status = latest['status'].strip().casefold()
+        labels = {
+            'finished': 'Finished', 'success': 'Succeeded', 'failed': 'Failed', 'error': 'Failed',
+            'queued': 'Queued', 'in_progress': 'In progress', 'running': 'In progress',
+            'cancelled': 'Cancelled', 'canceled': 'Cancelled',
+        }
+        headline = f"Latest Coolify deployment for the linked app · {labels.get(status, 'Unknown status')}"
+        if status not in {'failed', 'error'}:
+            return headline
+        if not latest['deployment_uuid']:
+            return headline + '\nCoolify returned no deployment ID for the logs.'
+        try:
+            log = self.coolify_deployment_logs(deployment_uuid=latest['deployment_uuid'])['logs'].casefold()
+        except BridgeError:
+            return headline + '\nCoolify could not provide the failure logs.'
+        checks = (
+            (('dockerfile parse error', 'failed to read dockerfile', 'cannot locate specified dockerfile'),
+             'The builder could not read or parse the Dockerfile. Check the Dockerfile path, syntax and build context.'),
+            (('copy failed', 'failed to calculate checksum', 'excluded by .dockerignore'),
+             'A build input may be missing. Check Dockerfile COPY paths, the build context and .dockerignore.'),
+            (('pull access denied', 'failed to authorize', 'manifest unknown'),
+             'The builder could not pull an image. Check the image reference in Dockerfile or Compose and the registry access in Coolify.'),
+            (('no space left on device',), 'The build host ran out of disk space. Check its available storage.'),
+            (('npm err!', 'npm error', 'err_pnpm'), 'The Node package manager reported an error. Check package.json and the lockfile used by the Docker build.'),
+        )
+        for markers, diagnosis in checks:
+            if any(marker in log for marker in markers):
+                return headline + '\n' + diagnosis
+        return headline + '\nNo recognized build error was found. Open Coolify to review the deployment logs.'
+
     def coolify_deployments(self, url: str = '', token: str = '', app_uuid: str = '') -> dict[str, Any]:
         base_url = (url or '').strip() or os.environ.get('COOLIFY_URL', '').strip()
         uid = re.sub(r'[^a-zA-Z0-9_-]', '', (app_uuid or '').strip())
@@ -5686,7 +6048,9 @@ if __name__ == '__main__':
             'instruction': (
                 'Interview the user relentlessly about every aspect of this plan until you reach a shared understanding. '
                 'Walk down each branch of the design tree, resolving dependencies one-by-one. '
-                'Ask one focused question at a time and provide your recommended answer. Do not write implementation code until requirements are clarified.'
+                'Ask one focused question at a time using the USER_QUESTION format above. '
+                'Include meaningful choices and explain your recommendation when there is a real choice. '
+                'Wait for the user to respond before asking the next question or writing implementation code.'
             ),
         },
         {

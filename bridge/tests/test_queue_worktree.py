@@ -2,12 +2,13 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bridge.core import LocalCore
+from bridge.core import BridgeError, LocalCore
 
 
 class QueueAndWorktreeTests(unittest.TestCase):
@@ -50,6 +51,56 @@ class QueueAndWorktreeTests(unittest.TestCase):
         self.core.cleanup_worktree(proj, task_id)
         self.assertNotIn(task_id, self.core.active_worktrees)
         self.assertFalse(wt_dir.exists())
+
+    def test_chat_queue_runs_in_order_in_the_same_conversation(self):
+        entered = threading.Event()
+        release = threading.Event()
+        seen = []
+
+        def run(task_id, cmd, *args, **kwargs):
+            seen.append((task_id, cmd[-1]))
+            if len(seen) == 1:
+                entered.set()
+                self.assertTrue(release.wait(5))
+            self.core.append(task_id, 'message', 'Fixture response')
+            return 0, 'Fixture response'
+
+        self.addCleanup(release.set)
+        with patch.object(self.core.adapters['codex'], 'is_available', return_value=True), \
+                patch.object(self.core, '_run', side_effect=run):
+            tid = self.core.start_task('queue_proj', 'First turn', 'plan')['id']
+            self.assertTrue(entered.wait(3))
+            with self.assertRaises(BridgeError):
+                self.core.start_task('queue_proj', 'No opt-in', 'plan', task_id=tid)
+            for count, message in enumerate(('Second turn', 'Third turn'), 1):
+                task = self.core.start_task('queue_proj', message, 'plan', task_id=tid, queue_if_busy=True)
+                self.assertTrue(task['queued'])
+                self.assertEqual(task['queued_count'], count)
+            self.assertEqual(len(seen), 1)
+            release.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if len(seen) == 3 and self.core.task(tid)['status'] == 'PLANNED':
+                    break
+                time.sleep(0.01)
+            self.assertEqual([ident for ident, _ in seen], [tid, tid, tid])
+            self.assertEqual([e['message'] for e in self.core.events(tid) if e['kind'] == 'user'],
+                             ['Second turn', 'Third turn'])
+            self.assertEqual(self.core.task(tid)['queued_count'], 0)
+
+    @patch('bridge.core.LocalCore._worker')
+    def test_chat_queue_survives_restart_without_launching_and_can_be_cleared(self, worker):
+        tid = self.core.start_task('queue_proj', 'Original', 'plan')['id']
+        self.core.start_task('queue_proj', 'Waiting', 'plan', task_id=tid, queue_if_busy=True)
+        self.core.create_project('other')
+        with self.assertRaises(BridgeError):
+            self.core.start_task('other', 'Wrong project', 'plan', task_id=tid, queue_if_busy=True)
+        recovered = LocalCore(self.root / 'home')
+        recovered._dispatch_chat_queue('queue_proj')
+        self.assertEqual(recovered.task(tid)['status'], 'INTERRUPTED')
+        self.assertEqual(recovered.task(tid)['queued_count'], 1)
+        self.assertEqual(recovered.clear_chat_queue(tid)['queued_count'], 0)
+        worker.assert_called_once()
 
 
 if __name__ == '__main__':

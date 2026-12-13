@@ -31,7 +31,8 @@ fun PhaseStepperBar(
     modifier: Modifier = Modifier,
     onCommitClick: () -> Unit = {},
     onPushClick: () -> Unit = {},
-    gitStatus: JSONObject? = null
+    gitStatus: JSONObject? = null,
+    waitingForAnswer: Boolean = false,
 ) {
     val normalizedState = state.uppercase().trim()
     if (normalizedState.isBlank()) return
@@ -45,7 +46,8 @@ fun PhaseStepperBar(
         "REPAIRING" -> Triple(4, "Step 4/5 · Auto-repairing errors", Icons.Default.Build)
         "PLANNED" -> Triple(5, "Plan Ready · Review steps below", Icons.Default.CheckCircle)
         "COMPLETED" -> Triple(5, "Verified", Icons.Default.CheckCircle)
-        "NEEDS_VERIFICATION" -> Triple(3, "Done · Manual verification needed", Icons.Default.Info)
+        "NEEDS_VERIFICATION" -> if (waitingForAnswer) Triple(2, "Waiting for your answer", Icons.Default.Info)
+            else Triple(3, "Done · Manual verification needed", Icons.Default.Info)
         "FAILED" -> Triple(3, "Task Failed · Inspect error below", Icons.Default.Error)
         "CANCELLED" -> Triple(0, "Cancelled by user", Icons.Default.Cancel)
         "INTERRUPTED" -> Triple(0, "Interrupted · Bridge restarted", Icons.Default.Warning)

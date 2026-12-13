@@ -37,14 +37,16 @@ fun CoolifyDialog(
     selectedProject: String,
     onDismiss: () -> Unit,
     onOpenSettings: () -> Unit,
+    onCheckInChat: () -> Unit,
     onSendDeployPrompt: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val coolifyUrl = remember { SecureSecrets.getKey(context, SecureSecrets.KEY_COOLIFY_URL) }
     val coolifyToken = remember { SecureSecrets.getKey(context, SecureSecrets.KEY_COOLIFY_TOKEN) }
+    var bridgeConnected by remember(selectedProject) { mutableStateOf(false) }
     var serverCoolifyConfigured by remember { mutableStateOf(false) }
-    val isConfigured = (coolifyUrl.isNotBlank() && coolifyToken.isNotBlank()) || serverCoolifyConfigured
+    val isConfigured = bridgeConnected || serverCoolifyConfigured || (coolifyUrl.isNotBlank() && coolifyToken.isNotBlank())
 
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf("") }
@@ -64,12 +66,12 @@ fun CoolifyDialog(
     var actionBanner by remember { mutableStateOf("") }
 
     fun loadOverview() {
-        if (!isConfigured) return
         loading = true
         errorMsg = ""
         scope.launch {
             runCatching { api.coolifyOverview(coolifyUrl, coolifyToken, selectedProject) }
                 .onSuccess { res ->
+                    bridgeConnected = true
                     val arr = res.optJSONArray("apps")
                     val dbArr = res.optJSONArray("databases")
                     val list = if (arr != null) (0 until arr.length()).map { arr.getJSONObject(it) } else emptyList()
@@ -78,7 +80,6 @@ fun CoolifyDialog(
                     linkedUuid = res.optString("linked_uuid", "")
                     val preferred = list.firstOrNull { it.optBoolean("linked", false) }
                         ?: list.firstOrNull { it.optBoolean("matched", false) }
-                        ?: list.firstOrNull()
                     if (preferred != null && selectedApp == null) {
                         selectedApp = preferred
                     }
@@ -129,8 +130,8 @@ fun CoolifyDialog(
         }
     }
 
-    LaunchedEffect(isConfigured, selectedProject) {
-        if (isConfigured) loadOverview()
+    LaunchedEffect(selectedProject) {
+        loadOverview()
     }
 
     LaunchedEffect(selectedApp?.optString("uuid")) {
@@ -161,6 +162,10 @@ fun CoolifyDialog(
                             Text(coolifyUrl, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
+                    TextButton(
+                        enabled = selectedProject.isNotBlank(),
+                        onClick = onCheckInChat,
+                    ) { Text("Check in chat") }
                     if (isConfigured && selectedProject.isNotBlank()) {
                         OutlinedButton(
                             onClick = { showCreateStaging = true },

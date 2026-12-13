@@ -367,19 +367,33 @@ class Handler(BaseHTTPRequestHandler):
             if seg[3]=='install-cli':
                 obj=self._body()
                 return self.reply(200,self.core.server_ops_install_cli(str(obj.get('target',''))))
+        if seg==['v1','approvals','pending'] and method=='GET':
+            return self.reply(200,{'approvals':self.core.pending_approvals()})
         if seg==['v1','tasks']:
-            if method=='GET':return self.reply(200,{'tasks':self.core.tasks(q.get('project',[None])[0])})
+            if method=='GET':return self.reply(200,{'tasks':self.core.tasks(q.get('project',[None])[0], archived=q.get('archived',['false'])[0]=='true')})
             if method=='POST':
-                obj=self._body();return self.reply(202,self.core.start_task(str(obj.get('project','')),str(obj.get('prompt','')),str(obj.get('mode','build')),str(obj.get('agent','codex')),str(obj.get('model','')),str(obj.get('task_id','')) or None,bool(obj.get('use_worktree',False))))
+                obj=self._body()
+                enqueue=obj.get('queue_if_busy',False)
+                if type(enqueue) is not bool:raise BridgeError('queue_if_busy must be a boolean')
+                return self.reply(202,self.core.start_task(str(obj.get('project','')),str(obj.get('prompt','')),str(obj.get('mode','build')),str(obj.get('agent','codex')),str(obj.get('model','')),str(obj.get('task_id','')) or None,bool(obj.get('use_worktree',False)),queue_if_busy=enqueue))
         if len(seg)>=3 and seg[:2]==['v1','tasks']:
             tid=seg[2]
             if len(seg)==3 and method=='GET':return self.reply(200,self.core.task(tid))
+            if len(seg)==3 and method=='DELETE':return self.reply(200,self.core.manage_conversation(tid,None))
+            if len(seg)==4 and seg[3]=='archive' and method=='POST':
+                archived=self._body().get('archived',True)
+                if not isinstance(archived,bool):raise BridgeError('archived must be a boolean')
+                return self.reply(200,self.core.manage_conversation(tid,archived))
             if len(seg)==4 and seg[3]=='events' and method=='GET':
                 try: after=int(q.get('after',[0])[0])
                 except (ValueError,TypeError):raise BridgeError('Invalid sequence')
                 return self.reply(200,self.core.events_page(tid,after))
             if len(seg)==4 and seg[3]=='approvals' and method=='GET':
                 return self.reply(200,{'approvals':self.core.approvals(tid)})
+            if len(seg)==4 and seg[3]=='question' and method=='POST':
+                return self.reply(200,self.core.answer_question(tid,self._body()))
+            if len(seg)==4 and seg[3]=='queue' and method=='DELETE':
+                return self.reply(200,self.core.clear_chat_queue(tid))
             if len(seg)==5 and seg[3]=='approvals' and method=='POST':
                 aid=seg[4]
                 obj=self._body()
@@ -406,8 +420,12 @@ class Handler(BaseHTTPRequestHandler):
                 query_str=q.get('q',[''])[0]
                 cs=q.get('case_sensitive',['false'])[0].lower()=='true'
                 return self.reply(200,self.core.search_files(name,query_str,case_sensitive=cs))
-            if len(seg)==4 and seg[3]=='files' and method=='GET':
-                return self.reply(200,{'files':self.core.list_files(name,q.get('path',['.'])[0])})
+            if len(seg)==4 and seg[3]=='files':
+                if method=='GET':
+                    return self.reply(200,{'files':self.core.list_files(name,q.get('path',['.'])[0])})
+                if method=='POST':
+                    obj=self._body()
+                    return self.reply(200,self.core.manage_file(name,obj.get('action'),obj.get('path'),obj.get('name')))
             if len(seg)==4 and seg[3]=='file':
                 rel=q.get('path',[''])[0]
                 if method=='GET':return self.reply(200,self.core.read_file(name,rel))

@@ -74,6 +74,89 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(data['content'],'A=1')
         with self.assertRaises(HTTPError) as e:self.call('GET','/v1/projects/p/file?path=..%2F..%2Fetc%2Fpasswd')
         self.assertEqual(e.exception.code,403)
+    def test_manage_files_and_environment(self):
+        self.core.create_project('p')
+        root = '/v1/projects/p'
+        def manage(action, path, **fields):
+            return self.call('POST', root + '/files', {'action': action, 'path': path, **fields})
+
+        unauthorized = Request(self.base + root + '/files', method='POST',
+                               data=b'{"action":"create_file","path":"unexpected.txt"}',
+                               headers={'Content-Type': 'application/json'})
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(unauthorized, timeout=4)
+        self.assertEqual(rejected.exception.code, 401)
+        rejected.exception.close()
+        self.assertFalse((self.core.workspaces / 'p' / 'unexpected.txt').exists())
+        self.assertEqual(manage('create_folder', 'config')[1]['path'], 'config')
+        self.assertEqual(manage('open_env', 'config/.env')[1]['path'], 'config/.env')
+        self.call('PUT', root + '/file?path=config/.env', {'content': 'SAMPLE=fixture'})
+        manage('open_env', 'config/.env')
+        self.assertEqual(self.call('GET', root + '/file?path=config/.env')[1]['content'], 'SAMPLE=fixture')
+        manage('create_file', 'config/note.txt')
+        path = manage('rename', 'config/note.txt', name='new name.txt')[1]['path']
+        self.assertEqual(path, 'config/new name.txt')
+        self.assertEqual(manage('create_file', 'config/note.txt')[1]['path'], 'config/note.txt')
+        for action, path, status, fields in [
+            ('create_file', 'config/.env', 409, {}),
+            ('create_file', '../outside', 403, {}),
+            ('create_folder', '.git/protected', 403, {}),
+            ('rename', 'config/.env', 403, {'name': 'public.txt'}),
+            ('rename', 'config/note.txt', 409, {'name': 'new name.txt'}),
+            ('delete', 'config', 409, {}),
+        ]:
+            with self.subTest(action=action, path=path), self.assertRaises(HTTPError) as rejected:
+                manage(action, path, **fields)
+            self.assertEqual(rejected.exception.code, status)
+            rejected.exception.close()
+        alias = self.core.workspaces / 'p' / 'alias.txt'
+        alias.symlink_to('config/.env')
+        for method, url, payload in [
+            ('POST', root + '/files', {'action': 'delete', 'path': 'alias.txt'}),
+            ('GET', root + '/file?path=alias.txt', None),
+            ('GET', root + '/file/download?path=config/.env', None),
+        ]:
+            with self.assertRaises(HTTPError) as rejected:
+                self.call(method, url, payload)
+            self.assertEqual(rejected.exception.code, 403)
+            rejected.exception.close()
+        self.assertEqual(self.call('GET', root + '/search?q=SAMPLE')[1]['matches'], [])
+        manage('delete', 'config/.env')
+        manage('delete', 'config/new name.txt')
+        manage('delete', 'config/note.txt')
+        manage('delete', 'config')
+        self.assertFalse((self.core.workspaces / 'p' / 'config').exists())
+
+    def test_conversation_archive_restore_and_delete(self):
+        self.core.create_project('conversations')
+        with self.core._db() as db:
+            for task_id, state in [('finished', 'COMPLETED'), ('working', 'EXECUTING')]:
+                db.execute("INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                           (task_id, 'conversations', 'fixture', 'codex', 'build', state, 1, 1))
+        self.core.append('finished', 'message', 'fixture reply')
+        tasks = '/v1/tasks'
+        listing = tasks + '?project=conversations'
+        self.call('POST', tasks + '/finished/archive', {'archived': True})
+        self.assertEqual([t['id'] for t in self.call('GET', listing)[1]['tasks']], ['working'])
+        self.assertEqual([t['id'] for t in self.call('GET', listing + '&archived=true')[1]['tasks']], ['finished'])
+        self.assertEqual(self.call('GET', tasks + '/finished/events')[1]['events'][0]['message'], 'fixture reply')
+        for method, path, body in [
+            ('POST', tasks, {'project': 'conversations', 'task_id': 'finished', 'prompt': 'Continue'}),
+            ('POST', tasks + '/working/archive', {'archived': True}),
+            ('DELETE', tasks + '/working', None),
+        ]:
+            with self.assertRaises(HTTPError) as error:
+                self.call(method, path, body)
+            self.assertEqual(error.exception.code, 409)
+            error.exception.close()
+        self.call('POST', tasks + '/finished/archive', {'archived': False})
+        self.assertEqual(self.call('GET', listing + '&archived=true')[1]['tasks'], [])
+        self.assertTrue(self.call('DELETE', tasks + '/finished')[1]['deleted'])
+        self.core.append('finished', 'message', 'late fixture reply')
+        with self.core._db() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM events WHERE task_id='finished'").fetchone())
+        self.assertTrue((self.core._project('conversations') / 'README.md').is_file())
+
     def test_reject_untrusted_git_host(self):
         with self.assertRaises(HTTPError) as e:self.call('POST','/v1/projects',{'name':'x','git_url':'https://evil.invalid/x/y'})
         self.assertEqual(e.exception.code,400)

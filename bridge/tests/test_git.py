@@ -286,5 +286,33 @@ class GitTests(unittest.TestCase):
         self.assertIn('http.https://github.com/.extraheader=', auth_args)
         self.assertTrue(any('AUTHORIZATION: basic ' in a for a in auth_args))
 
+    def test_git_status_reports_last_fetched_origin_and_bridge_auth_flag(self):
+        branch = subprocess.check_output(['git', 'branch', '--show-current'], cwd=self.proj_path, text=True).strip()
+        subprocess.run(['git', 'update-ref', f'refs/remotes/origin/{branch}', 'HEAD'], cwd=self.proj_path, check=True)
+        with mock.patch.dict(os.environ, {'GITHUB_TOKEN': 'test-fixture'}):
+            status = self.core.git_status('testgit')
+        self.assertTrue(status['github_auth_configured'])
+        self.assertEqual(status['origin_tracking'], {'branch': branch, 'ahead': 0, 'behind': 0})
+
+    def test_git_push_reports_divergence_without_retrying(self):
+        remote = subprocess.CompletedProcess([], 0, 'git@github.com:example/repo.git\n', '')
+        rejected = subprocess.CompletedProcess([], 1, '', '! [rejected] (non-fast-forward)')
+        for configured in (False, True):
+            with self.subTest(bridge_auth=configured):
+                fake_env = {'PATH': os.defpath}
+                if configured:
+                    fake_env['GITHUB_TOKEN'] = 'fixture-only'
+                results = [remote, rejected] if configured else [rejected]
+                with mock.patch.object(os, 'environ', fake_env), mock.patch('subprocess.run', side_effect=results) as run:
+                    with self.assertRaises(BridgeError) as error:
+                        self.core.git_push('testgit', branch='main')
+                self.assertEqual(error.exception.status, 409)
+                pushes = [call.args[0] for call in run.call_args_list if 'push' in call.args[0]]
+                self.assertEqual(len(pushes), 1)
+                destination = 'https://github.com/example/repo.git' if configured else 'origin'
+                self.assertEqual(pushes[0][-4:], ['push', '-u', destination, 'main'])
+                self.assertNotIn('--force', pushes[0])
+                self.assertNotIn('-f', pushes[0])
+
 if __name__ == '__main__':
     unittest.main()

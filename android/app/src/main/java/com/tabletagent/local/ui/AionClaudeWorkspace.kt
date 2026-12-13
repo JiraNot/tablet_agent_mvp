@@ -76,7 +76,6 @@ import org.json.JSONObject
 
 private sealed interface AttachmentSource {
     data class PickedFile(val uri: Uri) : AttachmentSource
-    data class PastedText(val text: String) : AttachmentSource
 }
 
 private data class AttachmentItem(
@@ -189,6 +188,9 @@ private sealed interface ChatTurnItem {
     data class MessageTurn(val seq: Int, val text: String, val lineCount: Int) : ChatTurnItem {
         override val key: String = "msg-$seq"
     }
+    data class CoolifyReport(val seq: Int, val text: String) : ChatTurnItem {
+        override val key: String = "coolify-$seq"
+    }
     data class ThoughtTurn(val seq: Int, val text: String) : ChatTurnItem {
         override val key: String = "thought-$seq"
     }
@@ -294,6 +296,11 @@ private fun groupEventsIntoChatTurns(events: List<JSONObject>): List<ChatTurnIte
                     result.add(ChatTurnItem.MessageTurn(seq, msg, msg.count { it == '\n' } + 1))
                 }
             }
+            "coolify_report" -> {
+                flushTools()
+                flushVerifies()
+                if (msg.isNotEmpty()) result.add(ChatTurnItem.CoolifyReport(seq, msg))
+            }
             "thought", "reasoning" -> {
                 flushTools()
                 flushVerifies()
@@ -305,6 +312,10 @@ private fun groupEventsIntoChatTurns(events: List<JSONObject>): List<ChatTurnIte
                 flushTools()
                 flushVerifies()
                 if (msg.isNotEmpty()) result.add(ChatTurnItem.ErrorTurn(seq, msg))
+            }
+            "browser.request", "user.question", "question.cancelled" -> {
+                flushTools()
+                flushVerifies()
             }
             else -> {
                 flushVerifies()
@@ -330,6 +341,10 @@ fun AionClaudeSidebar(
     isNewChatMode: Boolean,
     onNewChat: () -> Unit,
     onSelectTask: (String) -> Unit,
+    showArchivedConversations: Boolean,
+    onToggleArchivedConversations: () -> Unit,
+    onArchiveConversation: (String) -> Unit,
+    onDeleteConversation: (String) -> Unit,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -404,7 +419,6 @@ fun AionClaudeSidebar(
                     )
                 }
             }
-
             Spacer(Modifier.height(8.dp))
 
             // "+ New Session / New Chat" primary dark button (like Claude Code UI & AionUI)
@@ -524,13 +538,27 @@ fun AionClaudeSidebar(
 
             Spacer(Modifier.height(10.dp))
 
-            // Conversations / Sessions Section (tightened spacing)
+            var pendingDeleteConversation by remember(selectedProject, showArchivedConversations) { mutableStateOf<JSONObject?>(null) }
+            pendingDeleteConversation?.let { task ->
+                AlertDialog(
+                    onDismissRequest = { pendingDeleteConversation = null },
+                    title = { Text("Delete conversation?") },
+                    text = { Text("The conversation, its events and approvals will be permanently deleted.") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            pendingDeleteConversation = null
+                            onDeleteConversation(task.getString("id"))
+                        }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                    },
+                    dismissButton = { TextButton(onClick = { pendingDeleteConversation = null }) { Text("Cancel") } },
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)
             ) {
                 Text(
-                    "Conversations",
+                    if (showArchivedConversations) "Archived" else "Conversations",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -541,6 +569,13 @@ fun AionClaudeSidebar(
                         "${tasks.size}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onToggleArchivedConversations, modifier = Modifier.size(40.dp), enabled = selectedProject.isNotBlank()) {
+                    Icon(
+                        if (showArchivedConversations) Icons.Default.ChatBubbleOutline else Icons.Default.Archive,
+                        if (showArchivedConversations) "Show conversations" else "Show archived conversations",
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
@@ -572,9 +607,9 @@ fun AionClaudeSidebar(
                             .clip(RoundedCornerShape(8.dp))
                     }
 
-                    Column(
+                    val rowContent: @Composable () -> Unit = { Column(
                         modifier = rowMod
-                            .clickable { onSelectTask(id) }
+                            .clickable(enabled = !showArchivedConversations) { onSelectTask(id) }
                             .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -625,7 +660,15 @@ fun AionClaudeSidebar(
                                     .padding(horizontal = 5.dp, vertical = 1.dp)
                             )
                         }
-                    }
+                    } }
+                    if (status in setOf("PLANNED", "COMPLETED", "NEEDS_VERIFICATION", "FAILED", "CANCELLED", "BLOCKED_SETUP", "INTERRUPTED")) {
+                        ConversationSwipeRow(
+                            archived = showArchivedConversations,
+                            onArchive = { onArchiveConversation(id) },
+                            onDelete = { pendingDeleteConversation = task },
+                            content = rowContent,
+                        )
+                    } else rowContent()
                 }
             }
 
@@ -689,6 +732,7 @@ fun ClaudeCodeTopBar(
     onSelectWorkspaceView: (Int) -> Unit,
     onOpenGit: () -> Unit,
     onOpenDevOps: () -> Unit = {},
+    onOpenApprovals: () -> Unit = {},
     onOpenCoolify: () -> Unit = {},
     onOpenSkills: () -> Unit = {},
     onOpenMcp: () -> Unit = {},
@@ -724,6 +768,9 @@ fun ClaudeCodeTopBar(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
+                IconButton(onClick = onOpenApprovals, enabled = online, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Default.Rule, "Pending approvals", modifier = Modifier.size(20.dp))
+                }
                 Column(Modifier.weight(1f)) {
                     val title = if (isNewChatMode || currentTask == null) {
                         "New Session"
@@ -1391,8 +1438,12 @@ fun AionClaudeAgentPane(
     onProceedPlan: (() -> Unit)? = null,
     onBrowserContinue: (Long) -> Unit = {},
     continuingBrowserRequest: Boolean = false,
+    onAnswerQuestion: (Long, Int?, String?) -> Unit,
+    answeringQuestion: Boolean,
     loadSkills: suspend (String) -> List<JSONObject>,
-    onSendPrompt: suspend (String) -> Boolean
+    onSendPrompt: suspend (String) -> Boolean,
+    onClearChatQueue: (String) -> Unit,
+    onOpenCoolifyReport: () -> Unit = {}
 ) {
     val rawAgents = if (agents.isNotEmpty()) agents.map {
         Triple(it.optString("name"), it.optString("display_name"), it.optBoolean("available", true))
@@ -1428,7 +1479,7 @@ fun AionClaudeAgentPane(
 
     val context = LocalContext.current
     val composerFocus = remember { FocusRequester() }
-    var editorValue by remember { mutableStateOf(TextFieldValue(prompt, TextRange(prompt.length))) }
+    var editorValue by remember(selectedProject, selectedTask) { mutableStateOf(TextFieldValue(prompt, TextRange(prompt.length))) }
     val promptValue = editorValue.takeIf { it.text == prompt } ?: TextFieldValue(prompt, TextRange(prompt.length))
     val insertSkill: (String) -> Unit = { command ->
         val draft = "$command "
@@ -1436,8 +1487,9 @@ fun AionClaudeAgentPane(
         onPrompt(draft)
         composerFocus.requestFocus()
     }
-    var attachments by remember(selectedProject) { mutableStateOf<List<AttachmentItem>>(emptyList()) }
-    var sendingPrompt by remember(selectedProject) { mutableStateOf(false) }
+    val attachmentDrafts = remember { mutableMapOf<Pair<String, String>, MutableState<List<AttachmentItem>>>() }
+    var attachments by attachmentDrafts.getOrPut(selectedProject to selectedTask) { mutableStateOf(emptyList()) }
+    var sendingPrompt by remember(selectedProject, selectedTask) { mutableStateOf(false) }
     val imageInputSupported = agents.firstOrNull { it.optString("name") == selectedAgent }
         ?.opt("supports_image_input") as? Boolean
     val readyPrompt = remember(prompt, attachments) {
@@ -1462,7 +1514,6 @@ fun AionClaudeAgentPane(
             try {
                 val bytes = withContext(Dispatchers.IO) {
                     when (source) {
-                        is AttachmentSource.PastedText -> source.text.toByteArray(Charsets.UTF_8)
                         is AttachmentSource.PickedFile -> readAttachment(context, source.uri)
                     }.also {
                         if (it.isEmpty()) throw AttachmentReadError("File is empty")
@@ -1539,18 +1590,6 @@ fun AionClaudeAgentPane(
         } catch (_: Exception) {
             Toast.makeText(context, "Voice recognition not available on device", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    val uploadTextAsAttachment: (String) -> Unit = { rawText ->
-        val ts = java.text.SimpleDateFormat("HHmmss", Locale.US).format(java.util.Date())
-        val item = AttachmentItem(
-            name = "pasted_$ts.txt",
-            type = "document",
-            upload = AttachmentUpload.Uploading,
-            source = AttachmentSource.PastedText(rawText),
-        )
-        attachments = attachments + item
-        uploadAttachment(item)
     }
 
     val doSendWithAttachments = {
@@ -2621,6 +2660,14 @@ fun AionClaudeAgentPane(
         val taskMode = currentTask.optString("mode", "build")
         val isRunning = currentTaskStatus in listOf("QUEUED", "PLANNING", "WAITING_APPROVAL", "EXECUTING", "VERIFYING", "REPAIRING")
         val pendingApproval = approvals.firstOrNull { it.optString("status") == "PENDING" }
+        val interaction = events.lastOrNull {
+            it.optString("kind") in setOf("browser.request", "user.question", "user", "question.cancelled")
+        }
+        val question = remember(interaction, currentTaskStatus) {
+            if (currentTaskStatus == "NEEDS_VERIFICATION" && interaction?.optString("kind") == "user.question") {
+                ChatQuestion.fromEvent(interaction)
+            } else null
+        }
 
         Column(
             modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
@@ -2631,10 +2678,11 @@ fun AionClaudeAgentPane(
                     state = currentTaskStatus,
                     onCommitClick = onCommitClick,
                     onPushClick = onPushClick,
-                    gitStatus = gitStatus
+                    gitStatus = gitStatus,
+                    waitingForAnswer = question != null,
                 )
 
-                val browserEvent = events.lastOrNull { it.optString("kind") in setOf("browser.request", "user") }
+                val browserEvent = interaction
                 if (browserEvent?.optString("kind") == "browser.request") {
                     val canContinue = currentTaskStatus in setOf("PLANNED", "COMPLETED", "NEEDS_VERIFICATION", "FAILED", "BLOCKED_SETUP")
                     BrowserRequestCard(
@@ -2663,11 +2711,7 @@ fun AionClaudeAgentPane(
                                 )
                             }
                             Spacer(Modifier.height(4.dp))
-                            Text(
-                                pendingApproval.optString("target"),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer
-                            )
+                            ApprovalRequestTarget(pendingApproval.optString("target"))
                             Spacer(Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                                 OutlinedButton(onClick = { onDeny(pendingApproval.optString("id")) }) { Text("Deny") }
@@ -2755,6 +2799,7 @@ fun AionClaudeAgentPane(
                             is ChatTurnItem.ToolBatch -> "tool_batch"
                             is ChatTurnItem.UserTurn -> "user_turn"
                             is ChatTurnItem.MessageTurn -> "message"
+                            is ChatTurnItem.CoolifyReport -> "coolify_report"
                             is ChatTurnItem.ThoughtTurn -> "thought"
                             is ChatTurnItem.VerifyGroup -> "verify"
                             is ChatTurnItem.ErrorTurn -> "error"
@@ -2814,6 +2859,16 @@ fun AionClaudeAgentPane(
                                 loadWorkspaceImage = loadWorkspaceImage,
                                 onApplyCode = { fname, code -> applyCodeData = Pair(fname, code) }
                             )
+                        }
+
+                        is ChatTurnItem.CoolifyReport -> {
+                            OutlinedCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Coolify", style = MaterialTheme.typography.titleSmall)
+                                    Text(turn.text, style = MaterialTheme.typography.bodyMedium)
+                                    TextButton(onClick = onOpenCoolifyReport) { Text("Open Coolify") }
+                                }
+                            }
                         }
 
                         is ChatTurnItem.ThoughtTurn -> {
@@ -3062,7 +3117,28 @@ fun AionClaudeAgentPane(
             }
 
             // Chat composer with a full-width editor above the controls.
-            Surface(
+            val queuedCount = currentTask.optInt("queued_count")
+            var showClearQueue by remember(selectedTask) { mutableStateOf(false) }
+            if (queuedCount > 0) {
+                TextButton(onClick = { showClearQueue = true }, enabled = canRun) {
+                    Text("$queuedCount queued · Clear queue")
+                }
+            }
+            if (showClearQueue) {
+                AlertDialog(
+                    onDismissRequest = { showClearQueue = false },
+                    title = { Text("Clear queued messages?") },
+                    text = { Text("The current turn will continue.") },
+                    confirmButton = {
+                        TextButton(onClick = { showClearQueue = false; onClearChatQueue(selectedTask) }) {
+                            Text("Clear queue")
+                        }
+                    },
+                    dismissButton = { TextButton(onClick = { showClearQueue = false }) { Text("Cancel") } },
+                )
+            }
+            if (question != null) UserQuestionCard(selectedTask, question, canRun && !answeringQuestion, onAnswerQuestion)
+            else Surface(
                 color = MaterialTheme.colorScheme.surface,
                 tonalElevation = 1.dp,
                 modifier = Modifier.fillMaxWidth()
@@ -3087,20 +3163,9 @@ fun AionClaudeAgentPane(
                         Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
                             BasicTextField(
                                 value = promptValue,
-                                onValueChange = update@{ value ->
+                                onValueChange = { value ->
                                     editorValue = value
-                                    val newText = value.text
-                                    if (newText == prompt) return@update
-                                    val delta = newText.length - prompt.length
-                                    val lineCount = newText.count { it == '\n' } + 1
-                                    val isLargePaste = delta >= 250 && (newText.length >= 500 || lineCount >= 10)
-                                    val isVeryLong = newText.length >= 1200 || lineCount >= 16
-                                    if (onUploadAttachment != null && (isLargePaste || isVeryLong)) {
-                                        onPrompt("")
-                                        uploadTextAsAttachment(newText)
-                                    } else {
-                                        onPrompt(newText)
-                                    }
+                                    if (value.text != prompt) onPrompt(value.text)
                                 },
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
                                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -3338,7 +3403,7 @@ fun AionClaudeAgentPane(
                                 ) {
                                     Icon(
                                         Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = "Send",
+                                        contentDescription = if (isRunning) "Queue message" else "Send",
                                         tint = if (sendEnabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(14.dp)
                                     )
@@ -3683,12 +3748,33 @@ private fun MessageContextMenu(
     content: @Composable () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    var showSelection by remember(text) { mutableStateOf(false) }
     WorkspaceContextMenu(modifier = modifier, touchMenu = false, menu = { dismiss ->
+        DropdownMenuItem(text = { Text("Select text") }, enabled = text.isNotBlank(), onClick = {
+            showSelection = true
+            dismiss()
+        })
         DropdownMenuItem(text = { Text("Copy message") }, enabled = text.isNotBlank(), onClick = {
             clipboard.setText(AnnotatedString(text))
             dismiss()
         })
     }) { SelectionContainer { content() } }
+    if (showSelection) SelectMessageText(text) { showSelection = false }
+}
+
+@Composable
+private fun SelectMessageText(text: String, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Select text") },
+        text = {
+            OutlinedTextField(
+                value = text, onValueChange = {}, readOnly = true,
+                modifier = Modifier.fillMaxWidth(), maxLines = 12,
+            )
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
+    )
 }
 
 @Composable
@@ -3735,6 +3821,8 @@ private fun StreamingAssistantMessageCard(
     }
     val displayText = if (revealedLength >= fullText.length) fullText else fullText.substring(0, revealedLength) + " ▍"
     val isLongText = fullText.length > 520 || turn.lineCount > 10
+    var showSelection by remember(turn.seq) { mutableStateOf(false) }
+    if (showSelection) SelectMessageText(fullText) { showSelection = false }
     var expandedText by rememberSaveable(turn.seq) {
         mutableStateOf(splitChatMedia(fullText).any { it is ChatContent.Image })
     }
@@ -3771,6 +3859,12 @@ private fun StreamingAssistantMessageCard(
             }
             Spacer(Modifier.weight(1f))
             if (fullText.isNotBlank()) {
+                Icon(
+                    Icons.Default.TextFields,
+                    contentDescription = "Select text",
+                    modifier = Modifier.clickable { showSelection = true }.padding(6.dp).size(15.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 val clipboard = LocalClipboardManager.current
                 var copiedMsg by remember(turn.key) { mutableStateOf(false) }
                 LaunchedEffect(copiedMsg) {

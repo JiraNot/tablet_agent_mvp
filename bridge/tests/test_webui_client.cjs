@@ -21,6 +21,7 @@ function createClient(request) {
       setAttribute(name, value) { this[name] = value; },
       appendChild(child) { this.children.push(child); },
       append(...children) { this.children.push(...children); },
+      showModal() { this.open = true; },
     };
   }
   function element(id) {
@@ -95,6 +96,34 @@ test('clipboard images upload with distinct paths and are sent with the prompt',
   assert.equal(element('attachmentsRow').hidden, true);
 });
 
+test('drafts follow their project and conversation even while a queued send is returning', async () => {
+  let accept;
+  const result = new Promise(resolve => { accept = resolve; });
+  const { run, element } = createClient(async (_method, _path, body) => {
+    assert.equal(body.task_id, 'first');
+    assert.equal(body.queue_if_busy, true);
+    assert.equal(body.prompt, 'first draft');
+    return result;
+  });
+  const prompt = element('promptInput');
+  run("state.selectedTask = 'first'; setChatDraft('first draft')");
+  const pending = run('submitChat()');
+  run("state.selectedTask = 'second'; syncChatDraft()");
+  assert.equal(prompt.value, '');
+  run("setChatDraft('second draft'); state.selectedProject = 'other'; syncChatDraft()");
+  assert.equal(prompt.value, '');
+  run("setChatDraft('other draft'); state.selectedProject = 'demo'; syncChatDraft()");
+  assert.equal(prompt.value, 'second draft');
+  accept({ id: 'first', queued: true });
+  await pending;
+  assert.equal(prompt.value, 'second draft');
+  run("state.selectedTask = 'first'; syncChatDraft()");
+  assert.equal(prompt.value, '');
+  run("state.selectedTask = ''; syncChatDraft(); setChatDraft('new session draft')");
+  run("state.selectedTask = 'second'; syncChatDraft(); state.selectedTask = ''; syncChatDraft()");
+  assert.equal(prompt.value, 'new session draft');
+});
+
 test('Files opens nested folders and text files, and goes up to the parent', async () => {
   const responses = {
     '/files?path=.': { files: [{ name: 'src dir', path: 'src dir', directory: true }] },
@@ -139,6 +168,42 @@ test('Files keeps the latest folder request and offers a direct download for bin
   const download = element('fileList').children[0].children[1];
   assert.equal(download.download, 'test app.apk');
   assert.equal(download.href, '/v1/projects/demo/file/download?path=build%2Ftest%20app.apk');
+});
+
+test('Files opens a nested .env masked and saves the original draft only while revealed', async () => {
+  const path = '/v1/projects/demo/file?path=config%2F.env';
+  const original = 'SAMPLE="line one\nline two"';
+  const saves = [];
+  const { element, run } = createClient(async (method, url, body) => {
+    if (method === 'POST') {
+      assert.equal(url, '/v1/projects/demo/files');
+      assert.equal(body.action, 'open_env');
+      assert.equal(body.path, 'config/.env');
+      return { path: 'config/.env' };
+    }
+    if (method === 'PUT') {
+      assert.equal(url, path);
+      saves.push(body.content);
+      return {};
+    }
+    if (url === path) return { content: original };
+    return { files: [{ name: '.env', path: 'config/.env', downloadable: false }] };
+  });
+  await run("loadFiles('config')");
+  await element('btnOpenEnv').handlers.click();
+  assert.equal(element('fileEditor').value, '');
+  assert.equal(element('fileEditor').readOnly, true);
+  assert.equal(element('fileList').children[0].children.some(child => child.download), false);
+  await element('btnSaveFile').handlers.click();
+  assert.deepEqual(saves, []);
+  element('btnRevealEnv').handlers.click();
+  assert.equal(element('fileEditor').value, original);
+  element('fileEditor').value += '\nADDED=fixture';
+  element('btnRevealEnv').handlers.click();
+  assert.equal(element('fileEditor').value, '');
+  element('btnRevealEnv').handlers.click();
+  await element('btnSaveFile').handlers.click();
+  assert.deepEqual(saves, [original + '\nADDED=fixture']);
 });
 
 test('a failed send keeps the file attached until it is removed', async () => {
@@ -227,4 +292,84 @@ test('browser handoff confirms the exact request and keeps the prompt draft', as
   assert.equal(element('promptInput').value, 'Keep this draft');
   run("state.events.push({ kind: 'user' });");
   assert.equal(run("renderBrowserRequest('NEEDS_VERIFICATION')"), null);
+});
+
+test('Coolify chat check preserves the draft and links an app from the report', async () => {
+  const { element, run } = createClient(async (method, path, body) => {
+    assert.equal(method, 'POST');
+    assert.equal(body.project, 'demo');
+    if (path === '/v1/tasks') {
+      assert.equal(body.prompt, '/coolify');
+      assert.equal(body.mode, 'plan');
+      assert.equal(body.use_worktree, false);
+      return { id: 'coolify-turn' };
+    }
+    if (path === '/v1/coolify/overview') {
+      assert.equal(body.url, undefined);
+      assert.equal(body.token, undefined);
+      return { apps: [{ uuid: 'fixture-app', name: 'Fixture', git_branch: 'staging' }] };
+    }
+    assert.equal(path, '/v1/coolify/link');
+    assert.equal(body.app_uuid, 'fixture-app');
+    return { linked: true };
+  });
+  element('promptInput').value = 'Keep this draft';
+  await element('btnCheckCoolify').handlers.click();
+  assert.equal(element('promptInput').value, 'Keep this draft');
+  run("state.events = [{ kind: 'coolify_report', message: 'This project has no linked app.' }]; renderChat()");
+  const report = element('chatFeed').children[0];
+  assert.equal(report.children[0].children[0].children[1].textContent, 'Coolify');
+  await report.children[2].handlers.click();
+  assert.equal(element('dlgCoolify').open, true);
+  assert.equal(element('coolifyLinkActions').hidden, false);
+  element('coolifyAppChoice').value = 'fixture-app';
+  element('coolifyAppChoice').handlers.change();
+  assert.equal(element('btnLinkCoolify').disabled, false);
+  await element('btnLinkCoolify').handlers.click();
+  assert.equal(element('btnLinkCoolify').disabled, true);
+});
+
+test('a delayed Coolify report cannot populate another project’s chat', async () => {
+  let finishEvents;
+  const delayedEvents = new Promise(resolve => { finishEvents = resolve; });
+  let requestEvents;
+  const eventsRequested = new Promise(resolve => { requestEvents = resolve; });
+  const { element, run } = createClient(async (_method, path) => {
+    if (path.endsWith('/events?after=0')) {
+      requestEvents();
+      return delayedEvents;
+    }
+    assert.equal(path, '/v1/tasks/old-report');
+    return { id: 'old-report', project: 'demo', status: 'COMPLETED' };
+  });
+  const pending = run("state.selectedTask = 'old-report'; loadSelectedTask(true)");
+  await eventsRequested;
+  await run("state.selectedProject = 'otro'; state.selectedTask = ''; loadSelectedTask(true)");
+  finishEvents({ events: [{ seq: 1, kind: 'coolify_report', message: 'Wrong project' }] });
+  await pending;
+  assert.equal(run('state.events.length'), 0);
+  assert.equal(element('chatFeed').children[0].children[0].textContent, "Hi, what's your plan for otro?");
+});
+
+test('the approval inbox resolves the request’s task instead of the selected chat', async () => {
+  let pending = true;
+  const { element } = createClient(async (method, path, body) => {
+    if (method === 'POST') {
+      assert.equal(path, '/v1/tasks/other-task/approvals/request-1');
+      assert.equal(body.decision, 'deny');
+      pending = false;
+      return { status: 'DENIED' };
+    }
+    assert.equal(path, '/v1/approvals/pending');
+    return { approvals: pending ? [{
+      id: 'request-1', task_id: 'other-task', type: 'command_execution',
+      project: 'other-project', target: 'fixture command', status: 'PENDING',
+    }] : [] };
+  });
+  await element('btnApprovalsInbox').handlers.click();
+  const [details, actions] = element('approvalInboxList').children[0].children;
+  assert.equal(details.children[0].textContent, 'other-project · command execution');
+  assert.equal(details.children.at(-1).textContent, 'fixture command');
+  await actions.children[0].handlers.click();
+  assert.equal(element('approvalInboxStatus').textContent, 'No pending approvals.');
 });

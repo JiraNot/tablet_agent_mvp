@@ -87,10 +87,15 @@ class LocalApi(
             .put("repositories", JSONArray(repositories.map { repo ->
                 JSONObject().put("folder", repo.folder).put("git_url", repo.gitUrl)
             })))
-    suspend fun tasks(project: String): JSONArray = request("GET", "/v1/tasks?project=${encode(project)}").getJSONArray("tasks")
+    suspend fun tasks(project: String, archived: Boolean = false): JSONArray =
+        request("GET", "/v1/tasks?project=${encode(project)}" + if (archived) "&archived=true" else "").getJSONArray("tasks")
+    suspend fun archiveConversation(taskId: String, archived: Boolean) =
+        request("POST", "/v1/tasks/${encode(taskId)}/archive", JSONObject().put("archived", archived))
+    suspend fun deleteConversation(taskId: String) = request("DELETE", "/v1/tasks/${encode(taskId)}")
     suspend fun agents(): JSONArray = request("GET", "/v1/agents").getJSONArray("agents")
-    suspend fun startTask(project: String, prompt: String, mode: String, agent: String = "codex", model: String = "", taskId: String = "", useWorktree: Boolean = false): JSONObject = request("POST", "/v1/tasks",
-        JSONObject().put("project", project).put("prompt", prompt).put("mode", mode).put("agent", agent).put("model", model).put("task_id", taskId).put("use_worktree", useWorktree))
+    suspend fun startTask(project: String, prompt: String, mode: String, agent: String = "codex", model: String = "", taskId: String = "", useWorktree: Boolean = false, queueIfBusy: Boolean = false): JSONObject = request("POST", "/v1/tasks",
+        JSONObject().put("project", project).put("prompt", prompt).put("mode", mode).put("agent", agent).put("model", model).put("task_id", taskId).put("use_worktree", useWorktree).put("queue_if_busy", queueIfBusy))
+    suspend fun clearChatQueue(taskId: String) = request("DELETE", "/v1/tasks/${encode(taskId)}/queue")
     suspend fun eventsPage(taskId: String, after: Int): JSONObject = request("GET", "/v1/tasks/${encode(taskId)}/events?after=$after")
     suspend fun events(taskId: String, after: Int): JSONArray = eventsPage(taskId, after).getJSONArray("events")
     suspend fun sendDeviceDiagnostics(report: JSONObject): JSONObject =
@@ -99,14 +104,26 @@ class LocalApi(
     suspend fun updateSettings(codexProotBypass: Boolean): JSONObject = request("PUT", "/v1/settings",
         JSONObject().put("codex_proot_sandbox_bypass", codexProotBypass))
     suspend fun approvals(taskId: String): JSONArray = request("GET", "/v1/tasks/${encode(taskId)}/approvals").getJSONArray("approvals")
+    suspend fun pendingApprovals(): JSONArray = request("GET", "/v1/approvals/pending").getJSONArray("approvals")
     suspend fun respondApproval(taskId: String, approvalId: String, allow: Boolean): JSONObject = request("POST",
         "/v1/tasks/${encode(taskId)}/approvals/${encode(approvalId)}",
         JSONObject().put("decision", if (allow) "allow" else "deny"))
     suspend fun continueBrowserRequest(taskId: String, sequence: Long) =
         request("POST", "/v1/tasks/${encode(taskId)}/browser/continue", JSONObject().put("request_seq", sequence))
+    suspend fun answerQuestion(taskId: String, sequence: Long, choice: Int?, answer: String?) =
+        request("POST", "/v1/tasks/${encode(taskId)}/question", JSONObject().put("request_seq", sequence).apply {
+            when {
+                choice != null -> put("choice", choice)
+                answer != null -> put("answer", answer)
+                else -> put("cancel", true)
+            }
+        })
     suspend fun cancelTask(taskId: String) = request("POST", "/v1/tasks/${encode(taskId)}/cancel", JSONObject())
     suspend fun files(project: String, dir: String = "."): JSONArray = request("GET", "/v1/projects/${encode(project)}/files?path=${encode(dir)}").getJSONArray("files")
     suspend fun file(project: String, path: String): JSONObject = request("GET", "/v1/projects/${encode(project)}/file?path=${encode(path)}")
+    internal suspend fun manageFile(project: String, action: String, path: String, name: String? = null): JSONObject =
+        request("POST", "/v1/projects/${encode(project)}/files",
+            JSONObject().put("action", action).put("path", path).put("name", name))
     suspend fun readWorkspaceImage(project: String, path: String, limit: Long): ByteArray {
         val output = ByteArrayOutputStream()
         downloadFile(project, path, maxSize = limit) { output }

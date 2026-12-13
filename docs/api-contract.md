@@ -8,6 +8,7 @@
 | GET | `/v1/projects` | locally available workspaces |
 | POST | `/v1/projects` | `{name, git_url?}`, create/clone |
 | GET | `/v1/projects/{name}/files?path=.` | safe directory list with a `downloadable` flag per entry |
+| POST | `/v1/projects/{name}/files` | Manage an entry with `{action, path, name?}`. Actions are `create_file`, `create_folder`, `open_env`, `rename`, and `delete` |
 | GET | `/v1/projects/{name}/file?path=.env` | raw small file content |
 | GET | `/v1/projects/{name}/file/download?path=build%2Fapp.apk` | stream an individual workspace file as an attachment after bearer or browser-session authentication |
 | PUT | `/v1/projects/{name}/file?path=.env` | `{content}` atomic write |
@@ -17,8 +18,12 @@
 | GET | `/v1/tasks/{uuid}` | persisted status and verification |
 | GET | `/v1/tasks/{uuid}/events?after=N` | next 120 ordered events + `{has_more, gap_detected, min_seq}` |
 | GET | `/v1/tasks/{uuid}/approvals` | pending and resolved tool approvals |
+| POST | `/v1/tasks/{uuid}/archive` | `{archived: true|false}` moves a finished conversation to or from the archive |
+| DELETE | `/v1/tasks/{uuid}` | delete a finished conversation and its events and approvals |
 | POST | `/v1/tasks/{uuid}/approvals/{id}` | `{decision:"allow|deny"}`, resolve approval |
 | POST | `/v1/tasks/{uuid}/browser/continue` | `{request_seq:int}`, acknowledge a browser request as the user and submit a follow-up to the same conversation |
+| POST | `/v1/tasks/{uuid}/question` | `{request_seq:int, choice:int}`, `{request_seq:int, answer:string}`, or `{request_seq:int, cancel:true}` |
+| GET | `/v1/approvals/pending` | live pending requests across projects, including `project`, `agent`, and `mode` |
 | POST | `/v1/tasks/{uuid}/cancel` | stop process, terminal task state |
 | GET | `/v1/diagnostics/device` | latest submitted Android client report, or `{"report":null}` |
 | POST | `/v1/diagnostics/device` | replace the latest Android client report after the user opts to send it |
@@ -36,7 +41,7 @@
 | DELETE | `/v1/projects/{name}` | safely stop preview/terminal and delete workspace |
 | POST | `/v1/projects/{name}/rename` | `{new_name}`, rename project and update task history |
 | GET | `/v1/projects/{name}/search?q=...` | fast workspace text grep (capped at 200 matches, redacting secrets) |
-| GET | `/v1/projects/{name}/git/status` | workspace git status including `upstream`, `ahead`, `behind`, and `can_push_to_upstream`. Counts compare with the local tracking ref without fetching and are null when unavailable |
+| GET | `/v1/projects/{name}/git/status` | workspace git status including `upstream`, `ahead`, `behind`, and `can_push_to_upstream`. Counts compare with the local tracking ref without fetching and are null when unavailable Includes optional `origin_tracking` and `github_auth_configured`. |
 | GET | `/v1/projects/{name}/git/diff` | unified git diff of uncommitted changes |
 | POST | `/v1/projects/{name}/git/commit` | `{message}`, audit-trailed manual commit |
 | POST | `/v1/projects/{name}/git/rollback` | discard uncommitted changes back to HEAD checkpoint |
@@ -64,6 +69,22 @@ States: `QUEUED`, `PLANNING`, `WAITING_APPROVAL`, `EXECUTING`, `VERIFYING`, `REP
 Build verification detects package scripts and Python tests. Projects with `bridge/tests/test_*.py` use `python3 -m unittest discover -s bridge/tests -v`. When no supported verifier is found, the task reports `NEEDS_VERIFICATION` with instructions to add a build or test script or a Python suite.
 
 ## Endpoint Details
+
+### Conversation history
+
+`GET /v1/tasks?project={name}` lists unarchived conversations. Add `archived=true` for archived conversations. Archived history remains readable. Restore an archived conversation before sending a follow-up. Archive and delete return HTTP 409 for nonterminal tasks. Deleting a conversation does not remove project files.
+
+Send `queue_if_busy: true` with an existing `task_id` to queue a follow-up while that conversation is running. The accepted response includes `queued: true` and the task includes `queued_count`. The Bridge starts queued turns in order after a successful turn and waits for an open question or browser request to be resolved. Queued messages survive a restart and resume after the next successful turn started by the user. `DELETE /v1/tasks/{uuid}/queue` clears pending messages in that conversation.
+
+### Approval inbox
+
+The authenticated inbox lists requests oldest first for tasks actively awaiting a decision. It omits requests that expired, were resolved, or lost their worker. Clients use the existing task-scoped decision endpoint. The first completed decision is returned on repeats. An expired or no-longer-active pending request cannot be approved. Targets are redacted and bounded for display. Branch and environment are only available when the underlying request identifies them.
+
+### Coolify reports in chat
+
+Sending `/coolify` or a supported standalone deployment status question through `POST /v1/tasks` produces a read-only report for the selected project. The Bridge uses its configured Coolify connection and the project's saved application link. It retrieves the latest deployment and identifies common build failures using known log patterns. The `coolify_report` task event contains plain text with the deployment status and fixed diagnostic messages. It never contains raw log text. Reports use the normal task event stream and do not launch an agent or a deploy. Other prompts retain the normal agent flow.
+
+File management paths are relative to the project. Creation requires an existing parent and rejects existing names with HTTP 409. `open_env` creates an empty `.env` if needed and returns its path without reading or replacing an existing file. For `rename`, supply a single new basename in `name`. `delete` accepts regular files and empty folders. Management operations reject symbolic links, internal paths, and registered repository roots. Protected files such as `.env` cannot be renamed through this endpoint. The text editor uses the existing GET and PUT routes.
 
 ### 1. Binary Attachment Upload Pipeline
 - **`POST /v1/projects/{name}/attachments`**
@@ -133,6 +154,10 @@ Codex chat accepts `[Attachment Image: .agents/attachments/<filename>]` from And
 - `GET /v1/projects` and the create response include `repositories` (an array of folder names) for these projects. Files, attachments, tasks and chat history still use the project name. File paths to repositories are relative to the project, for example `frontend/src/index.js`.
 - Use `/v1/projects/{project}/repos/{folder}/git/...`, `/terminal/...`, and `/preview/...` for repository tools. Their requests and responses follow the existing tool contracts. Git file paths are relative to that repository. Calling a tool on the project root without naming a repository returns `400`. Remote preview URLs use `/preview/{project}~{folder}/` with existing preview authentication.
 - Agent tasks run from the project root under the configured agent permissions, with one writing task at a time. A build records verification results by changed repository. Failed verifiers return `FAILED` with the repository and exit status for a follow-up. If any changed repository lacks a supported verifier, a build with no verifier failures returns `NEEDS_VERIFICATION`. Worktrees for the whole project are unavailable because each clone has its own Git root.
+
+### Questions in conversations
+
+For questions, an assistant can end its reply with `USER_QUESTION: {"question":"…","options":["…"],"recommended":0,"reason":"…"}`. Options, recommendation and reason are optional. The Bridge validates the payload and emits a `user.question` event containing the question, up to six choices, and optional recommendation. The client can submit a zero-based choice index or a custom answer. A successful request consumes that event and resumes the same conversation. Cancellation consumes the request without launching a new turn. Stale requests return HTTP 409. While paused the task uses `NEEDS_VERIFICATION` with the explanation “Waiting for your answer.”
 
 ### Browser requests in conversations
 
