@@ -133,6 +133,20 @@ for raw in sys.stdin:
                     break
             continue
 
+        if mode_env == "steer":
+            for steer_line in sys.stdin:
+                steer = json.loads(steer_line)
+                with calls_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(steer) + "\\n")
+                if (steer.get("method") != "turn/steer"
+                        or steer["params"].get("expectedTurnId") != turn_id):
+                    sys.exit(3)
+                if steer["params"]["input"][0]["text"] == "Reject fixture":
+                    emit({"jsonrpc": "2.0", "id": steer["id"], "error": {"code": -32602}})
+                    continue
+                emit({"jsonrpc": "2.0", "id": steer["id"], "result": {"turnId": turn_id}})
+                break
+
         if mode_env == "approval":
             emit({
                 "jsonrpc": "2.0",
@@ -273,6 +287,7 @@ class CodexAppServerHarnessTests(unittest.TestCase):
         import sys
         kwargs = {"ignore_cleanup_errors": True} if sys.version_info >= (3, 10) else {}
         self.tmp = tempfile.TemporaryDirectory(**kwargs)
+        self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
@@ -293,9 +308,6 @@ class CodexAppServerHarnessTests(unittest.TestCase):
         self.core = LocalCore(self.root / "home")
         self.core.update_settings({"codex_use_app_server": True})
         self.core.create_project("app_proj")
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def until_terminal(self, tid: str, timeout: float = 8.0) -> str:
         end = time.time() + timeout
@@ -337,6 +349,33 @@ class CodexAppServerHarnessTests(unittest.TestCase):
         self.assertIn("thread/resume", methods)
         resume_call = next(c for c in calls if c.get("method") == "thread/resume")
         self.assertEqual(resume_call["params"]["threadId"], "thread-appserver-123456")
+
+    def test_steer_rejection_preserves_queue_and_acknowledgment_consumes_it(self):
+        def wait_until(condition):
+            for _ in range(300):
+                if condition():
+                    return
+                time.sleep(0.01)
+            self.fail("Steer fixture did not reach the expected state")
+
+        with patch.dict(os.environ, self.env | {"FAKE_APP_SERVER_SCENARIO": "steer"}):
+            tid = self.core.start_task("app_proj", "Start fixture", "plan")["id"]
+            self.addCleanup(self.core.cancel, tid)
+            self.core.start_task("app_proj", "Reject fixture", "plan", task_id=tid, queue_if_busy=True)
+            wait_until(lambda: self.core.chat_queue(tid)["items"][0]["can_steer"])
+            item = self.core.chat_queue(tid)["items"][0]["id"]
+            self.core.steer_chat_queue(tid, item)
+            wait_until(lambda: self.core.chat_queue(tid)["items"][0]["can_steer"])
+            self.assertEqual(self.core.task(tid)["queued_count"], 1)
+            self.core.edit_chat_queue(tid, item, "Accepted fixture")
+            self.core.steer_chat_queue(tid, item)
+            self.assertEqual(self.until_terminal(tid), "PLANNED")
+            self.assertEqual(self.core.chat_queue(tid)["items"], [])
+            self.assertEqual([event["message"] for event in self.core.events(tid) if event["kind"] == "user"],
+                             ["Accepted fixture"])
+        calls = self.read_rpc_calls()
+        self.assertEqual(sum(call.get("method") == "turn/start" for call in calls), 1)
+        self.assertEqual(sum(call.get("method") == "turn/steer" for call in calls), 2)
 
     def test_exec_passes_image_bytes_and_keeps_prompt_separate_on_resume(self):
         self.core.update_settings({"codex_use_app_server": False})

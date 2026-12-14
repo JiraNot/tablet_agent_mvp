@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import dev_tools
+from runtime_temp import RuntimeTemp
 
 ALLOWED_MODES = {'plan', 'build'}
 COOLIFY_REPORT_PROMPTS = {
@@ -80,20 +81,42 @@ QUOTA_ERROR_RE = re.compile(
 
 class HermesMemoryLedger:
     @staticmethod
-    def memory_path(project_path: Path) -> Path:
+    @contextmanager
+    def _directory(project_path: Path, *, create: bool = False):
         agents_dir = project_path / '.agents'
-        agents_dir.mkdir(parents=True, exist_ok=True)
-        return agents_dir / 'memory.md'
+        if create:
+            agents_dir.mkdir(exist_ok=True)
+        if os.open not in os.supports_dir_fd or not hasattr(os, 'O_NOFOLLOW'):
+            if agents_dir.is_symlink():
+                raise OSError('Hermes memory directory is linked')
+            yield agents_dir, None
+            return
+        fd = os.open(agents_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            yield Path(''), fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _check_memory_file(info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError('Hermes memory file is linked or is not a regular file')
 
     @classmethod
     def load_memory(cls, project_path: Path) -> dict[str, list[str]]:
-        p = cls.memory_path(project_path)
-        if not p.is_file():
-            return cls.parse_memory('')
+        content = ''
         try:
-            content = p.read_text(encoding='utf-8')
-        except OSError:
-            content = ''
+            with cls._directory(project_path) as (directory, fd):
+                path = directory / 'memory.md'
+                cls._check_memory_file(os.stat(path, dir_fd=fd, follow_symlinks=False))
+                flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+                with os.fdopen(os.open(path, flags, dir_fd=fd), 'rb') as stream:
+                    cls._check_memory_file(os.fstat(stream.fileno()))
+                    raw = stream.read(MAX_FILE_BYTES + 1)
+                if len(raw) <= MAX_FILE_BYTES:
+                    content = raw.decode('utf-8')
+        except (OSError, UnicodeError):
+            pass
         return cls.parse_memory(content)
 
     @staticmethod
@@ -116,7 +139,6 @@ class HermesMemoryLedger:
 
     @classmethod
     def save_memory(cls, project_path: Path, data: dict[str, list[str]]):
-        p = cls.memory_path(project_path)
         lines = ['# Hermes Memory Ledger\n']
         lines.append('## Proven Patterns')
         for item in data.get('proven_patterns', [])[-15:]:
@@ -128,7 +150,25 @@ class HermesMemoryLedger:
         for item in data.get('past_fixes', [])[-15:]:
             lines.append(f'- {item}')
         lines.append('')
-        p.write_text('\n'.join(lines), encoding='utf-8')
+        with cls._directory(project_path, create=True) as (directory, fd):
+            path = directory / 'memory.md'
+            try:
+                info = os.stat(path, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                cls._check_memory_file(info)
+            temporary = directory / f'.memory-{uuid.uuid4().hex}.tmp'
+            stream_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            try:
+                with os.fdopen(stream_fd, 'w', encoding='utf-8') as stream:
+                    stream.write('\n'.join(lines))
+                os.replace(temporary, path, src_dir_fd=fd, dst_dir_fd=fd)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
 
     @classmethod
     def record_success(cls, project_path: Path, note: str):
@@ -172,7 +212,7 @@ class HermesMemoryLedger:
             parts.append('Known Pitfalls: ' + '; '.join(data['known_pitfalls'][-3:]))
         if not parts:
             return ''
-        joined = '\n'.join(parts)
+        joined = REDACTION.sub('[REDACTED]', '\n'.join(parts))
         return f'\n\nHermes Memory Ledger (.agents/memory.md):\n{joined[:max_chars]}'
 
 class BridgeError(Exception):
@@ -563,6 +603,8 @@ class LocalCore:
         self._recover_project_groups()
         self.procs: dict[str, subprocess.Popen] = {}
         self.app_server_turns: dict[str, tuple[subprocess.Popen, str, str]] = {}
+        self.app_server_write_lock = threading.Lock()
+        self.pending_steers: dict[str, tuple[str, int, str]] = {}
         self.thread_candidates: dict[str, str] = {}
         self.previews: dict[str, dict[str, Any]] = {}
         self.preview_start_locks: dict[str, threading.Lock] = {}
@@ -574,6 +616,7 @@ class LocalCore:
         self.approval_events: dict[str, tuple[threading.Event, float]] = {}
         self.task_queues: dict[str, list[dict[str, Any]]] = {}
         self.chat_queue_ready: set[str] = set()
+        self.chat_workers: set[str] = set()
         self.active_worktrees: dict[str, Path] = {}
         self.live_streams: dict[str, dict[str, Any]] = {}
         self.toolchain_lock = threading.Lock()
@@ -597,6 +640,8 @@ class LocalCore:
         self._init_db()
         self._load_server_secrets_into_env()
         self._recover_interrupted()
+        self.runtime_temp = RuntimeTemp(self.home / 'scratch')
+        self.runtime_temp.clean()
 
     def _load_token(self) -> str:
         if self.token_path.exists():
@@ -1417,7 +1462,7 @@ class LocalCore:
             return
 
         # Give Codex private snapshots so a workspace edit cannot swap the files after validation.
-        with tempfile.TemporaryDirectory(prefix='tablet-agent-images-') as directory:
+        with self.runtime_temp.directory() as directory:
             images = []
             remaining = MAX_ATTACHMENT_BYTES
             for name in names:
@@ -1442,7 +1487,7 @@ class LocalCore:
                     suffix = '.webp'
                 else:
                     raise BridgeError('Unsupported image attachment. Use PNG, JPEG, GIF, or WebP.')
-                path = Path(directory) / f'image-{len(images) + 1}{suffix}'
+                path = directory / f'image-{len(images) + 1}{suffix}'
                 path.write_bytes(data)
                 images.append(path)
                 remaining -= len(data)
@@ -1835,35 +1880,141 @@ class LocalCore:
     def clear_chat_queue(self, task_id: str) -> dict[str, Any]:
         with self.lock:
             self.task(task_id)
+            if task_id in self.pending_steers:
+                raise BridgeError('Wait for Codex to acknowledge the steering message', 409)
             self.chat_queue_ready.discard(task_id)
             with self._db() as db:
                 db.execute('DELETE FROM chat_queue WHERE task_id=?', (task_id,))
             return self.task(task_id)
 
-    def _dispatch_chat_queue(self, project: str):
+    def _chat_queue_paused(self, task_id: str) -> bool:
+        return any(self._pending_interaction(task_id, kind) is not None
+                   for kind in ('user.question', 'browser.request', 'preview.handoff'))
+
+    def chat_queue(self, task_id: str) -> dict[str, Any]:
+        with self.lock:
+            task = self.task(task_id)
+            active = self.app_server_turns.get(task_id)
+            pending = self.pending_steers.get(task_id)
+            with self._db() as db:
+                rows = db.execute(
+                    'SELECT id,prompt,mode,agent FROM chat_queue WHERE task_id=? ORDER BY id', (task_id,)
+                ).fetchall()
+                app_server_setting = db.execute(
+                    "SELECT value FROM settings WHERE key='codex_use_app_server'"
+                ).fetchone()
+            app_server_enabled = (app_server_setting[0] == 'true' if app_server_setting
+                                  else os.environ.get('TABLET_AGENT_EMBEDDED') == '1')
+            paused = self._chat_queue_paused(task_id)
+            can_steer = (not pending and active and all(active[1:]) and active[0].poll() is None
+                         and not paused and task['status'] in {'PLANNING', 'EXECUTING', 'REPAIRING'})
+            items = [
+                dict(row) | {
+                    'steering': bool(pending and pending[1] == row['id']),
+                    'can_steer': bool(can_steer and row['agent'] == task['agent'] == 'codex'
+                                      and row['mode'] == task['mode']
+                                      and not re.search(r'\[(?:Attached|Attachment (?:Image|Video|File)):', row['prompt'])),
+                }
+                for row in rows
+            ]
+            return {
+                'items': items,
+                'can_run': bool(items and task['archived_at'] is None and task['status'] in TERMINAL
+                                and task_id not in self.chat_workers and not paused),
+                'can_enable_app_server': task['agent'] == 'codex' and not app_server_enabled,
+            }
+
+    def edit_chat_queue(self, task_id: str, item_id: int, prompt: str) -> dict[str, Any]:
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 24000:
+            raise BridgeError('Prompt length must be 1-24000 characters')
+        with self.lock:
+            self.task(task_id)
+            pending = self.pending_steers.get(task_id)
+            if pending and pending[1] == item_id:
+                raise BridgeError('Wait for Codex to acknowledge the steering message', 409)
+            with self._db() as db:
+                changed = db.execute('UPDATE chat_queue SET prompt=? WHERE task_id=? AND id=?',
+                                     (prompt, task_id, item_id)).rowcount
+            if not changed:
+                raise BridgeError('Queued message not found', 404)
+            return self.chat_queue(task_id)
+
+    def steer_chat_queue(self, task_id: str, item_id: int) -> dict[str, Any]:
+        with self.lock:
+            item = next((row for row in self.chat_queue(task_id)['items'] if row['id'] == item_id), None)
+            if item is None:
+                raise BridgeError('Queued message not found', 404)
+            if not item['can_steer']:
+                raise BridgeError('Steer requires an active Codex app-server turn and a text message in the same mode', 409)
+            proc, thread_id, turn_id = self.app_server_turns[task_id]
+            rpc_id = 'steer-' + uuid.uuid4().hex
+            self.pending_steers[task_id] = (rpc_id, item_id, item['prompt'])
+            payload = {'jsonrpc': '2.0', 'id': rpc_id, 'method': 'turn/steer', 'params': {
+                'threadId': thread_id, 'expectedTurnId': turn_id,
+                'input': [{'type': 'text', 'text': item['prompt'], 'text_elements': []}],
+            }}
+        if not self._send_app_rpc(proc, payload):
+            with self.lock:
+                pending = self.pending_steers.get(task_id)
+                if pending and pending[0] == rpc_id:
+                    self.pending_steers.pop(task_id)
+            raise BridgeError('The active turn ended; the message remains queued', 409)
+        return self.chat_queue(task_id)
+
+    def _finish_steer(self, task_id: str, data: dict[str, Any], expected_turn: str) -> bool:
+        with self.lock:
+            pending = self.pending_steers.get(task_id)
+            if pending is None or data.get('id') != pending[0]:
+                return False
+            self.pending_steers.pop(task_id)
+            result = data.get('result')
+            if 'error' in data or not isinstance(result, dict) or result.get('turnId') != expected_turn:
+                self.append(task_id, 'error', 'Codex could not steer the active turn. The message remains queued.')
+            else:
+                with self._db() as db:
+                    db.execute('DELETE FROM chat_queue WHERE task_id=? AND id=?', (task_id, pending[1]))
+                self.append(task_id, 'user', pending[2])
+            return True
+
+    def run_chat_queue(self, task_id: str) -> dict[str, Any]:
+        with self.lock:
+            task = self.task(task_id)
+            if not self.chat_queue(task_id)['can_run']:
+                raise BridgeError('The conversation is not ready to run its queue', 409)
+            self.chat_queue_ready.add(task_id)
+            if not self._dispatch_chat_queue(task['project'], only_task=task_id):
+                self.chat_queue_ready.discard(task_id)
+                raise BridgeError('The queue could not start. Resolve any active project work and try again.', 409)
+            return self.task(task_id)
+
+    def _dispatch_chat_queue(self, project: str, *, only_task: str | None = None) -> bool:
+        started = False
         with self.lock:
             if not self.chat_queue_ready:
-                return
+                return False
             with self._db() as db:
                 pending = db.execute(
                     "SELECT q.*, t.agent AS current_agent FROM chat_queue q JOIN tasks t ON t.id=q.task_id "
-                    "WHERE t.project=? AND t.archived_at IS NULL AND t.status IN ('PLANNED','COMPLETED','NEEDS_VERIFICATION') "
+                    "WHERE t.project=? AND t.archived_at IS NULL "
+                    "AND t.status IN ('PLANNED','COMPLETED','NEEDS_VERIFICATION','FAILED','CANCELLED','INTERRUPTED','BLOCKED_SETUP') "
                     "AND q.id=(SELECT min(id) FROM chat_queue WHERE task_id=t.id) ORDER BY q.id", (project,),
                 ).fetchall()
             for item in pending:
                 task_id = item['task_id']
-                if task_id not in self.chat_queue_ready:
+                if task_id not in self.chat_queue_ready or task_id in self.chat_workers or (only_task and only_task != task_id):
                     continue
-                if any(self._pending_interaction(task_id, kind) is not None for kind in ('user.question', 'browser.request', 'preview.handoff')):
+                if self._chat_queue_paused(task_id):
                     continue
                 try:
                     self.start_task(project, item['prompt'], item['mode'], item['agent'], item['model'], task_id,
                                     interaction_resume=item['agent'] == item['current_agent'], queued_message_id=item['id'],
                                     **({'preview_repository': item['preview_repository']} if item['preview_repository'] else {}))
                     self.chat_queue_ready.discard(task_id)
+                    started = True
                 except BridgeError as err:
                     if err.status != 409:
                         self.append(task_id, 'error', 'A queued message could not start. Review or clear the queue.')
+        return started
 
     def events_page(self, task_id: str, after_seq: int = 0) -> dict[str, Any]:
         self.task(task_id)
@@ -2822,8 +2973,8 @@ class LocalCore:
             with self._db() as db:
                 if clean_tid:
                     same_busy = db.execute(
-                        "SELECT project, archived_at FROM tasks WHERE id=? AND status IN ('QUEUED','PLANNING','WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING') LIMIT 1",
-                        (clean_tid,),
+                        "SELECT project, archived_at FROM tasks WHERE id=? AND (? OR status IN ('QUEUED','PLANNING','WAITING_APPROVAL','EXECUTING','VERIFYING','REPAIRING')) LIMIT 1",
+                        (clean_tid, clean_tid in self.chat_workers),
                     ).fetchone()
                     if same_busy:
                         if queue_if_busy and not coolify_report and same_busy['project'] == project and same_busy['archived_at'] is None:
@@ -3134,14 +3285,7 @@ class LocalCore:
         emitted_messages: set[str] = set()
 
         def send_rpc(payload: dict[str, Any]) -> bool:
-            try:
-                if proc.stdin and proc.poll() is None:
-                    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
-                    proc.stdin.flush()
-                    return True
-            except OSError:
-                pass
-            return False
+            return self._send_app_rpc(proc, payload)
 
         done = threading.Event()
         def timeout_kill():
@@ -3196,6 +3340,10 @@ class LocalCore:
                     continue
 
                 # Response to client-initiated JSON-RPC requests
+                if isinstance(rpc_id, str) and rpc_id.startswith('steer-'):
+                    self._finish_steer(task_id, data, active_turn_id)
+                    continue
+
                 if rpc_id in (2, 20):
                     if 'error' in data:
                         if rpc_id == 2 and thread_id:
@@ -3370,8 +3518,21 @@ class LocalCore:
             self._unregister_pid(pid_key)
             with self.lock:
                 self.app_server_turns.pop(task_id, None)
+                if self.pending_steers.pop(task_id, None) is not None:
+                    self.append(task_id, 'error', 'The active turn closed before acknowledging Steer. The message remains queued.')
                 if self.procs.get(task_id) is proc:
                     self.procs.pop(task_id, None)
+
+    def _send_app_rpc(self, proc: subprocess.Popen, payload: dict[str, Any]) -> bool:
+        with self.app_server_write_lock:
+            try:
+                if proc.stdin and proc.poll() is None:
+                    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+                    proc.stdin.flush()
+                    return True
+            except (OSError, ValueError):
+                pass
+        return False
 
     def _kill(self, proc: subprocess.Popen):
         if proc.poll() is not None: return
@@ -3406,13 +3567,9 @@ class LocalCore:
                     waiter[0].set()
         if turn_info:
             t_proc, t_tid, t_turn = turn_info
-            if t_tid and t_turn and t_proc.stdin and t_proc.poll() is None:
-                try:
-                    req = {'jsonrpc': '2.0', 'id': 99, 'method': 'turn/interrupt', 'params': {'threadId': t_tid, 'turnId': t_turn}}
-                    t_proc.stdin.write(json.dumps(req) + '\n')
-                    t_proc.stdin.flush()
-                except OSError:
-                    pass
+            if t_tid and t_turn:
+                req = {'jsonrpc': '2.0', 'id': 99, 'method': 'turn/interrupt', 'params': {'threadId': t_tid, 'turnId': t_turn}}
+                self._send_app_rpc(t_proc, req)
         if proc: self._kill(proc)
         return self.task(task_id)
 
@@ -3520,10 +3677,11 @@ class LocalCore:
         project_name = rec['project']
         with self.lock:
             project_path = self.active_worktrees.get(task_id) or self._project(project_name)
-        if self.task(task_id)['status']=='CANCELLED': return
+            self.chat_workers.add(task_id)
         image_files = ExitStack()
         pending_interaction = None
         try:
+            if self.task(task_id)['status']=='CANCELLED': return
             effective_prompt = turn_prompt if (turn_prompt and turn_prompt.strip()) else rec['prompt']
             if self._is_coolify_report_prompt(effective_prompt):
                 self._run_coolify_report(task_id, project_name)
@@ -3710,19 +3868,27 @@ class LocalCore:
                     if self.task(task_id)['status']=='CANCELLED': return
                     if rc_inst != 0:
                         self.set_status(task_id,'FAILED',error=f'{pkg_mgr} install failed (exit {rc_inst})',verification=inst_out); return
+            verifier_command = ' '.join(command)
+            repair_failure = ''
             for attempt in range(2):
                 rc, verify_output=self._run(task_id, command, project_path, timeout=300, phase='verify')
                 if self.task(task_id)['status']=='CANCELLED':return
                 if rc==0:
-                    HermesMemoryLedger.record_success(project_path, f"Verified: {' '.join(command)}")
+                    try:
+                        HermesMemoryLedger.record_success(project_path, f'Verified: {verifier_command}')
+                        if repair_failure:
+                            HermesMemoryLedger.record_fix(project_path, repair_failure, f'Repair verified by {verifier_command}')
+                    except (OSError, UnicodeError):
+                        self.append(task_id, 'log', 'Verification passed. Hermes could not save the result.')
                     self.set_status(task_id,'COMPLETED',verification='Verified: '+ ' '.join(command)+'\n'+verify_output[-2000:]);return
                 if attempt==1:
-                    HermesMemoryLedger.record_pitfall(project_path, f"{' '.join(command)} failed: {verify_output[:120]}")
+                    try:
+                        HermesMemoryLedger.record_pitfall(project_path, f'{verifier_command} failed after repair (exit {rc})')
+                    except (OSError, UnicodeError):
+                        self.append(task_id, 'log', 'Hermes could not save the verification result.')
                     self.append(task_id, 'verification', f'VERIFICATION_FAILED: {" ".join(command)} exited with code {rc} after repair attempt.')
                     self.set_status(task_id,'FAILED',error=f'VERIFICATION_FAILED: Build verification failed after repair (exit {rc})',verification=verify_output);return
-                chk_sha = self.create_git_checkpoint(project_name, f'task-{task_id[:8]}-pre-repair')
-                if chk_sha:
-                    self.append(task_id, 'log', f'Created pre-repair Git checkpoint {chk_sha[:8]} (rollback available)')
+                repair_failure = f'{verifier_command} failed (exit {rc})'
                 self.set_status(task_id,'REPAIRING',verification=verify_output)
                 fix_prompt=(f'Your previous task for project {project_name} was not verified.\n'
                             f'Command: {" ".join(command)}\nExit code: {rc}\nError log:\n{REDACTION.sub("[REDACTED]",verify_output)[-2400:]}\n'
@@ -3738,14 +3904,16 @@ class LocalCore:
                     rc,repair_output=self._run(task_id,fix_cmd,project_path,timeout=1200,phase='agent')
                 if self.task(task_id)['status']=='CANCELLED':return
                 if rc:
-                    HermesMemoryLedger.record_pitfall(project_path, f"Repair failed on {' '.join(command)}: {verify_output[:120]}")
+                    try:
+                        HermesMemoryLedger.record_pitfall(project_path, f'Repair for {verifier_command} exited with code {rc}')
+                    except (OSError, UnicodeError):
+                        self.append(task_id, 'log', 'Hermes could not save the repair result.')
                     self.set_status(task_id,'FAILED',error='Agent repair attempt failed',verification=verify_output,result=repair_output);return
                 wait_message = self._interaction_wait_message(task_id)
                 if wait_message:
                     self._remember_thread(project_name, task_id, agent_name)
                     pending_interaction = (repair_output, wait_message)
                     return
-                HermesMemoryLedger.record_fix(project_path, verify_output, repair_output)
                 self._remember_thread(project_name,task_id, agent_name)
                 self.set_status(task_id,'VERIFYING')
         except Exception as exc:
@@ -3765,11 +3933,12 @@ class LocalCore:
                     self.live_streams.pop(task_id, None)
                 self.cleanup_worktree(project_name, task_id)
                 with self.lock:
+                    self.chat_workers.discard(task_id)
                     if pending_interaction is not None:
                         result, verification = pending_interaction
                         self.set_status(task_id, 'NEEDS_VERIFICATION', result=result, verification=verification)
                     finished = self.task(task_id)
-                    if finished['queued_count'] and finished['status'] in {'PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION'}:
+                    if finished['queued_count'] and finished['status'] in {'PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED'}:
                         self.chat_queue_ready.add(task_id)
                     else:
                         self.chat_queue_ready.discard(task_id)
@@ -5771,8 +5940,7 @@ if __name__ == '__main__':
             'Reply with only the saved absolute path.',
         ])
 
-        with tempfile.TemporaryDirectory(prefix=f'omnidev-{prov}-img-') as tmp_dir:
-            tmp_path = Path(tmp_dir)
+        with self.runtime_temp.directory() as tmp_path:
             started_at = time.time()
             env = os.environ.copy()
             env.update({'TERM': 'dumb', 'CI': '1'})

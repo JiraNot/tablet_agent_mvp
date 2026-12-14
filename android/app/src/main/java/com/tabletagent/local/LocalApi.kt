@@ -12,6 +12,7 @@ import java.net.URL
 import java.net.URLEncoder
 
 data class RepositoryClone(val folder: String, val gitUrl: String)
+internal class BridgeHttpException(val status: Int, message: String) : IllegalStateException(message)
 
 /** Defaults to the local Android bridge; supports optional Remote Bridge (e.g., Cloudflare Tunnel). */
 class LocalApi(
@@ -55,9 +56,11 @@ class LocalApi(
                 val code = conn.responseCode
                 val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "{}"
-                val parsed = JSONObject(raw.ifBlank { "{}" })
-                if (code !in 200..299) throw IllegalStateException(parsed.optString("error", "HTTP $code"))
-                parsed
+                if (code !in 200..299) {
+                    val message = runCatching { JSONObject(raw).optString("error", "HTTP $code") }.getOrDefault("HTTP $code")
+                    throw BridgeHttpException(code, message)
+                }
+                JSONObject(raw.ifBlank { "{}" })
             } finally { conn.disconnect() }
         }
 
@@ -109,6 +112,13 @@ class LocalApi(
     suspend fun startTask(project: String, prompt: String, mode: String, agent: String = "codex", model: String = "", taskId: String = "", useWorktree: Boolean = false, queueIfBusy: Boolean = false, previewRepository: String = ""): JSONObject = request("POST", "/v1/tasks",
         JSONObject().put("project", project).put("prompt", prompt).put("mode", mode).put("agent", agent).put("model", model).put("task_id", taskId).put("use_worktree", useWorktree).put("queue_if_busy", queueIfBusy).put("preview_repository", previewRepository))
     suspend fun clearChatQueue(taskId: String) = request("DELETE", "/v1/tasks/${encode(taskId)}/queue")
+    suspend fun chatQueue(taskId: String) = request("GET", "/v1/tasks/${encode(taskId)}/queue")
+    suspend fun editChatQueue(taskId: String, itemId: Long, prompt: String) =
+        request("PUT", "/v1/tasks/${encode(taskId)}/queue/$itemId", JSONObject().put("prompt", prompt))
+    suspend fun steerChatQueue(taskId: String, itemId: Long) =
+        request("POST", "/v1/tasks/${encode(taskId)}/queue/$itemId", JSONObject())
+    suspend fun runChatQueue(taskId: String) = request("POST", "/v1/tasks/${encode(taskId)}/queue", JSONObject())
+    suspend fun enableCodexAppServer() = request("PUT", "/v1/settings", JSONObject().put("codex_use_app_server", true))
     suspend fun eventsPage(taskId: String, after: Int): JSONObject = request("GET", "/v1/tasks/${encode(taskId)}/events?after=$after")
     suspend fun events(taskId: String, after: Int): JSONArray = eventsPage(taskId, after).getJSONArray("events")
     suspend fun sendDeviceDiagnostics(report: JSONObject): JSONObject =
@@ -412,6 +422,7 @@ class LocalApi(
     suspend fun serverOpsInstallCli(cli: String): JSONObject =
         request("POST", "/v1/server/ops/install-cli", JSONObject().put("target", cli))
     suspend fun serverOpsAdbDevices(): JSONObject = request("GET", "/v1/server/ops/adb")
+    suspend fun cleanBridgeTemp(): JSONObject = request("POST", "/v1/server/ops/clean-temp", JSONObject())
     suspend fun serverOpsAdbPair(target: String, code: String): JSONObject =
         request("POST", "/v1/server/ops/adb/pair", JSONObject().put("target", target).put("code", code))
     suspend fun serverOpsAdbConnect(target: String): JSONObject =

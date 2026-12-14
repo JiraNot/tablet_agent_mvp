@@ -264,14 +264,11 @@ body {
   gap: 8px;
 }
 
-.view-tabs, .tool-buttons {
+.view-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
   align-items: center;
-}
-
-.view-tabs {
   background: var(--surface-2);
   padding: 3px;
   border-radius: 10px;
@@ -813,7 +810,65 @@ body {
   gap: 4px;
 }
 .conversation-row .nav-item { flex: 1; min-width: 0; }
-.conversation-row select { max-width: 6em; }
+.conversation-more {
+  flex: 0 0 36px;
+  min-block-size: 40px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 1.25rem;
+  cursor: pointer;
+}
+.conversation-more:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.action-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+}
+.action-popover:popover-open { display: grid; }
+.conversation-actions { inline-size: 9rem; }
+.chat-queue-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+}
+.chat-queue-item > div:first-child { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-queue-item textarea { inline-size: 100%; resize: vertical; }
+.workspace-tools { inline-size: 15rem; }
+.action-popover .nav-item { min-block-size: 36px; }
+.action-popover .danger-text { color: var(--danger); }
+.action-group + .action-group {
+  margin-block-start: 5px;
+  padding-block-start: 5px;
+  border-block-start: 1px solid var(--border);
+}
+.action-group h2 {
+  margin: 5px 10px 2px;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+#workspaceTools #repositoryPicker {
+  display: grid;
+  gap: 4px;
+  padding: 6px 10px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+#workspaceTools #repositorySelect { min-inline-size: 0; inline-size: 100%; }
 
 .file-download {
   text-decoration: none;
@@ -1204,30 +1259,13 @@ dialog::backdrop {
   border-inline-end: 1px solid var(--border);
   min-inline-size: 0;
 }
-#btnWorkspaceTools, #btnFilesBack, #btnFilesEditor { display: none; }
+#btnFilesBack, #btnFilesEditor { display: none; }
 
 @container (max-width: 980px) {
   .topbar { position: relative; padding: 6px 10px; gap: 6px; }
   .topbar-left { flex: 1 1 10rem; }
   .session-title { max-inline-size: 100%; }
   .topbar-nav { gap: 4px; }
-  #btnWorkspaceTools { display: inline-flex; }
-  #workspaceTools {
-    display: none;
-    position: absolute;
-    z-index: 22;
-    inset-block-start: 100%;
-    inset-inline-end: 8px;
-    max-inline-size: min(32rem, calc(100% - 16px));
-    max-block-size: max(6rem, 55dvh);
-    overflow: auto;
-    padding: 8px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    box-shadow: var(--shadow-md);
-  }
-  #btnWorkspaceTools[aria-expanded="true"] + #workspaceTools { display: flex; }
 }
 @container (max-width: 720px) {
   #btnSplitView { display: none; }

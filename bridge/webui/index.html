@@ -63,25 +63,34 @@
           <div class="view-tabs" role="tablist" aria-label="Primary view">
             <button type="button" class="tab-btn active" data-view="chat" role="tab" aria-selected="true">Chat</button>
             <button type="button" class="tab-btn" data-view="files" role="tab" aria-selected="false">Files</button>
-            <button type="button" class="tab-btn" data-view="terminal" role="tab" aria-selected="false">Terminal</button>
-            <button type="button" class="tab-btn" data-view="git" role="tab" aria-selected="false">Git</button>
             <button type="button" class="tab-btn" data-view="preview" role="tab" aria-selected="false">Preview</button>
-            <button type="button" class="tab-btn" data-view="docker" role="tab" aria-selected="false">Docker</button>
-            <button type="button" class="chip-btn" id="btnSplitView" title="Side-by-side Chat + Preview" aria-pressed="false">◫ Split</button>
           </div>
           <button type="button" class="chip-btn" id="btnWorkspaceTools" aria-controls="workspaceTools" aria-expanded="false">Tools</button>
-          <div class="tool-buttons" id="workspaceTools">
-            <button type="button" class="chip-btn" id="btnApprovalsInbox">Approvals</button>
-            <label id="repositoryPicker" hidden>Repository <select id="repositorySelect"></select></label>
-            <button type="button" class="chip-btn" id="btnInstructions">AGENTS.md</button>
-            <button type="button" class="chip-btn" id="btnMemory">Memory</button>
-            <button type="button" class="chip-btn" id="btnCoolify">Coolify</button>
-            <button type="button" class="chip-btn" id="btnSkills">Skills</button>
-            <button type="button" class="chip-btn" id="btnMcp">MCP</button>
-            <button type="button" class="chip-btn" id="btnGenImage">🎨 Image</button>
-            <button type="button" class="chip-btn" id="btnExportZip">Export .zip</button>
-            <button type="button" class="chip-btn" id="btnServerOps">⚡ Server Ops</button>
-            <button type="button" class="chip-btn" id="btnToken">Token</button>
+          <div class="action-popover workspace-tools" id="workspaceTools" popover aria-label="Workspace tools">
+            <div class="action-group">
+              <h2>Views</h2>
+              <button type="button" class="nav-item" data-view="terminal" aria-pressed="false">Terminal</button>
+              <button type="button" class="nav-item" data-view="git" aria-pressed="false">Git</button>
+              <button type="button" class="nav-item" data-view="docker" aria-pressed="false">Docker</button>
+              <button type="button" class="nav-item" id="btnSplitView" aria-pressed="false">Split chat and preview</button>
+            </div>
+            <div class="action-group">
+              <h2>Project</h2>
+              <label id="repositoryPicker" hidden>Repository <select id="repositorySelect"></select></label>
+              <button type="button" class="nav-item" id="btnApprovalsInbox">Approvals</button>
+              <button type="button" class="nav-item" id="btnInstructions">AGENTS.md</button>
+              <button type="button" class="nav-item" id="btnMemory">Memory</button>
+              <button type="button" class="nav-item" id="btnExportZip">Export .zip</button>
+            </div>
+            <div class="action-group">
+              <h2>Workspace</h2>
+              <button type="button" class="nav-item" id="btnSkills">Skills</button>
+              <button type="button" class="nav-item" id="btnMcp">MCP</button>
+              <button type="button" class="nav-item" id="btnGenImage">Generate image</button>
+              <button type="button" class="nav-item" id="btnCoolify">Coolify</button>
+              <button type="button" class="nav-item" id="btnServerOps">Server Ops</button>
+              <button type="button" class="nav-item" id="btnToken">Token</button>
+            </div>
           </div>
         </nav>
       </header>
@@ -472,7 +481,9 @@
                     <button type="button" class="primary-btn small" id="btnOpsPull">Git Pull Server</button>
                     <button type="button" class="danger-btn small" id="btnOpsRestart">Restart Bridge Service</button>
                     <button type="button" class="chip-btn" id="btnOpsRefresh">Refresh</button>
+                    <button type="button" class="chip-btn" id="btnOpsCleanTemp">Clean expired temp files</button>
                   </div>
+                  <p class="muted" id="opsCleanupStatus" role="status" hidden></p>
                 </div>
                 <details class="settings-disclosure">
                   <summary>Build tools, ADB and CLI installation</summary>
@@ -656,6 +667,22 @@
         </div>
         <p class="muted" id="githubReposStatus">Uses GITHUB_TOKEN saved in Settings → Account &amp; security.</p>
         <div id="githubReposList" class="stack-list"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="dlgChatQueue" class="wide-dialog" aria-labelledby="dlgChatQueueTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h1 id="dlgChatQueueTitle">Queued messages</h1>
+        <button type="button" class="icon-btn" data-close="dlgChatQueue" aria-label="Close">✕</button>
+      </div>
+      <p class="muted">Steer sends a text message to the active Codex app-server turn.</p>
+      <button type="button" class="chip-btn" id="btnQueueEnableAppServer" hidden>Enable app-server for future Codex turns</button>
+      <div id="chatQueueList" class="stack-list"></div>
+      <div class="modal-actions">
+        <button type="button" class="ghost-btn" id="btnClearChatQueue">Clear queue</button>
+        <button type="button" class="primary-btn" id="btnRunChatQueue" hidden>Run next</button>
       </div>
     </div>
   </dialog>

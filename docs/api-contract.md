@@ -75,7 +75,13 @@ Build verification detects package scripts and Python tests. Projects with `brid
 
 `GET /v1/tasks?project={name}` lists unarchived conversations. Add `archived=true` for archived conversations. Archived history remains readable. Restore an archived conversation before sending a follow-up. Archive and delete return HTTP 409 for nonterminal tasks. Deleting a conversation does not remove project files.
 
-Send `queue_if_busy: true` with an existing `task_id` to queue a follow-up while that conversation is running. The accepted response includes `queued: true` and the task includes `queued_count`. The Bridge starts queued turns in order after a successful turn and waits for an open question or browser request to be resolved. Queued messages survive a restart and resume after the next successful turn started by the user. `DELETE /v1/tasks/{uuid}/queue` clears pending messages in that conversation.
+Send `queue_if_busy: true` with an existing `task_id` to queue a follow-up while that conversation is running. The accepted response includes `queued: true` and the task includes `queued_count`. The Bridge starts queued turns in order after a completed or failed turn. Questions, browser requests and shared Preview handoffs pause the queue. Cancellation, setup failure and Bridge restart preserve pending messages for the user to resume.
+
+- `GET /v1/tasks/{uuid}/queue` returns ordered `items` with `id`, `prompt`, `mode`, `agent`, `can_steer` and `steering`, plus `can_run` and `can_enable_app_server`. A user can enable app-server for future Codex turns through the existing `PUT /v1/settings` flag.
+- `PUT /v1/tasks/{uuid}/queue/{id}` accepts `{prompt}` to edit a pending message in place. Its order and execution settings are retained.
+- `POST /v1/tasks/{uuid}/queue/{id}` starts steering a text-only queued message into an active Codex app-server turn of the same mode. The item remains queued until Codex acknowledges it. Failed or unsupported steering leaves it in the queue.
+- `POST /v1/tasks/{uuid}/queue` starts the oldest pending message in an idle conversation. It respects the same interaction and project build guards.
+- `DELETE /v1/tasks/{uuid}/queue` clears pending messages. Editing or clearing a message while it is being sent to Codex returns HTTP 409.
 
 ### Approval inbox
 
@@ -210,3 +216,9 @@ Chat submissions may include `preview_repository` with the current repository fo
 ## Design skills
 
 `GET /v1/skills?project={name}` lists the shared design skills for every project. The five commands are `/brainstorming`, `/taste-skill`, `/icons`, `/impeccable`, and `/layout-audit`. `/design-workflow` loads all five for the current turn. These entries return `manual_only: true` and `enabled: false`. Invoke them in chat. Attempts to persistently enable them with `POST /v1/skills/toggle` return HTTP 400.
+
+## Bridge scratch maintenance
+
+`POST /v1/server/ops/clean-temp` returns `supported`, `removed` and `failed`. It removes only unlocked Bridge scratch directories older than 24 hours in the Bridge data directory. The Bridge applies the same cleanup at startup. Active jobs, workspace files, saved attachments and system temporary directories are outside its scope.
+
+Automatic repair runs one retry after a verification failure. The Bridge records a successful Hermes repair only after the retry verifier passes. Automatic repair leaves the Git index alone. User-initiated Git checkpoints remain available.

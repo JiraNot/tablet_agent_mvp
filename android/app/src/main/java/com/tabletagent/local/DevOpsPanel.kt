@@ -94,6 +94,13 @@ internal fun DevOpsPanel(
         OutlinedButton(enabled = enabled, onClick = { run { info = api!!.serverOps(); "Status refreshed" } }) { Text("Refresh status") }
         Button(enabled = enabled, onClick = { confirmation = "Pull updates" }) { Text("Pull updates") }
         OutlinedButton(enabled = enabled, onClick = { confirmation = "Restart Bridge" }) { Text("Restart Bridge") }
+        OutlinedButton(enabled = enabled, onClick = {
+            run {
+                val result = api!!.cleanBridgeTemp()
+                if (!result.optBoolean("supported")) "Temp cleanup is unavailable on this server."
+                else "Removed ${result.optInt("removed")} expired temp folder(s). Could not clean: ${result.optInt("failed")}."
+            }
+        }) { Text("Clean expired Bridge temp files") }
     }
     SettingsAdvanced("Connected Android devices (ADB)") {
         val source = adb ?: info

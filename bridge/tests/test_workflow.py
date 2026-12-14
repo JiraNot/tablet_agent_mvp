@@ -26,7 +26,7 @@ print(json.dumps({'type':'turn.completed'}))
         npm.write_text('''#!/usr/bin/env python3
 import os, pathlib, sys
 p=pathlib.Path(os.environ['TABLET_AGENT_NPM_MARKER'])
-if not p.exists():
+if not p.exists() or os.environ.get('TABLET_AGENT_TEST_FAIL_RETRY') == '1':
     p.write_text('first build failed')
     print('Build failure: synthetic test')
     sys.exit(1)
@@ -62,7 +62,20 @@ print('Build succeeded')
         memory = HermesMemoryLedger.load_memory(self.core.workspaces / 'project')
         self.assertIn('Verified: npm run build', memory['proven_patterns'])
         self.assertEqual(len(memory['past_fixes']), 1)
-        self.assertIn('Build failure: synthetic test', memory['past_fixes'][0])
+        self.assertIn('Repair verified by npm run build', memory['past_fixes'][0])
+        self.assertNotIn('Build failure: synthetic test', memory['past_fixes'][0])
+
+    def test_failed_repair_is_not_recorded_as_verified_and_does_not_stage_files(self):
+        with patch.dict(os.environ, self.env | {'TABLET_AGENT_TEST_FAIL_RETRY': '1'}), \
+                patch.object(self.core, 'create_git_checkpoint') as checkpoint:
+            task = self.core.start_task('project', 'Implement dashboard', 'build')
+            self.assertEqual(self.until_terminal(task['id']), 'FAILED')
+        checkpoint.assert_not_called()
+        memory = HermesMemoryLedger.load_memory(self.core.workspaces / 'project')
+        self.assertEqual(memory['past_fixes'], [])
+        self.assertEqual(memory['proven_patterns'], [])
+        self.assertEqual(memory['known_pitfalls'], ['npm run build failed after repair (exit 1)'])
+        self.assertEqual(len((self.root / 'agent_calls').read_text().splitlines()), 2)
 
     def test_build_runs_the_nested_bridge_suite(self):
         project = self.core.workspaces / 'project'

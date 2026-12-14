@@ -235,21 +235,35 @@ $('tokenForm').addEventListener('submit', async (e) => {
   await bootstrap();
 });
 
-document.querySelectorAll('.tab-btn[data-view]').forEach((btn) => {
+document.querySelectorAll('.topbar-nav [data-view]').forEach((btn) => {
   btn.addEventListener('click', () => switchView(btn.dataset.view));
 });
 
-const workspaceToolsButton = $('btnWorkspaceTools');
-workspaceToolsButton.addEventListener('click', () => {
-  const open = workspaceToolsButton.getAttribute('aria-expanded') === 'true';
-  workspaceToolsButton.setAttribute('aria-expanded', String(!open));
-});
-$('workspaceTools').addEventListener('click', event => {
-  if (event.target.closest('button')) workspaceToolsButton.setAttribute('aria-expanded', 'false');
+function bindActionPopover(trigger, panel) {
+  trigger.popoverTargetElement = panel;
+  panel.addEventListener('beforetoggle', (event) => {
+    const open = event.newState === 'open';
+    trigger.setAttribute('aria-expanded', String(open));
+    if (!open) return;
+    const anchor = trigger.getBoundingClientRect();
+    const above = anchor.top - 14;
+    const below = window.innerHeight - anchor.bottom - 14;
+    const openAbove = below < 160 && above > below;
+    panel.style.right = `${Math.max(8, window.innerWidth - anchor.right)}px`;
+    panel.style.maxWidth = `${Math.max(0, anchor.right - 8)}px`;
+    panel.style.maxHeight = `${Math.max(0, openAbove ? above : below)}px`;
+    panel.style.top = openAbove ? 'auto' : `${anchor.bottom + 6}px`;
+    panel.style.bottom = openAbove ? `${window.innerHeight - anchor.top + 6}px` : 'auto';
+  });
+}
+
+const workspaceTools = $('workspaceTools');
+bindActionPopover($('btnWorkspaceTools'), workspaceTools);
+workspaceTools.addEventListener('click', event => {
+  if (event.target.closest('button')) workspaceTools.hidePopover();
 });
 
 async function switchView(view) {
-  workspaceToolsButton.setAttribute('aria-expanded', 'false');
   if (state.view === 'files' && view !== 'files' && isEnvFile(state.editingFile) && !$('fileEditor').readOnly) {
     setEnvironmentVisibility(false);
   }
@@ -261,10 +275,10 @@ async function switchView(view) {
     const splitBtn = $('btnSplitView');
     if (splitBtn) { splitBtn.classList.remove('active'); splitBtn.setAttribute('aria-pressed', 'false'); }
   }
-  document.querySelectorAll('.tab-btn[data-view]').forEach((b) => {
+  document.querySelectorAll('.topbar-nav [data-view]').forEach((b) => {
     const active = b.dataset.view === view;
     b.classList.toggle('active', active);
-    b.setAttribute('aria-selected', String(active));
+    b.setAttribute(b.classList.contains('tab-btn') ? 'aria-selected' : 'aria-pressed', String(active));
   });
   document.querySelectorAll('.view-panel').forEach((p) => {
     p.classList.toggle('active', p.id === `view-${view}`);
@@ -547,26 +561,32 @@ function renderTasks() {
     li.appendChild(btn);
     if (['PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED', 'CANCELLED', 'BLOCKED_SETUP', 'INTERRUPTED'].includes(t.status)) {
       li.classList.add('conversation-row');
-      const actions = document.createElement('select');
-      actions.className = 'chip-btn';
-      actions.setAttribute('aria-label', `Actions for ${title.textContent}`);
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'conversation-more';
+      trigger.textContent = '⋯';
+      trigger.setAttribute('aria-label', `Actions for ${title.textContent}`);
+      trigger.setAttribute('aria-expanded', 'false');
+      const actions = document.createElement('div');
+      actions.className = 'action-popover conversation-actions';
+      actions.setAttribute('popover', 'auto');
+      bindActionPopover(trigger, actions);
       for (const [label, value] of [
-        ['Actions', ''], archived ? ['Restore', 'restore'] : ['Archive', 'archive'], ['Delete', 'delete'],
+        archived ? ['Restore', 'restore'] : ['Archive', 'archive'], ['Delete', 'delete'],
       ]) {
-        const option = document.createElement('option');
+        const option = document.createElement('button');
+        option.type = 'button';
+        option.className = value === 'delete' ? 'nav-item danger-text' : 'nav-item';
         option.textContent = label;
-        option.value = value;
+        option.addEventListener('click', () => safeRun(async () => {
+          actions.hidePopover();
+          trigger.disabled = true;
+          try { await updateConversation(project, t.id, value); }
+          finally { trigger.disabled = false; trigger.focus(); }
+        }));
         actions.appendChild(option);
       }
-      actions.addEventListener('change', () => safeRun(async () => {
-        const action = actions.value;
-        actions.value = '';
-        if (!action) return;
-        actions.disabled = true;
-        try { await updateConversation(project, t.id, action); }
-        finally { actions.disabled = false; }
-      }));
-      li.appendChild(actions);
+      li.append(trigger, actions);
     }
     ul.appendChild(li);
   }
@@ -666,7 +686,7 @@ async function loadSelectedTask(reset = false) {
 
   if (active) {
     startTaskStream(id);
-  } else if (task.queued_count && ['PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION'].includes(st)
+  } else if (task.queued_count && ['PLANNED', 'COMPLETED', 'NEEDS_VERIFICATION', 'FAILED'].includes(st)
       && !['user.question', 'browser.request', 'preview.handoff'].includes(latestChatInteraction()?.kind)) {
     state.pollTimer = setTimeout(() => loadSelectedTask(false).catch(() => {}), 1500);
   }
@@ -1661,15 +1681,112 @@ function updateSendButtons() {
   $('btnCheckCoolify').disabled = $('btnSend').disabled;
   const queue = $('btnChatQueue');
   queue.hidden = !task?.queued_count;
-  queue.textContent = task?.queued_count ? `${task.queued_count} queued · Clear queue` : '';
+  queue.textContent = task?.queued_count ? `${task.queued_count} queued · Manage` : '';
+}
+
+const queueDialog = $('dlgChatQueue');
+let queueDialogTask = '';
+let queuePoll;
+
+async function loadChatQueue(task) {
+  const path = `/v1/tasks/${encodeURIComponent(task)}/queue`;
+  const queue = await api('GET', path);
+  if (task !== queueDialogTask || task !== state.selectedTask) return;
+  const list = $('chatQueueList');
+  list.textContent = '';
+  const items = queue.items || [];
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = 'stack-form chat-queue-item';
+    const text = document.createElement('div');
+    text.textContent = item.prompt;
+    const controls = document.createElement('div');
+    controls.className = 'row-actions';
+    const button = (label, action) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'chip-btn';
+      btn.textContent = label;
+      btn.addEventListener('click', () => safeRun(action));
+      controls.appendChild(btn);
+      return btn;
+    };
+    const edit = button('Edit', async () => {
+      clearTimeout(queuePoll);
+      const input = document.createElement('textarea');
+      input.rows = 4;
+      input.maxLength = 24000;
+      input.setAttribute('aria-label', 'Edit queued message');
+      input.value = item.prompt;
+      text.replaceWith(input);
+      controls.textContent = '';
+      const save = button('Save', async () => {
+        save.disabled = true;
+        try {
+          await api('PUT', `${path}/${item.id}`, { prompt: input.value });
+          await loadChatQueue(task);
+        } finally {
+          save.disabled = false;
+        }
+      });
+      button('Cancel', () => loadChatQueue(task));
+      input.focus();
+    });
+    edit.disabled = item.steering;
+    const steer = button(item.steering ? 'Sending…' : 'Steer', async () => {
+      steer.disabled = true;
+      try {
+        await api('POST', `${path}/${item.id}`, {});
+        await loadChatQueue(task);
+      } finally {
+        steer.disabled = !item.can_steer;
+      }
+    });
+    steer.disabled = !item.can_steer;
+    row.append(text, controls);
+    list.appendChild(row);
+  }
+  if (!items.length) list.textContent = 'No queued messages.';
+  $('btnRunChatQueue').hidden = !queue.can_run;
+  $('btnQueueEnableAppServer').hidden = !queue.can_enable_app_server;
+  $('btnClearChatQueue').disabled = !items.length || items.some(item => item.steering);
+  if (state.activeTaskObj?.id === task) state.activeTaskObj.queued_count = items.length;
+  updateSendButtons();
+  clearTimeout(queuePoll);
+  if (items.some(item => item.steering)) {
+    queuePoll = setTimeout(() => safeRun(() => loadChatQueue(task)), 500);
+  }
 }
 
 $('btnChatQueue').addEventListener('click', () => safeRun(async () => {
   const task = state.selectedTask;
-  if (!task || !confirm('Clear all queued messages in this conversation?')) return;
-  await api('DELETE', `/v1/tasks/${encodeURIComponent(task)}/queue`);
-  if (task === state.selectedTask) await loadSelectedTask(false);
+  if (!task) return;
+  queueDialogTask = task;
+  await loadChatQueue(task);
+  if (task === state.selectedTask && !queueDialog.open) queueDialog.showModal();
 }));
+
+queueDialog.addEventListener('close', () => {
+  clearTimeout(queuePoll);
+  queueDialogTask = '';
+});
+
+$('btnQueueEnableAppServer').addEventListener('click', () => safeRun(async () => {
+  const task = queueDialogTask;
+  if (!task) return;
+  await api('PUT', '/v1/settings', { codex_use_app_server: true });
+  await loadChatQueue(task);
+}));
+
+for (const [id, method] of [['btnRunChatQueue', 'POST'], ['btnClearChatQueue', 'DELETE']]) {
+  $(id).addEventListener('click', () => safeRun(async () => {
+    const task = queueDialogTask;
+    if (!task || (method === 'DELETE' && !confirm('Clear all queued messages in this conversation?'))) return;
+    await api(method, `/v1/tasks/${encodeURIComponent(task)}/queue`);
+    queueDialog.close();
+    if (task === state.selectedTask) await loadSelectedTask(false);
+  }));
+}
 
 function renderAttachments() {
   updateSendButtons();
@@ -3417,6 +3534,20 @@ $('btnOpsInstallToolchain').addEventListener('click', () => safeRun(async () => 
   await api('POST', '/v1/server/ops/install-android-toolchain', {});
   showToast('Installing JDK 17 + Android SDK…');
   await loadServerOps();
+}));
+$('btnOpsCleanTemp').addEventListener('click', () => safeRun(async () => {
+  const button = $('btnOpsCleanTemp');
+  button.disabled = true;
+  try {
+    const result = await api('POST', '/v1/server/ops/clean-temp', {});
+    const status = $('opsCleanupStatus');
+    status.textContent = result.supported
+      ? `Removed ${result.removed} expired temp folder(s). Could not clean: ${result.failed}.`
+      : 'Automatic temp cleanup is unavailable on this server.';
+    status.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
 }));
 
 bootstrap();

@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +45,26 @@ class HermesMemoryTests(unittest.TestCase):
         self.assertIn('Hermes Memory Ledger (.agents/memory.md)', ctx)
         self.assertIn('Verified: npm run build', ctx)
         self.assertIn('installed @next/swc-linux-arm64-musl', ctx)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires Unix file links')
+    def test_ledger_does_not_follow_linked_memory_or_agents_directory(self):
+        outside = self.proj / 'outside'
+        outside.mkdir()
+        fixture = outside / 'memory.md'
+        original = '## Proven Patterns\n- Outside workspace fixture\n'
+        fixture.write_text(original, encoding='utf-8')
+        agents = self.proj / '.agents'
+        agents.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(HermesMemoryLedger.build_context(self.proj), '')
+        with self.assertRaises(OSError):
+            HermesMemoryLedger.record_success(self.proj, 'New verification')
+        agents.unlink()
+        agents.mkdir()
+        os.link(fixture, agents / 'memory.md')
+        self.assertEqual(HermesMemoryLedger.build_context(self.proj), '')
+        with self.assertRaises(OSError):
+            HermesMemoryLedger.record_success(self.proj, 'New verification')
+        self.assertEqual(fixture.read_text(encoding='utf-8'), original)
 
 
 if __name__ == '__main__':

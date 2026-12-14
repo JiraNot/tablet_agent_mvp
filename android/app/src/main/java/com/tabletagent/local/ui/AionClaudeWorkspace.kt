@@ -1463,6 +1463,7 @@ fun AionClaudeAgentPane(
     onNewChat: () -> Unit,
     events: List<JSONObject>,
     approvals: List<JSONObject>,
+    onLoadFullHistory: (() -> Unit)? = null,
     canRun: Boolean,
     onCancel: () -> Unit,
     onApprove: (String) -> Unit,
@@ -1490,7 +1491,7 @@ fun AionClaudeAgentPane(
     answeringQuestion: Boolean,
     loadSkills: suspend (String) -> List<JSONObject>,
     onSendPrompt: suspend (String) -> Boolean,
-    onClearChatQueue: (String) -> Unit,
+    onOpenChatQueue: (String) -> Unit,
     onOpenCoolifyReport: () -> Unit = {}
 ) {
     val rawAgents = if (agents.isNotEmpty()) agents.map {
@@ -1745,6 +1746,7 @@ fun AionClaudeAgentPane(
     }
 
     val currentTask = tasks.firstOrNull { it.optString("id") == selectedTask }
+    val queuedCount = currentTask?.optInt("queued_count") ?: 0
 
     if (isNewChatMode || selectedTask.isBlank() || currentTask == null) {
         // =========================================================================
@@ -2335,6 +2337,11 @@ fun AionClaudeAgentPane(
                     }
                 }
 
+                if (queuedCount > 0) {
+                    TextButton(onClick = { onOpenChatQueue(selectedTask) }, enabled = canRun) {
+                        Text("$queuedCount queued · Manage")
+                    }
+                }
                 // AionUI Unified Rounded Composer Card
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
@@ -2817,6 +2824,10 @@ fun AionClaudeAgentPane(
                     waitingForAnswer = question != null,
                 )
 
+                if (onLoadFullHistory != null) {
+                    TextButton(onClick = onLoadFullHistory, enabled = canRun) { Text("Load full history") }
+                }
+
                 if (interaction?.optString("kind") == "preview.handoff") {
                     val sequence = interaction.optLong("seq")
                     OutlinedButton(
@@ -3191,25 +3202,10 @@ fun AionClaudeAgentPane(
             }
 
             // Chat composer with a full-width editor above the controls.
-            val queuedCount = currentTask.optInt("queued_count")
-            var showClearQueue by remember(selectedTask) { mutableStateOf(false) }
             if (queuedCount > 0) {
-                TextButton(onClick = { showClearQueue = true }, enabled = canRun) {
-                    Text("$queuedCount queued · Clear queue")
+                TextButton(onClick = { onOpenChatQueue(selectedTask) }, enabled = canRun) {
+                    Text("$queuedCount queued · Manage")
                 }
-            }
-            if (showClearQueue) {
-                AlertDialog(
-                    onDismissRequest = { showClearQueue = false },
-                    title = { Text("Clear queued messages?") },
-                    text = { Text("The current turn will continue.") },
-                    confirmButton = {
-                        TextButton(onClick = { showClearQueue = false; onClearChatQueue(selectedTask) }) {
-                            Text("Clear queue")
-                        }
-                    },
-                    dismissButton = { TextButton(onClick = { showClearQueue = false }) { Text("Cancel") } },
-                )
             }
             if (question != null) UserQuestionCard(selectedTask, question, canRun && !answeringQuestion, onAnswerQuestion)
             else Surface(

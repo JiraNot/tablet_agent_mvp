@@ -182,7 +182,16 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     var events by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var liveStream by remember { mutableStateOf<JSONObject?>(null) }
     var approvals by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var eventCursor by rememberSaveable { mutableIntStateOf(0) }
+    var eventCursor by remember { mutableIntStateOf(0) }
+    val chatHistoryCache = remember(context) { ChatHistoryCache(context.cacheDir) }
+    val historyScope = remember(remoteConfig.remoteUrl, activeToken, account.enabled, account.signedIn) {
+        activeToken.takeIf { it.isNotBlank() && (!account.enabled || account.signedIn) }
+            ?.let { chatCacheScope(remoteConfig.remoteUrl, it) }
+    }
+    var displayedHistoryScope by remember { mutableStateOf<String?>(null) }
+    var restoredRecentChat by remember(historyScope) { mutableStateOf(false) }
+    var hasCachedHistory by remember(historyScope, selectedProject, selectedTask) { mutableStateOf(false) }
+    var reloadHistory by remember(historyScope, selectedProject, selectedTask) { mutableStateOf(false) }
     var previewUrl by remember { mutableStateOf("") }
     var previewRenewAt by remember { mutableLongStateOf(0L) }
     var previewState by remember { mutableStateOf("stopped") }
@@ -370,7 +379,12 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         }
     }
 
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { cleanExpiredApkDownloads(context.cacheDir) }
+    }
+
     fun downloadAndInstallApk(project: String, apkPath: String) {
+        if (downloadingApk) return
         val advertisedApk = detectedApks.firstOrNull { it.optString("path") == apkPath }
         downloadingApk = true
         scope.launch {
@@ -409,9 +423,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             }
                         }
                         if (!pending.renameTo(latest)) throw java.io.IOException("Could not save the downloaded APK")
-                        context.cacheDir.listFiles()?.forEach { file ->
-                            if (file != latest && file.name.startsWith("install_") && file.extension == "apk") file.delete()
-                        }
                         latest
                     } finally {
                         pending.delete()
@@ -585,14 +596,22 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         return true
     }
     val sendPromptHandler: suspend (String) -> Boolean = { submitChatPrompt(it) }
-    val clearChatQueue: (String) -> Unit = { taskId ->
+    var queueDialogTask by remember(selectedProject, selectedTask) { mutableStateOf("") }
+    if (queueDialogTask.isNotEmpty()) {
+        val taskId = queueDialogTask
         val project = selectedProject
-        scope.launch {
-            runCatching {
-                api.clearChatQueue(taskId)
-                api.tasks(project).objects()
-            }.onSuccess { if (selectedProject == project) tasks = it }.onFailure { notify(it) }
-        }
+        ChatQueueDialog(
+            api = api,
+            taskId = taskId,
+            onDismiss = { queueDialogTask = "" },
+            onChanged = {
+                val refreshed = api.tasks(project).objects()
+                if (selectedProject == project) tasks = refreshed
+            },
+            onRun = { task ->
+                AgentForegroundService.start(context, taskId, project, task.optString("mode").uppercase(), "Run queued message")
+            },
+        )
     }
 
     var continuingBrowserRequest by remember { mutableStateOf(false) }
@@ -670,6 +689,9 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         scope.launch {
             try {
                 if (archived == null) api.deleteConversation(taskId) else api.archiveConversation(taskId, archived)
+                if (archived != false) historyScope?.let { owner ->
+                    withContext(Dispatchers.IO) { chatHistoryCache.remove(owner, project, taskId) }
+                }
                 if (selectedProject != project) return@launch
                 if (selectedTask == taskId) {
                     selectedTask = ""
@@ -768,12 +790,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         }
     }
 
-    LaunchedEffect(selectedTask) {
-        events = emptyList()
-        liveStream = null
-        approvals = emptyList()
-        eventCursor = 0
-    }
     // Reconnect/poll on-device: throttled and non-mutating on identical snapshots to prevent scroll lag.
     var pollTick by remember { mutableIntStateOf(0) }
     var lastTasksRaw by remember { mutableStateOf("") }
@@ -782,17 +798,69 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     val activeRunningTasks = remember { mutableSetOf<String>() }
     val notifiedCompletedTasks = remember { mutableSetOf<String>() }
     val notifiedApprovalIds = remember { mutableSetOf<String>() }
-    LaunchedEffect(activeToken, remoteConfig, selectedProject, selectedTask) {
+    LaunchedEffect(historyScope, api, selectedProject, selectedTask, reloadHistory) {
+        val owner = historyScope
+        val project = selectedProject
+        val taskId = selectedTask
+        if (displayedHistoryScope != owner) {
+            val previous = displayedHistoryScope
+            displayedHistoryScope = owner
+            online = false
+            projects = emptyList()
+            tasks = emptyList()
+            events = emptyList()
+            approvals = emptyList()
+            liveStream = null
+            lastProjectsRaw = ""
+            if (previous != null) {
+                withContext(Dispatchers.IO) { chatHistoryCache.remove(previous) }
+                if (selectedProject == project && selectedTask == taskId && project.isNotBlank()) {
+                    selectedProject = ""
+                    selectedTask = ""
+                    return@LaunchedEffect
+                }
+            }
+        }
+        if (!reloadHistory) events = emptyList()
+        liveStream = null
+        approvals = emptyList()
+        eventCursor = 0
+        val restoreRecent = !restoredRecentChat && !isNewChatMode && project.isBlank() && taskId.isBlank()
+        restoredRecentChat = true
+        if (owner != null && !reloadHistory && (restoreRecent || (project.isNotBlank() && taskId.isNotBlank()))) {
+            val snapshot = withContext(Dispatchers.IO) {
+                ChatHistorySnapshot.decode(chatHistoryCache.read(owner, project.ifBlank { null }, taskId.ifBlank { null }))
+            }
+            if (selectedProject != project || selectedTask != taskId) return@LaunchedEffect
+            if (snapshot != null) {
+                val snapshotTask = snapshot.task.optString("id")
+                if (restoreRecent && !isNewChatMode) {
+                    selectedProject = snapshot.project
+                    selectedTask = snapshotTask
+                    return@LaunchedEffect
+                }
+                if (snapshot.project == project && snapshotTask == taskId) {
+                    if (tasks.none { it.optString("id") == taskId }) tasks = listOf(snapshot.task)
+                    events = snapshot.events
+                    eventCursor = snapshot.cursor
+                    hasCachedHistory = true
+                }
+            }
+        }
         pollTick = 0
         lastTasksRaw = ""
         lastApprovalsRaw = ""
+        var lastEventTaskVersion = ""
+        var lastEventCheck = 0L
+        var savedCursor = 0
+        var savedTaskVersion = ""
         while (isActive) {
             val healthObj = api.healthInfo()
             val isOnline = healthObj != null
-            if (online != isOnline) online = isOnline
+            if (!isOnline || owner == null) online = isOnline
             val rt = healthObj?.optString("runtime", "") ?: ""
             if (bridgeRuntime != rt) bridgeRuntime = rt
-            if (isOnline && activeToken.isNotBlank()) {
+            if (isOnline && owner != null) {
                 try {
                     if (availableAgents.isEmpty() || pollTick % 10 == 0) {
                         runCatching {
@@ -810,8 +878,16 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             lastProjectsRaw = projRaw
                             projects = projArr.objects()
                         }
+                        if (project.isNotBlank() && projects.none { it.optString("name") == project }) {
+                            withContext(Dispatchers.IO) { chatHistoryCache.remove(owner, project) }
+                            if (selectedProject != project || selectedTask != taskId) return@LaunchedEffect
+                            selectedProject = projects.firstOrNull()?.optString("name").orEmpty()
+                            selectedTask = ""
+                            return@LaunchedEffect
+                        }
                         if (selectedProject.isBlank() && projects.isNotEmpty()) {
                             selectedProject = projects.first().getString("name")
+                            return@LaunchedEffect
                         }
                     }
                     if (selectedProject.isNotBlank()) {
@@ -820,6 +896,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 .onSuccess { detectedApks = it }
                         }
                         val tasksArr = api.tasks(selectedProject)
+                        if (selectedProject != project || selectedTask != taskId) return@LaunchedEffect
+                        online = true
                         val tasksRaw = tasksArr.toString()
                         if (tasksRaw != lastTasksRaw) {
                             lastTasksRaw = tasksRaw
@@ -830,6 +908,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                         }
                         if (!isNewChatMode && selectedTask.isBlank() && tasks.isNotEmpty()) {
                             selectedTask = (activeTask ?: tasks.first()).optString("id")
+                            return@LaunchedEffect
                         }
                         if (activeTask != null) {
                             val atid = activeTask.optString("id")
@@ -857,13 +936,30 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             }
                         }
 
-                        if (selectedTask.isNotBlank()) {
+                        val chatTask = tasks.firstOrNull { it.optString("id") == taskId }
+                        if (taskId.isNotBlank() && chatTask == null) {
+                            withContext(Dispatchers.IO) { chatHistoryCache.remove(owner, project, taskId) }
+                            if (selectedProject != project || selectedTask != taskId) return@LaunchedEffect
+                            selectedTask = ""
+                            return@LaunchedEffect
+                        }
+                        val taskVersion = chatTask?.let {
+                            "${it.optString("status")}:${it.optString("updated_at")}:${it.optInt("queued_count")}"
+                        }.orEmpty()
+                        val activeChat = activeTask?.optString("id") == taskId
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (chatTask != null && (activeChat || taskVersion != lastEventTaskVersion ||
+                                now - lastEventCheck >= 60_000L)) {
                             val eventTask = selectedTask
                             val eventProject = selectedProject
                             var keepPaging = true
                             while (keepPaging) {
                                 val page = api.eventsPage(eventTask, eventCursor)
-                                if (selectedTask != eventTask || selectedProject != eventProject) break
+                                if (selectedTask != eventTask || selectedProject != eventProject) return@LaunchedEffect
+                                if (reloadHistory && hasCachedHistory) {
+                                    events = emptyList()
+                                    hasCachedHistory = false
+                                }
                                 val fresh = page.optJSONArray("events")?.objects() ?: emptyList()
                                 val gap = page.optBoolean("gap_detected", false)
                                 val prefix = if (gap) {
@@ -875,7 +971,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                     }
                                     val merged = events + prefix + fresh
                                     events = if (merged.size > 600) {
-                                        val importantKinds = setOf("user", "message", "thought", "reasoning", "error", "coolify_report", "user.question", "question.cancelled", "browser.request")
+                                        val importantKinds = setOf("user", "message", "thought", "reasoning", "error", "coolify_report", "user.question", "question.cancelled", "browser.request", "plan.artifact", "preview.handoff", "preview.dismissed", "preview.link")
                                         val important = merged.filter { it.optString("kind").lowercase() in importantKinds }
                                         val others = merged.filter { it.optString("kind").lowercase() !in importantKinds }.takeLast(250)
                                         (important + others).sortedBy { it.optInt("seq", 0) }
@@ -886,7 +982,18 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 liveStream = page.optJSONObject("live_stream")
                                 keepPaging = page.optBoolean("has_more", false) && fresh.isNotEmpty()
                             }
-                            if (selectedTask == eventTask && selectedProject == eventProject && (activeTask != null || pollTick == 0)) {
+                            if (eventCursor > 0 && (eventCursor != savedCursor || taskVersion != savedTaskVersion)) {
+                                val snapshot = ChatHistorySnapshot(eventProject, chatTask, eventCursor, events)
+                                withContext(Dispatchers.IO) {
+                                    chatHistoryCache.write(owner, eventProject, eventTask, snapshot.encode())
+                                }
+                                savedCursor = snapshot.cursor
+                                savedTaskVersion = taskVersion
+                            }
+                            val checkApprovals = activeChat || taskVersion != lastEventTaskVersion
+                            lastEventTaskVersion = taskVersion
+                            lastEventCheck = now
+                            if (checkApprovals) {
                                 runCatching {
                                     val appArr = api.approvals(eventTask)
                                     if (selectedTask != eventTask || selectedProject != eventProject) return@runCatching
@@ -905,14 +1012,27 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                     }
                                 }
                             }
-                        } else if (approvals.isNotEmpty()) {
+                        } else if (chatTask == null && approvals.isNotEmpty()) {
                             approvals = emptyList()
                         }
+                    } else online = true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (e is BridgeHttpException && e.status in listOf(401, 403)) {
+                        online = false
+                        tasks = emptyList()
+                        events = emptyList()
+                        approvals = emptyList()
+                        liveStream = null
+                        eventCursor = 0
+                        hasCachedHistory = false
+                        lastTasksRaw = ""
+                        lastEventTaskVersion = ""
+                        savedCursor = 0
+                        withContext(Dispatchers.IO) { chatHistoryCache.remove(owner) }
                     }
-                } catch (e: Exception) { 
-                    if (e !is kotlin.coroutines.cancellation.CancellationException) {
-                        error = e.message ?: "API error" 
-                    }
+                    error = e.message ?: "API error"
                 }
             }
             pollTick++
@@ -920,7 +1040,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                 it.optString("status") in listOf("QUEUED", "PLANNING", "WAITING_APPROVAL", "EXECUTING", "VERIFYING", "REPAIRING")
             }
             if (!hasRunningTask && liveStream != null) liveStream = null
-            delay(if (hasRunningTask) 700L else 3200L)
+            delay(if (hasRunningTask) 700L else 12_000L)
         }
     }
     suspend fun updatePreview(target: String, response: JSONObject) {
@@ -964,7 +1084,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             while (isActive) {
                 runCatching { api.previewStatus(toolProject) }
                     .onSuccess { updatePreview(toolProject, it) }
-                delay(2500)
+                delay(if (previewState == "running" || tab == 1) 2_500L else 12_000L)
             }
         }
     }
@@ -1069,6 +1189,9 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             scope.launch {
                                 runCatching {
                                     api.deleteProject(name)
+                                    historyScope?.let { owner ->
+                                        withContext(Dispatchers.IO) { chatHistoryCache.remove(owner, name) }
+                                    }
                                     val projArr = api.projects()
                                     lastProjectsRaw = projArr.toString()
                                     projects = projArr.objects()
@@ -1231,8 +1354,9 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 isNewChatMode = isNewChatMode,
                                 onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
                                 events = events, approvals = approvals.filter { it.optString("task_id") == selectedTask },
+                                onLoadFullHistory = if (hasCachedHistory && !reloadHistory) ({ reloadHistory = true }) else null,
                                 liveStream = liveStream,
-                                canRun = online && activeToken.isNotBlank() && selectedProject.isNotBlank(),
+                                canRun = online && historyScope != null && selectedProject.isNotBlank(),
                                 onCancel = {
                                     scope.launch {
                                         runCatching {
@@ -1266,7 +1390,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 answeringQuestion = answeringQuestion,
                                 loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
                                 onSendPrompt = sendPromptHandler,
-                                onClearChatQueue = clearChatQueue,
+                                onOpenChatQueue = { queueDialogTask = it },
                                 onOpenCoolifyReport = { showCoolifyDialog = true },
                             )
                             1 -> BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -1307,8 +1431,9 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                             isNewChatMode = isNewChatMode,
                                             onNewChat = { selectedTask = ""; isNewChatMode = true; events = emptyList(); eventCursor = 0 },
                                             events = events, approvals = approvals.filter { it.optString("task_id") == selectedTask },
+                                            onLoadFullHistory = if (hasCachedHistory && !reloadHistory) ({ reloadHistory = true }) else null,
                                             liveStream = liveStream,
-                                            canRun = online && activeToken.isNotBlank() && selectedProject.isNotBlank(),
+                                            canRun = online && historyScope != null && selectedProject.isNotBlank(),
                                             onCancel = {
                                                 scope.launch {
                                                     runCatching {
@@ -1342,7 +1467,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                             answeringQuestion = answeringQuestion,
                                             loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
                                             onSendPrompt = sendPromptHandler,
-                                            onClearChatQueue = clearChatQueue,
+                                            onOpenChatQueue = { queueDialogTask = it },
                                             onOpenCoolifyReport = { showCoolifyDialog = true },
                                         )
                                     }

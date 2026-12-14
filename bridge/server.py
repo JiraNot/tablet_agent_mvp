@@ -552,6 +552,9 @@ class Handler(BaseHTTPRequestHandler):
             obj=self._body()
             return self.reply(200,self.core.server_ops_adb_install(str(obj.get('project','')),str(obj.get('apk_path','')),str(obj.get('serial',''))))
         if len(seg)==4 and seg[:3]==['v1','server','ops'] and method=='POST':
+            if seg[3]=='clean-temp':
+                self._body(max_bytes=1024)
+                return self.reply(200,self.core.runtime_temp.clean())
             if seg[3]=='pull':
                 return self.reply(200,self.core.server_ops_pull())
             if seg[3]=='restart':
@@ -595,8 +598,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,{'approvals':self.core.approvals(tid)})
             if len(seg)==4 and seg[3]=='question' and method=='POST':
                 return self.reply(200,self.core.answer_question(tid,self._body()))
-            if len(seg)==4 and seg[3]=='queue' and method=='DELETE':
-                return self.reply(200,self.core.clear_chat_queue(tid))
+            if len(seg)==4 and seg[3]=='queue':
+                if method=='GET':
+                    return self.reply(200,self.core.chat_queue(tid))
+                if method=='POST':
+                    self._body(max_bytes=2048)
+                    return self.reply(202,self.core.run_chat_queue(tid))
+                if method=='DELETE':
+                    return self.reply(200,self.core.clear_chat_queue(tid))
+            if len(seg)==5 and seg[3]=='queue' and method in {'PUT','POST'}:
+                try:
+                    item_id = int(seg[4])
+                    if not 0 < item_id < 1 << 63:
+                        raise ValueError
+                except ValueError:
+                    raise BridgeError('Invalid queued message ID') from None
+                if method=='POST':
+                    self._body(max_bytes=2048)
+                    return self.reply(202,self.core.steer_chat_queue(tid,item_id))
+                payload = self._body()
+                if not isinstance(payload, dict):
+                    raise BridgeError('Expected a queued message object')
+                return self.reply(200,self.core.edit_chat_queue(tid,item_id,payload.get('prompt')))
             if len(seg)==5 and seg[3]=='approvals' and method=='POST':
                 aid=seg[4]
                 obj=self._body()

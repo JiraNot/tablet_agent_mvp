@@ -88,6 +88,41 @@ class QueueAndWorktreeTests(unittest.TestCase):
                              ['Second turn', 'Third turn'])
             self.assertEqual(self.core.task(tid)['queued_count'], 0)
 
+    def test_failed_turn_continues_fifo_with_edited_text(self):
+        entered = threading.Event()
+        release = threading.Event()
+        seen = []
+
+        def run(task_id, cmd, *args, **kwargs):
+            seen.append(cmd[-1])
+            if len(seen) == 1:
+                entered.set()
+                self.assertTrue(release.wait(5))
+                return 1, 'Fixture failure'
+            return 0, 'Fixture response'
+
+        self.addCleanup(release.set)
+        with patch.object(self.core.adapters['codex'], 'is_available', return_value=True), \
+                patch.object(self.core, '_run', side_effect=run):
+            tid = self.core.start_task('queue_proj', 'First turn', 'plan')['id']
+            self.assertTrue(entered.wait(3))
+            for prompt in ('Queued draft', 'Last queued turn'):
+                self.core.start_task('queue_proj', prompt, 'plan', task_id=tid, queue_if_busy=True)
+            items = self.core.chat_queue(tid)['items']
+            with self.assertRaises(BridgeError):
+                self.core.steer_chat_queue(tid, items[0]['id'])
+            self.core.edit_chat_queue(tid, items[0]['id'], 'Edited draft')
+            self.assertEqual([row['id'] for row in self.core.chat_queue(tid)['items']], [row['id'] for row in items])
+            release.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if len(seen) == 3 and tid not in self.core.chat_workers:
+                    break
+                time.sleep(0.01)
+            self.assertEqual([e['message'] for e in self.core.events(tid) if e['kind'] == 'user'],
+                             ['Edited draft', 'Last queued turn'])
+            self.assertEqual(self.core.task(tid)['status'], 'PLANNED')
+
     @patch('bridge.core.LocalCore._worker')
     def test_chat_queue_survives_restart_without_launching_and_can_be_cleared(self, worker):
         tid = self.core.start_task('queue_proj', 'Original', 'plan')['id']
@@ -101,6 +136,18 @@ class QueueAndWorktreeTests(unittest.TestCase):
         self.assertEqual(recovered.task(tid)['queued_count'], 1)
         self.assertEqual(recovered.clear_chat_queue(tid)['queued_count'], 0)
         worker.assert_called_once()
+
+    @patch('bridge.core.LocalCore._worker')
+    def test_run_next_resumes_oldest_item_after_restart(self, worker):
+        tid = self.core.start_task('queue_proj', 'Original', 'plan')['id']
+        self.core.start_task('queue_proj', 'First queued', 'plan', task_id=tid, queue_if_busy=True)
+        self.core.start_task('queue_proj', 'Second queued', 'plan', task_id=tid, queue_if_busy=True)
+        recovered = LocalCore(self.root / 'home')
+        self.assertTrue(recovered.chat_queue(tid)['can_run'])
+        result = recovered.run_chat_queue(tid)
+        self.assertEqual(result['status'], 'QUEUED')
+        self.assertEqual([row['prompt'] for row in recovered.chat_queue(tid)['items']], ['Second queued'])
+        self.assertEqual([e['message'] for e in recovered.events(tid) if e['kind'] == 'user'], ['First queued'])
 
 
 if __name__ == '__main__':

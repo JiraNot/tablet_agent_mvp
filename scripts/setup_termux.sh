@@ -9,7 +9,7 @@ echo 'Installing local runtime dependencies (Python, Node.js, Git)'
 pkg update -y
 pkg install -y python git nodejs-lts
 mkdir -p "$DEST/bridge" "$DEST/workspaces"
-cp "$SOURCE/bridge/core.py" "$SOURCE/bridge/server.py" "$DEST/bridge/"
+cp "$SOURCE/bridge/"*.py "$DEST/bridge/"
 chmod 700 "$DEST" "$DEST/bridge" "$DEST/workspaces"
 chmod 600 "$DEST/bridge/"*.py
 cat <<EOF

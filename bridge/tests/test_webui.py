@@ -1,15 +1,20 @@
 import json
+import os
 import pathlib
+import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import uuid
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from server import create_server
+from runtime_temp import RETENTION_SECONDS, fcntl
 
 
 class WebUiTests(unittest.TestCase):
@@ -69,6 +74,27 @@ class WebUiTests(unittest.TestCase):
                 'known_pitfalls': ['Missing dependency'],
                 'past_fixes': ['Fixed dependency'],
             })
+
+    @unittest.skipUnless(fcntl is not None and shutil.rmtree.avoids_symlink_attacks, 'requires safe Unix cleanup')
+    def test_clean_temp_requires_auth_and_only_removes_expired_scratch(self):
+        root = self.core.runtime_temp.root
+        old = root / ('job-' + uuid.uuid4().hex)
+        old.mkdir()
+        lease = old / '.lease'
+        lease.touch()
+        expiry = time.time() - RETENTION_SECONDS - 60
+        os.utime(old, (expiry, expiry))
+        os.utime(lease, (expiry, expiry))
+        url = self.base + '/v1/server/ops/clean-temp'
+        with self.assertRaises(HTTPError) as unauthorized:
+            urlopen(Request(url, data=b'{}', method='POST'), timeout=4)
+        with unauthorized.exception as response:
+            self.assertEqual(response.code, 401)
+        self.assertTrue(old.exists())
+        request = Request(url, data=b'{}', method='POST', headers={'Authorization': 'Bearer ' + self.core.token})
+        with urlopen(request, timeout=4) as response:
+            self.assertEqual(json.load(response), {'supported': True, 'removed': 1, 'failed': 0})
+        self.assertFalse(old.exists())
 
     def test_webui_blocks_path_traversal_and_v1_requires_auth(self):
         with self.assertRaises(HTTPError) as e:
