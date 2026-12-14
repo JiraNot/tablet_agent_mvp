@@ -10,6 +10,7 @@ import ipaddress
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -65,6 +66,78 @@ DESTRUCTIVE_CMD_RE = re.compile(
     r'|\bdd\s+if=)',
     re.IGNORECASE
 )
+# Accept only literal words and simple separators when recognizing an rg search pattern.
+# Unrecognized shell syntax falls back to the original approval check.
+SIMPLE_SHELL_TOKEN = re.compile(
+    r'''(?P<separator>\n|&&|\|\||[;|])|(?P<space>[ \t]+)|'''
+    r'''(?P<word>(?:'[^'\n]*'|"[^"\\\n$`]*"|[A-Za-z0-9_./:=+@%,-]+)+)'''
+)
+LITERAL_RG_PATTERN = re.compile(r"""(?:'[^']*'|"[^"]*")""")
+RG_SEARCH_FLAG = re.compile(r'-[nFiw]+')
+RG_LITERAL_PATH = re.compile(r'[A-Za-z0-9_./][A-Za-z0-9_./-]*')
+
+
+def _ripgrep_pattern_span(words: list[re.Match[str]]) -> tuple[int, int] | None:
+    if not words or words[0][0] != 'rg':
+        return None
+    index = 1
+    while index < len(words) and RG_SEARCH_FLAG.fullmatch(words[index][0]):
+        index += 1
+    if index == len(words):
+        return None
+    after_options = words[index][0] == '--'
+    if after_options:
+        index += 1
+    if index == len(words):
+        return None
+    pattern = words[index]
+    if (LITERAL_RG_PATTERN.fullmatch(pattern[0])
+            and (after_options or not pattern[0][1:].startswith('-'))
+            and all(RG_LITERAL_PATH.fullmatch(word[0]) for word in words[index + 1:])):
+        return pattern.span()
+    return None
+
+
+def _mask_ripgrep_patterns(command: str) -> str:
+    original = command
+    if re.match(r'^(?:/bin/)?bash[ \t]+', command):
+        # Shell expansions in the serialized wrapper can run before the inner script.
+        if any(char in command for char in ('$', '`')):
+            return command
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return command
+        if len(argv) != 3 or argv[1] not in {'-c', '-lc'}:
+            return command
+        command = argv[2]
+
+    words = []
+    spans = []
+    end = 0
+    for token in SIMPLE_SHELL_TOKEN.finditer(command):
+        if token.start() != end:
+            return original
+        end = token.end()
+        if token.lastgroup == 'word':
+            words.append(token)
+        elif token.lastgroup == 'separator':
+            span = _ripgrep_pattern_span(words)
+            if span:
+                spans.append(span)
+            words.clear()
+    if end != len(command):
+        return original
+    span = _ripgrep_pattern_span(words)
+    if span:
+        spans.append(span)
+    if not spans:
+        return original
+    for start, end in reversed(spans):
+        command = command[:start] + "''" + command[end:]
+    return command
+
+
 REDACTION = re.compile(
     r'(sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{12,}'
     r'|gh[pousr]_[A-Za-z0-9]{16,}'
@@ -2054,7 +2127,8 @@ class LocalCore:
 
     @staticmethod
     def is_destructive_command(target: str) -> bool:
-        return bool(DESTRUCTIVE_CMD_RE.search(target or ''))
+        return bool(DESTRUCTIVE_CMD_RE.search(target or '') and
+                    DESTRUCTIVE_CMD_RE.search(_mask_ripgrep_patterns(target)))
 
     def create_git_checkpoint(self, project: str, label: str = 'pre-repair') -> str | None:
         base = self._project(project)
@@ -3224,11 +3298,12 @@ class LocalCore:
                         flush_verify()
             flush_verify()
             proc.wait(timeout=2)
-            if phase == 'agent' and proc.returncode == 0 and (not done_marker or fail_marker):
-                if 'llama' in cmd[0] or '-m' in cmd:
-                    done_marker = True
-                else:
-                    self.append(task_id, 'error', 'Agent CLI did not report turn completion')
+            if phase == 'agent' and proc.returncode == 0:
+                if fail_marker:
+                    return 90, '\n'.join(lines)[-6000:]
+                if not done_marker and 'llama' not in cmd[0] and '-m' not in cmd:
+                    if self.task(task_id)['status'] != 'CANCELLED':
+                        self.append(task_id, 'error', 'Agent CLI did not report turn completion')
                     return 90, '\n'.join(lines)[-6000:]
             if phase == 'verify' and proc.returncode == 0 and cmd[1:3] == ['-m', 'unittest'] and 'Ran 0 tests in' in '\n'.join(lines[-8:]):
                 return 1, 'Python unittest discovered no tests. Add runnable unittest cases or configure pytest.'
@@ -3700,6 +3775,10 @@ class LocalCore:
             policy = ('Plan only. Do not edit files or run mutating commands. Provide concise steps and test strategy.'
                       if mode=='plan' else
                       'You may edit files under the current workspace. Keep changes scoped; run relevant tests. Never read or disclose .env files, keys, or credentials. Do not git push or deploy unless explicitly requested by the user. Explain what changed and tests actually executed.')
+            policy += (
+                '\nTo check a remote branch or verify a completed push, use git ls-remote with the intended remote and branch. '
+                'Commands using git push, including --dry-run, are subject to the Bridge approval policy.'
+            )
             if repositories:
                 policy += (
                     '\nThis project contains independent Git repositories in: ' + ', '.join(repositories) + '. '

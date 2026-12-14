@@ -1,4 +1,5 @@
 import json, pathlib, sys, tempfile, unittest
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from core import LocalCore, BridgeError, CodexAdapter, ClaudeCodeAdapter, OpenCodeAdapter, AntigravityAdapter
@@ -174,6 +175,39 @@ class AdapterTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         evts = self.core.events(tid, 0)
         self.assertTrue(any(e['kind'] == 'error' and 'denied actions' in e['message'] for e in evts))
+
+    def test_denied_git_preflight_reports_only_the_policy_error(self):
+        task = 'denied-git-preflight'
+        command = "/bin/bash -lc 'GIT_TERMINAL_PROMPT=0 git push --dry-run origin HEAD:refs/heads/main'"
+        event = {'type': 'item.started', 'item': {'type': 'command_execution', 'command': command}}
+        with self.core._db() as db:
+            db.execute(
+                'INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+                (task, 'proj', 'Verify a push', 'codex', 'build', 'EXECUTING', 0.0, 0.0),
+            )
+        # Feed a synthetic event and leave the fake CLI free to exit cleanly.
+        with patch.object(self.core, 'request_approval', return_value=False) as approval, patch.object(self.core, '_kill'):
+            rc, _ = self.core._run(task, [sys.executable, '-c', f'print({json.dumps(event)!r})'],
+                                   self.core._project('proj'), timeout=10, phase='agent')
+        approval.assert_called_once_with(task, 'confirm_destructive', command)
+        self.assertNotEqual(rc, 0)
+        errors = [event['message'] for event in self.core.events(task, 0) if event['kind'] == 'error']
+        self.assertEqual(errors, [f'Destructive command blocked by user policy: {command}'])
+
+    def test_agent_exit_without_completion_still_reports_a_failure(self):
+        task = 'missing-completion'
+        event = {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Still working'}}
+        with self.core._db() as db:
+            db.execute(
+                'INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+                (task, 'proj', 'Verify a push', 'codex', 'build', 'EXECUTING', 0.0, 0.0),
+            )
+        rc, _ = self.core._run(task, [sys.executable, '-c', f'print({json.dumps(event)!r})'],
+                               self.core._project('proj'), timeout=10, phase='agent')
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(any(
+            event['message'] == 'Agent CLI did not report turn completion' for event in self.core.events(task, 0)
+        ))
 
     def test_normalized_agent_contracts(self):
         from core import AgentCapabilities, AgentRun, AgentEvent, AgentApproval, AgentError, ResumeHandle

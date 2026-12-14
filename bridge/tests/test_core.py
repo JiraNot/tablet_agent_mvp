@@ -175,6 +175,31 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(self.core.is_destructive_command('git push origin main'))
         self.assertFalse(self.core.is_destructive_command('npm run build'))
         self.assertFalse(self.core.is_destructive_command('git status --porcelain'))
+
+    def test_literal_ripgrep_pattern_does_not_request_command_approval(self):
+        command = (
+            '/bin/bash -lc "sed -n \'3760,3855p\' bridge/core.py\n'
+            'sed -n \'108,182p\' bridge/tests/test_adapters.py\n'
+            "rg -n 'destructive|git push|never.*push' bridge/core.py | head -45\n"
+            'git diff -U1 -- bridge/core.py | rg \'\"\'^@@\'\"\' | tail -26"'
+        )
+        self.assertFalse(self.core.is_destructive_command(command))
+        self.assertFalse(self.core.is_destructive_command("rg -n 'git push' bridge/core.py"))
+
+    def test_literal_search_exception_preserves_checks_on_other_commands(self):
+        for command in (
+            "rg -n 'git push' bridge/core.py && git push origin main",
+            "/bin/bash -lc \"rg -n 'git push' bridge/core.py; git push origin main\"",
+            'rg -n "$(git push origin main)" bridge/core.py',
+            "rg --pre 'git push' bridge/core.py",
+            "rg -n 'git push' --pre bash bridge/core.py",
+            "bash -c 'git push origin main'",
+            "git push --dry-run origin main",
+            "rg -n 'git push' bridge/core.py; rm -rf /tmp/build",
+            "rg -n 'git push' bridge/core.py\nbash <<'SCRIPT'\ngit push origin main\nSCRIPT",
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.core.is_destructive_command(command))
     def test_git_checkpoint_and_rollback(self):
         self.core.write_file('demo','index.js','console.log("v1");\n')
         sha=self.core.create_git_checkpoint('demo','v1')
