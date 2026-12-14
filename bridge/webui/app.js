@@ -641,12 +641,15 @@ async function loadSelectedTask(reset = false) {
   );
   $('btnCancelTask').hidden = !active;
 
-  const page = await api('GET', `/v1/tasks/${encodeURIComponent(id)}/events?after=${state.afterSeq}`);
-  if (!isCurrent()) return;
-  for (const ev of page.events || []) {
-    state.events.push(ev);
-    state.afterSeq = Math.max(state.afterSeq, Number(ev.seq || 0));
-  }
+  let page;
+  do {
+    page = await api('GET', `/v1/tasks/${encodeURIComponent(id)}/events?after=${state.afterSeq}`);
+    if (!isCurrent()) return;
+    for (const ev of page.events || []) {
+      state.events.push(ev);
+      state.afterSeq = Math.max(state.afterSeq, Number(ev.seq || 0));
+    }
+  } while (page.has_more);
 
   const statusText = st === 'NEEDS_VERIFICATION'
     ? 'Done · Manual verification needed'

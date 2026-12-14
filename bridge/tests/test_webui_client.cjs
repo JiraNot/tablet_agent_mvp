@@ -346,6 +346,30 @@ test('Coolify chat check preserves the draft and links an app from the report', 
   assert.equal(element('btnLinkCoolify').disabled, true);
 });
 
+test('reopening a finished conversation loads messages beyond the first event page', async () => {
+  const pagesRequested = [];
+  const { run } = createClient(async (_method, path) => {
+    switch (path) {
+      case '/v1/tasks/long-chat':
+        return { id: 'long-chat', project: 'demo', status: 'FAILED' };
+      case '/v1/tasks/long-chat/events?after=0':
+        pagesRequested.push(0);
+        return { events: [{ seq: 120, kind: 'user', message: 'Earlier message' }], has_more: true };
+      case '/v1/tasks/long-chat/events?after=120':
+        pagesRequested.push(120);
+        return { events: [{ seq: 121, kind: 'user', message: 'Latest message' }], has_more: false };
+      case '/v1/tasks/long-chat/approvals':
+        return { approvals: [] };
+      default:
+        assert.fail(`Unexpected request ${path}`);
+    }
+  });
+  await run("state.selectedTask = 'long-chat'; loadSelectedTask(true)");
+  assert.deepEqual(pagesRequested, [0, 120]);
+  assert.equal(run('state.events.at(-1).message'), 'Latest message');
+  assert.equal(run('state.afterSeq'), 121);
+});
+
 test('a delayed Coolify report cannot populate another project’s chat', async () => {
   let finishEvents;
   const delayedEvents = new Promise(resolve => { finishEvents = resolve; });
