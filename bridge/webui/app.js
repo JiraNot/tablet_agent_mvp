@@ -129,6 +129,7 @@ async function showAccount(authenticated) {
     api('GET', '/v1/auth/sessions'),
     api('GET', '/v1/auth/github'),
   ]);
+  $('accountGitHub').hidden = !github.connect_url;
   if (github.connect_url) {
     $('accountGitHub').href = github.connect_url;
     $('accountGitHub').hidden = false;
@@ -843,6 +844,36 @@ function resolveWorkspaceRel(target) {
   return rel.replace(/^\.\//, '');
 }
 
+function createWorkspaceDownload(project, path, label, className) {
+  const link = document.createElement('a');
+  const filename = path.split('/').pop();
+  link.className = className;
+  link.textContent = label;
+  link.href = `/v1/projects/${encodeURIComponent(project)}/file/download?path=${encodeURIComponent(path)}`;
+  link.download = filename;
+  link.addEventListener('click', (event) => {
+    if (state.authMode !== 'device' || !state.token) return;
+    event.preventDefault();
+    return safeRun(async () => {
+      await api('POST', '/v1/auth/session', {});
+      const download = document.createElement('a');
+      download.href = link.href;
+      download.download = filename;
+      document.body.appendChild(download);
+      download.click();
+      download.remove();
+    });
+  });
+  return link;
+}
+
+function workspaceApkPath(target) {
+  if (!state.selectedProject || !/\.apk$/i.test(target)) return '';
+  const path = resolveWorkspaceRel(target);
+  return path.split('/').every(part => part && !['.', '..'].includes(part)) &&
+    !/[\\:\u0000-\u001f]/.test(path) ? path : '';
+}
+
 function isImagePath(p) {
   return /\.(png|jpe?g|webp|gif|svg)(\?.*)?$/i.test(String(p || '').trim());
 }
@@ -924,6 +955,7 @@ function appendInlineMarkdown(parent, line) {
       if (lm) {
         const label = lm[1];
         const target = lm[2].trim();
+        const apk = workspaceApkPath(target);
         if (/^https?:\/\//i.test(target)) {
           const a = document.createElement('a');
           a.href = target;
@@ -935,6 +967,8 @@ function appendInlineMarkdown(parent, line) {
         } else if (isImagePath(target)) {
           const card = createImageCard(label, target);
           if (card) parent.appendChild(card);
+        } else if (apk) {
+          parent.appendChild(createWorkspaceDownload(state.selectedProject, apk, label, 'md-link'));
         } else {
           const btn = document.createElement('button');
           btn.type = 'button';
@@ -2079,6 +2113,7 @@ function clearFileEditor() {
   state.editingFile = '';
   state.envDraft = '';
   $('editingFileLabel').textContent = 'Select a file to inspect or edit';
+  $('editingFileLabel').title = '';
   $('fileEditor').value = '';
   $('fileEditor').placeholder = '';
   $('fileEditor').readOnly = true;
@@ -2126,6 +2161,7 @@ async function loadFiles(dir = '.') {
   if (project !== state.selectedProject || request !== state.fileListRequest) return;
   state.fileDir = dir;
   $('filesPathLabel').textContent = dir;
+  $('filesPathLabel').title = dir;
   const ul = $('fileList');
   ul.textContent = '';
   for (const f of res.files || []) {
@@ -2135,45 +2171,58 @@ async function loadFiles(dir = '.') {
     btn.className = 'nav-item';
     const isDirectory = Boolean(f.directory ?? f.is_dir);
     const path = f.path || (dir === '.' ? f.name : `${dir}/${f.name}`);
-    btn.textContent = isDirectory ? `📁 ${f.name}/` : `📄 ${f.name}`;
+    const icon = document.createElement('span');
+    icon.className = 'file-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = isDirectory ? '📁' : '📄';
+    const name = document.createElement('span');
+    name.className = 'file-name';
+    name.textContent = f.name;
+    btn.title = f.name;
+    btn.append(icon, name);
     btn.addEventListener('click', () => safeRun(() => {
       if (project !== state.selectedProject) return;
       return isDirectory ? loadFiles(path) : openFile(path);
     }));
     li.appendChild(btn);
     li.classList.add('file-row');
-    const actions = document.createElement('select');
-    actions.className = 'chip-btn file-entry-actions';
-    actions.setAttribute('aria-label', `Actions for ${f.name}`);
-    const options = [['Actions', '']];
-    if (!isEnvFile(f.path)) options.push(['Rename', 'rename']);
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'file-icon-button';
+    more.textContent = '⋯';
+    more.title = `Actions for ${f.name}`;
+    more.setAttribute('aria-label', more.title);
+    more.setAttribute('aria-expanded', 'false');
+    const actions = document.createElement('div');
+    actions.className = 'action-popover file-entry-actions';
+    actions.setAttribute('popover', 'auto');
+    bindActionPopover(more, actions);
+    const options = [];
+    if (!isEnvFile(path)) options.push(['Rename', 'rename']);
     options.push(['Delete', 'delete']);
     for (const [label, action] of options) {
-      const option = document.createElement('option');
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.className = action === 'delete' ? 'nav-item danger-text' : 'nav-item';
       option.textContent = label;
-      option.value = action;
+      option.addEventListener('click', () => safeRun(() => {
+        actions.hidePopover();
+        if (project !== state.selectedProject || dir !== state.fileDir) return;
+        if (action === 'rename') {
+          const name = prompt('New name', f.name)?.trim();
+          if (name && name !== f.name) return manageFile(action, path, name);
+        }
+        if (action === 'delete' && confirm(`Delete ${path}?`)) return manageFile(action, path);
+      }));
       actions.appendChild(option);
     }
-    actions.addEventListener('change', () => safeRun(() => {
-      const action = actions.value;
-      actions.value = '';
-      if (project !== state.selectedProject || dir !== state.fileDir) return;
-      if (action === 'rename') {
-        const name = prompt('New name', f.name)?.trim();
-        if (name && name !== f.name) return manageFile(action, f.path, name);
-      }
-      if (action === 'delete' && confirm(`Delete ${f.path}?`)) return manageFile(action, f.path);
-    }));
     if (f.downloadable) {
-      const download = document.createElement('a');
-      download.className = 'chip-btn file-download';
-      download.textContent = 'Download';
-      download.setAttribute('aria-label', `Download ${f.name}`);
-      download.href = `/v1/projects/${encodeURIComponent(project)}/file/download?path=${encodeURIComponent(path)}`;
-      download.download = f.name;
+      const download = createWorkspaceDownload(project, path, '↓', 'file-icon-button');
+      download.title = `Download ${f.name}`;
+      download.setAttribute('aria-label', download.title);
       li.appendChild(download);
     }
-    li.appendChild(actions);
+    li.append(more, actions);
     ul.appendChild(li);
   }
 }
@@ -2211,7 +2260,11 @@ $('fileSearchInput').addEventListener('input', () => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'nav-item';
-      btn.textContent = h.line ? `🔍 ${path}:${h.line}` : `🔍 ${path}`;
+      const label = document.createElement('span');
+      label.className = 'file-name';
+      label.textContent = h.line ? `${path}:${h.line}` : path;
+      btn.title = label.textContent;
+      btn.appendChild(label);
       btn.addEventListener('click', () => safeRun(() => openFile(path)));
       li.appendChild(btn);
       ul.appendChild(li);
@@ -2271,6 +2324,7 @@ async function openFile(rel) {
   fileView.classList.add('file-editor-open');
   $('btnFilesEditor').hidden = false;
   $('editingFileLabel').textContent = rel;
+  $('editingFileLabel').title = rel;
   if (hidden) state.envDraft = res.content || '';
   $('fileEditor').value = hidden ? '' : res.content || '';
   $('fileEditor').readOnly = hidden;
@@ -2394,7 +2448,9 @@ async function loadGit() {
   ]);
   if (root !== repositoryToolRoot()) return;
   const cur = br.current || st.branch || 'main';
-  $('gitBranchLabel').textContent = `Branch: ${cur}`;
+  const connection = st.github_auth_provider === 'bridge_pat'
+    ? (st.github_auth_configured ? ' · Bridge PAT' : ' · Bridge PAT required') : '';
+  $('gitBranchLabel').textContent = `Branch: ${cur}${connection}`;
   const sel = $('gitBranchSelect');
   sel.textContent = '';
   for (const b of (br.branches && br.branches.length ? br.branches : [cur])) {

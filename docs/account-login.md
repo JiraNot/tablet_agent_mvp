@@ -30,6 +30,14 @@ Register a GitHub App with **Contents: read and write**, install it only on the 
 
 Push from the workspace Git panel. The Bridge requests a separate installation token scoped to the selected repository. GitHub branch protections still apply. This configuration applies to the Bridge push endpoint. Shell `git push` uses its Git credential helper.
 
+### Single-owner Bridge PAT
+
+Set `TABLET_GITHUB_PAT_REPOSITORIES` on the Bridge service to a comma-separated list such as `owner/repository,owner/second-repository`. Account mode requires exactly one allowed subject. Pairing and single-device mode also support this setting. Save the existing fine-grained PAT through **Settings → Account & security**. The Bridge uses the already saved PAT when present. Web and Android share that server connection, and GitHub App is inactive in this mode.
+
+Select the same repositories in GitHub's PAT settings. Grant Contents read for clone and fetch, Contents read and write for push, Workflows read and write for changes to `.github/workflows/`, and Pull requests read and write for opening PRs. Organization approval and branch rules still apply. Create new repositories in GitHub and add them to the allowlist before cloning or pushing.
+
+In Build chat, send `/git push` to request confirmation for the current origin branch and exact commit. In grouped projects use `/git push folder` to identify the repository. The Bridge checks the destination and commit again before pushing. The PAT stays on the Bridge and is scoped to its Git operations.
+
 ## Acceptance before rollout
 
 Sign in on a browser and an installed Android build against the test hostname with the same invited user. Verify the same project, the preview, and session revocation for one device. Try an uninvited account and an expired sign-in. Push a branch to one permitted test repository and confirm a second repository is rejected.

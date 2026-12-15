@@ -663,7 +663,12 @@ class RepositoryScope(str):
 
 
 class LocalCore:
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, *, github_pat_repositories=(), github_pat=''):
+        self.github_pat_repositories = frozenset(name.casefold() for name in github_pat_repositories)
+        if any(not re.fullmatch(r'[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+', name)
+               or name.split('/')[1] in {'.', '..'} for name in self.github_pat_repositories):
+            raise ValueError('Expected GitHub owner/repository names in the PAT allowlist')
+        self._configured_github_pat = github_pat.strip()
         self.home = Path(home).expanduser().resolve()
         self.workspaces = self.home / 'workspaces'
         self.home.mkdir(parents=True, exist_ok=True)
@@ -1007,6 +1012,8 @@ class LocalCore:
             for r in rows:
                 k = str(r['key'])[4:]
                 v = str(r['value'] or '').strip()
+                if k == 'GITHUB_TOKEN' and self.github_pat_repositories:
+                    continue
                 if k in (*self.SECRET_KEYS, *self.IDENTITY_KEYS) and v:
                     os.environ[k] = v
                     if k == 'COOLIFY_URL':
@@ -1024,6 +1031,9 @@ class LocalCore:
         for k in self.SECRET_KEYS:
             val = stored.get(k) or os.environ.get(k, '').strip()
             hint = f"...{val[-4:]}" if len(val) >= 8 else ('set' if val else '')
+            if k == 'GITHUB_TOKEN' and self.github_pat_repositories:
+                val = stored.get(k, self._configured_github_pat)
+                hint = ''
             keys_summary[k] = {'configured': bool(val), 'hint': hint}
         return {
             'keys': keys_summary,
@@ -1039,15 +1049,17 @@ class LocalCore:
                 if k not in allowed:
                     continue
                 val = str(v or '').strip()
-                if val:
+                if val or (k == 'GITHUB_TOKEN' and self.github_pat_repositories):
                     db.execute(
                         'INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                         (f'sec:{k}', val)
                     )
-                    os.environ[k] = val
+                    if k != 'GITHUB_TOKEN' or not self.github_pat_repositories:
+                        os.environ[k] = val
                 else:
                     db.execute('DELETE FROM settings WHERE key=?', (f'sec:{k}',))
-                    os.environ.pop(k, None)
+                    if k != 'GITHUB_TOKEN' or not self.github_pat_repositories:
+                        os.environ.pop(k, None)
         cu = os.environ.get('COOLIFY_URL', '').strip()
         ct = os.environ.get('COOLIFY_TOKEN', '').strip()
         if cu and ct:
@@ -1057,9 +1069,67 @@ class LocalCore:
                 pass
         return self.get_server_secrets_summary()
 
+    def _github_pat_token(self) -> str:
+        with self._db() as db:
+            row = db.execute("SELECT value FROM settings WHERE key='sec:GITHUB_TOKEN'").fetchone()
+        return str(row['value']).strip() if row else self._configured_github_pat
+
+    def _require_github_pat(self) -> str:
+        token = self._github_pat_token()
+        if not token:
+            raise BridgeError('Save a GitHub PAT on the Bridge before connecting to GitHub.', 403)
+        return token
+
+    def _github_pat_repo(self, url: str) -> str:
+        remote = re.fullmatch(
+            r'(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/*',
+            url.strip(), re.IGNORECASE,
+        )
+        name = remote[1].removesuffix('.git') if remote else ''
+        if name.casefold() not in self.github_pat_repositories:
+            raise BridgeError('This GitHub repository is outside the Bridge PAT allowlist.', 403)
+        return name
+
+    def _github_pat_target(self, git_cmd: str, base: Path, remote: str, *, push: bool = False) -> str:
+        args = [git_cmd, 'remote', 'get-url', '--all']
+        if push:
+            args.append('--push')
+        result = subprocess.run([*args, remote], cwd=base, capture_output=True, text=True, timeout=5)
+        urls = result.stdout.splitlines()
+        if result.returncode or len(urls) != 1:
+            raise BridgeError('Configure exactly one URL for this GitHub remote.', 403)
+        return self._github_pat_repo(urls[0])
+
+    def _github_pat_git_env(self) -> dict[str, str]:
+        settings = [value for value in self._github_auth_git_args(self._require_github_pat()) if value != '-c']
+        settings.extend(['http.followRedirects=false', 'http.sslVerify=true', 'core.hooksPath=/dev/null'])
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith('GIT_') and key not in {'GITHUB_TOKEN', 'GH_TOKEN'}}
+        env.update(GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_ALLOW_PROTOCOL='https', GIT_CONFIG_COUNT=str(len(settings)))
+        for index, setting in enumerate(settings):
+            key, value = setting.split('=', 1)
+            env[f'GIT_CONFIG_KEY_{index}'] = key
+            env[f'GIT_CONFIG_VALUE_{index}'] = value
+        return env
+
+    @staticmethod
+    def _github_pat_failure(output: str, operation: str) -> BridgeError:
+        diagnostic = output.casefold()
+        if 'workflow' in diagnostic and any(word in diagnostic for word in ('refus', 'denied', 'permission', 'scope')):
+            return BridgeError('The Bridge PAT needs Workflows: Read and write on this repository to change .github/workflows/.', 403)
+        if 'non-fast-forward' in diagnostic or 'fetch first' in diagnostic:
+            return BridgeError('The remote has commits you do not have. Review and integrate them before pushing.', 409)
+        if any(word in diagnostic for word in ('authentication', '403', '401', 'denied', 'repository not found')):
+            access = {'clone': 'Contents: Read', 'fetch': 'Contents: Read',
+                      'push': 'Contents: Read and write', 'pull request': 'Pull requests: Read and write',
+                      'repository list': 'repository access'}[operation]
+            return BridgeError(f'GitHub rejected the Bridge PAT. Check repository access and {access}.', 403)
+        return BridgeError(f'GitHub {operation} failed. Check the repository, branch, and Bridge connection.', 422)
+
     def github_user_repos(self) -> dict[str, Any]:
         import urllib.request
-        gh_token = os.environ.get('GITHUB_TOKEN', '').strip()
+        gh_token = self._require_github_pat() if self.github_pat_repositories else os.environ.get('GITHUB_TOKEN', '').strip()
         if not gh_token:
             raise BridgeError('GITHUB_TOKEN is not configured in Settings -> Agents & Git', 400)
         req = urllib.request.Request(
@@ -1071,9 +1141,16 @@ class LocalCore:
             }
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            if self.github_pat_repositories:
+                from oidc import NoRedirect
+                open_request = urllib.request.build_opener(NoRedirect()).open
+            else:
+                open_request = urllib.request.urlopen
+            with open_request(req, timeout=15) as resp:
                 raw = json.loads(resp.read().decode('utf-8'))
         except Exception as e:
+            if self.github_pat_repositories:
+                raise self._github_pat_failure(str(getattr(e, 'code', '')), 'repository list') from None
             raise BridgeError(f'GitHub API error: {e}', 502)
         repos = [
             {
@@ -1084,6 +1161,7 @@ class LocalCore:
                 'description': r.get('description') or '',
             }
             for r in (raw if isinstance(raw, list) else [])
+            if not self.github_pat_repositories or str(r.get('full_name', '')).casefold() in self.github_pat_repositories
         ]
         return {'repos': repos}
 
@@ -1091,7 +1169,7 @@ class LocalCore:
         codex_ok = (Path.home() / '.codex' / 'auth.json').is_file() or bool(os.environ.get('OPENAI_API_KEY'))
         claude_ok = (Path.home() / '.claude' / '.credentials.json').is_file() or bool(os.environ.get('ANTHROPIC_API_KEY'))
         agy_ok = bool(os.environ.get('GEMINI_API_KEY'))
-        gh_ok = bool(os.environ.get('GITHUB_TOKEN', '').strip())
+        gh_ok = bool(self._github_pat_token() if self.github_pat_repositories else os.environ.get('GITHUB_TOKEN', '').strip())
         return {
             'codex': {'signed_in': codex_ok, 'detail': 'auth.json or OPENAI_API_KEY' if codex_ok else 'Run codex login in Terminal or set OPENAI_API_KEY'},
             'claude': {'signed_in': claude_ok, 'detail': 'credentials or ANTHROPIC_API_KEY' if claude_ok else 'Run claude in Terminal or set ANTHROPIC_API_KEY'},
@@ -1387,18 +1465,27 @@ class LocalCore:
                 raise BridgeError('Expected a GitHub repository URL')
             if u.query or u.fragment:
                 raise BridgeError('Git URL must not contain a query or fragment')
+            if self.github_pat_repositories:
+                repo = self._github_pat_repo(clean_url)
+                clean_url = f'https://github.com/{repo}.git'
             try:
                 clone_cmd = ['git', 'clone']
-                gh_token = (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
+                gh_token = '' if self.github_pat_repositories else (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
                 clone_env = os.environ.copy()
                 clone_env['GIT_TERMINAL_PROMPT'] = '0'
                 if gh_token:
                     clone_cmd += self._github_auth_git_args(gh_token)
+                if self.github_pat_repositories:
+                    clone_env = self._github_pat_git_env()
+                    clone_cmd += ['--no-checkout', '--no-recurse-submodules', '--template=']
                 clone_cmd += ['--', clean_url, str(target)]
-                res = subprocess.run(clone_cmd, timeout=160, capture_output=True, text=True, env=clone_env)
+                res = subprocess.run(clone_cmd, cwd=self.home if self.github_pat_repositories else None,
+                                     timeout=160, capture_output=True, text=True, env=clone_env)
                 if res.returncode != 0:
                     raw_err = (res.stderr or res.stdout or '').strip()
                     shutil.rmtree(target, ignore_errors=True)
+                    if self.github_pat_repositories:
+                        raise self._github_pat_failure(raw_err, 'clone')
                     clean_err = REDACTION.sub('[REDACTED]', raw_err)
                     if 'Repository not found' in clean_err or (not gh_token and 'could not read Username' in clean_err):
                         if not gh_token:
@@ -1408,6 +1495,15 @@ class LocalCore:
                     elif 'Authentication failed' in clean_err:
                         raise BridgeError('GitHub authentication failed. Please check or reconnect your GitHub account in Settings.', 401)
                     raise BridgeError(f'Clone failed: {clean_err[:300]}', 422)
+                if self.github_pat_repositories:
+                    head = subprocess.run(['git', 'rev-parse', '--verify', 'HEAD'], cwd=target, timeout=10,
+                                          capture_output=True)
+                    if head.returncode == 0:
+                        checkout = subprocess.run(['git', 'read-tree', '--reset', '-u', 'HEAD'],
+                                                  cwd=target, timeout=75, capture_output=True)
+                        if checkout.returncode:
+                            shutil.rmtree(target, ignore_errors=True)
+                            raise BridgeError('The repository was fetched, but Git could not check out its files.', 422)
             except subprocess.TimeoutExpired:
                 shutil.rmtree(target, ignore_errors=True)
                 raise BridgeError('Git clone timed out after 160 seconds. Check your internet connection.', 504)
@@ -3031,7 +3127,7 @@ class LocalCore:
             raise BridgeError('Prompt length must be 1-24000 characters')
         coolify_report = self._is_coolify_report_prompt(prompt)
         preview_request = self._chat_preview_request(prompt)
-        if coolify_report or preview_request is not None:
+        if coolify_report or preview_request is not None or self._chat_github_push(prompt):
             use_worktree = False
         now = time.time()
         clean_tid = (task_id or '').strip()
@@ -3765,6 +3861,10 @@ class LocalCore:
             if preview_request is not None:
                 self._open_chat_preview(rec, preview_request, preview_repository)
                 return
+            git_request = self._chat_github_push(effective_prompt)
+            if git_request:
+                self._run_chat_github_push(rec, git_request, preview_repository)
+                return
             agent_name = rec['agent']
             adapter = self.adapters.get(agent_name)
             if not adapter or not adapter.is_available():
@@ -3779,6 +3879,8 @@ class LocalCore:
                 '\nTo check a remote branch or verify a completed push, use git ls-remote with the intended remote and branch. '
                 'Commands using git push, including --dry-run, are subject to the Bridge approval policy.'
             )
+            if self.github_pat_repositories:
+                policy += '\nWhen the user requests a push, use the Git panel or ask the user to send /git push to request Bridge approval. The Bridge PAT is available only to Bridge Git operations.'
             if repositories:
                 policy += (
                     '\nThis project contains independent Git repositories in: ' + ', '.join(repositories) + '. '
@@ -4340,7 +4442,8 @@ class LocalCore:
                 'conflicted_files': conflicted_files,
                 **tracking,
                 'origin_tracking': origin_tracking,
-                'github_auth_configured': bool(os.environ.get('GITHUB_TOKEN', '').strip()),
+                'github_auth_configured': bool(self._github_pat_token() if self.github_pat_repositories else os.environ.get('GITHUB_TOKEN', '').strip()),
+                **({'github_auth_provider': 'bridge_pat'} if self.github_pat_repositories else {}),
             }
         except Exception as e:
             return {'is_git': False, 'branch': '', 'files': [], 'clean': True, 'error': str(e), 'has_conflicts': False, 'conflicted_files': []}
@@ -4466,7 +4569,7 @@ class LocalCore:
             raise BridgeError(f'Git checkout failed: {err[:300]}', 422)
         return {'success': True, 'branch': b, 'created': create}
 
-    def git_push(self, project: str, remote: str = 'origin', branch: str = '', token: str = '', *, installation=None) -> dict[str, Any]:
+    def git_push(self, project: str, remote: str = 'origin', branch: str = '', token: str = '', *, installation=None, approved=None) -> dict[str, Any]:
         base = self._project(project)
         rem = (remote or 'origin').strip()
         if not NAME_RE.fullmatch(rem):
@@ -4478,6 +4581,8 @@ class LocalCore:
             target_branch = cur_res.stdout.strip() if cur_res.returncode == 0 else ''
         if not target_branch or not BRANCH_RE.fullmatch(target_branch) or '..' in target_branch or target_branch.startswith('-'):
             raise BridgeError('Invalid target branch name')
+        if self.github_pat_repositories:
+            return self._github_pat_push(git_cmd, base, rem, target_branch, approved)
         push_cmd = [git_cmd]
         gh_token = (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
         if installation:
@@ -4523,7 +4628,100 @@ class LocalCore:
             raise BridgeError(f'Git push failed: {combined[:350]}', 422)
         return {'success': True, 'remote': rem, 'branch': target_branch, 'output': combined[:1000]}
 
+    def _github_pat_push_details(self, git_cmd: str, base: Path, remote: str, branch: str) -> tuple[str, str]:
+        name = self._github_pat_target(git_cmd, base, remote, push=True)
+        ref = subprocess.run([git_cmd, 'rev-parse', '--verify', f'refs/heads/{branch}^{{commit}}'],
+                             cwd=base, capture_output=True, text=True, timeout=10)
+        commit = ref.stdout.strip()
+        if ref.returncode or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit):
+            raise BridgeError('Choose an existing local branch with a commit.', 400)
+        return name, commit
+
+    def _chat_github_push(self, prompt: str):
+        if not self.github_pat_repositories:
+            return None
+        return re.fullmatch(r'/git push(?: ([A-Za-z0-9_.-]+))?|git push|push git', prompt.strip(), re.IGNORECASE)
+
+    def _run_chat_github_push(self, task: dict[str, Any], request: re.Match[str], selected_repository: str):
+        task_id = task['id']
+        if task['mode'] != 'build':
+            self.set_status(task_id, 'PLANNED', result='Send /git push in Build mode to request approval.')
+            self.append(task_id, 'message', 'Send /git push in Build mode to request approval.')
+            return
+        scope = self.repository_scope(task['project'], request[1] or selected_repository or None)
+        base = self._project(scope)
+        git_cmd = shutil.which('git') or 'git'
+        current = subprocess.run([git_cmd, 'symbolic-ref', '--quiet', '--short', 'HEAD'], cwd=base,
+                                 capture_output=True, text=True, timeout=10)
+        branch = current.stdout.strip()
+        if current.returncode or not BRANCH_RE.fullmatch(branch) or '..' in branch:
+            raise BridgeError('Check out a local branch before requesting a push.')
+        self._require_github_pat()
+        approved = self._github_pat_push_details(git_cmd, base, 'origin', branch)
+        repo, commit = approved
+        target = f'{repo} · {branch} · {commit}'
+        if not self.request_approval(task_id, 'confirm_destructive', f'Push {target} using the Bridge PAT'):
+            self.set_status(task_id, 'CANCELLED', result='Git push was not approved.')
+            return
+        result = self.git_push(scope, 'origin', branch, approved=approved)
+        self.append(task_id, 'message', result['output'])
+        self.set_status(task_id, 'COMPLETED', result=result['output'])
+
+    @contextmanager
+    def _github_pat_scratch(self, git_cmd: str, *, sha256: bool = False):
+        env = self._github_pat_git_env()
+        with tempfile.TemporaryDirectory(prefix='.github-transport-', dir=self.home) as scratch:
+            init = [git_cmd, 'init', '--quiet', '--bare', '--template=']
+            if sha256:
+                init.append('--object-format=sha256')
+            result = subprocess.run(init, cwd=scratch, env=env, capture_output=True, timeout=10)
+            if result.returncode:
+                raise BridgeError('Could not prepare GitHub transport.', 502)
+            yield scratch, env
+
+    def _github_pat_push(self, git_cmd: str, base: Path, remote: str, branch: str, approved) -> dict[str, Any]:
+        name, commit = self._github_pat_push_details(git_cmd, base, remote, branch)
+        if approved is not None and approved != (name, commit):
+            raise BridgeError('The repository or commit changed after approval. Request a new push.', 409)
+        objects = subprocess.run([git_cmd, 'rev-parse', '--path-format=absolute', '--git-path', 'objects'],
+                                 cwd=base, capture_output=True, text=True, timeout=10)
+        object_path = objects.stdout.strip()
+        if objects.returncode or not Path(object_path).is_absolute():
+            raise BridgeError('Could not locate the local Git objects.', 422)
+        tracking = f'refs/remotes/{remote}/{branch}'
+        old_tracking = None
+        try:
+            if self._github_pat_target(git_cmd, base, remote).casefold() == name.casefold():
+                previous = subprocess.run([git_cmd, 'rev-parse', '--verify', tracking], cwd=base,
+                                          capture_output=True, text=True, timeout=5)
+                old_tracking = previous.stdout.strip() if previous.returncode == 0 else '0' * len(commit)
+        except (BridgeError, OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            with self._github_pat_scratch(git_cmd, sha256=len(commit) == 64) as (scratch, env):
+                env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = object_path
+                result = subprocess.run(
+                    [git_cmd, 'push', '--no-signed', '--no-recurse-submodules', '--',
+                     f'https://github.com/{name}.git', f'{commit}:refs/heads/{branch}'],
+                    cwd=scratch, env=env, capture_output=True, text=True, timeout=75,
+                )
+        except subprocess.TimeoutExpired:
+            raise BridgeError('Git push timed out. Check your connection or verify the remote branch.', 504) from None
+        if result.returncode:
+            raise self._github_pat_failure(result.stdout + '\n' + result.stderr, 'push')
+        if old_tracking is not None:
+            try:
+                if self._github_pat_target(git_cmd, base, remote).casefold() == name.casefold():
+                    subprocess.run([git_cmd, 'update-ref', tracking, commit, old_tracking], cwd=base,
+                                   capture_output=True, timeout=5)
+            except (BridgeError, OSError, subprocess.TimeoutExpired):
+                pass
+        return {'success': True, 'remote': remote, 'branch': branch, 'commit': commit,
+                'output': f'Pushed {branch} to {name} using the Bridge PAT.'}
+
     def git_create_and_push(self, project: str, repo_name: str = '', is_private: bool = True, description: str = '', token: str = '', user_name: str = '', user_email: str = '') -> dict[str, Any]:
+        if self.github_pat_repositories:
+            raise BridgeError('Create the repository on GitHub and add it to the Bridge PAT allowlist first.', 403)
         base = self._project(project)
         git_cmd = shutil.which('git') or 'git'
         gh_token = (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
@@ -4661,6 +4859,44 @@ class LocalCore:
                     })
         return {'is_git': True, 'commits': commits}
 
+    def git_fetch(self, project: str, remote: str = 'origin', branch: str = '') -> dict[str, Any]:
+        if not self.github_pat_repositories:
+            raise BridgeError('Bridge PAT fetch is not configured.', 403)
+        base = self._project(project)
+        git_cmd = shutil.which('git') or 'git'
+        rem = (remote or 'origin').strip()
+        target_branch = (branch or '').strip().removeprefix('refs/heads/') or 'HEAD'
+        if not NAME_RE.fullmatch(rem) or not BRANCH_RE.fullmatch(target_branch) or '..' in target_branch:
+            raise BridgeError('Invalid Git remote or branch.')
+        name = self._github_pat_target(git_cmd, base, rem)
+        ref = 'HEAD' if target_branch == 'HEAD' else f'refs/heads/{target_branch}'
+        destination = 'refs/heads/bridge-fetch'
+        tracking = destination if target_branch == 'HEAD' else f'+{destination}:refs/remotes/{rem}/{target_branch}'
+        try:
+            with self._github_pat_scratch(git_cmd) as (scratch, env):
+                fetched = subprocess.run(
+                    [git_cmd, 'fetch', '--no-tags', '--no-recurse-submodules', '--',
+                     f'https://github.com/{name}.git', f'{ref}:{destination}'],
+                    cwd=scratch, env=env, capture_output=True, text=True, timeout=75,
+                )
+                if fetched.returncode:
+                    raise self._github_pat_failure(fetched.stdout + '\n' + fetched.stderr, 'fetch')
+                fetched_ref = subprocess.run([git_cmd, 'rev-parse', '--verify', f'{destination}^{{commit}}'],
+                                             cwd=scratch, capture_output=True, text=True, timeout=10)
+                commit = fetched_ref.stdout.strip()
+                if fetched_ref.returncode or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit):
+                    raise BridgeError('GitHub did not return a commit for the requested branch.', 422)
+                transfer_env = {**os.environ, 'GIT_ALLOW_PROTOCOL': 'file', 'GIT_TERMINAL_PROMPT': '0'}
+                transferred = subprocess.run(
+                    [git_cmd, 'fetch', '--no-tags', '--no-recurse-submodules', '--', scratch, tracking],
+                    cwd=base, env=transfer_env, capture_output=True, text=True, timeout=25,
+                )
+                if transferred.returncode:
+                    raise BridgeError('GitHub fetch succeeded, but Git could not update the local tracking ref.', 422)
+        except subprocess.TimeoutExpired:
+            raise BridgeError('Git fetch timed out. Check your connection.', 504) from None
+        return {'success': True, 'remote': rem, 'branch': target_branch, 'commit': commit}
+
     def git_pull(self, project: str, remote: str = 'origin', branch: str = '', token: str = '') -> dict[str, Any]:
         base = self._project(project)
         rem = (remote or 'origin').strip()
@@ -4675,19 +4911,23 @@ class LocalCore:
             raise BridgeError('Invalid git branch')
         author_name, author_email = self._resolve_git_identity(git_cmd, base)
         pull_cmd = [git_cmd, '-c', f'user.name={author_name}', '-c', f'user.email={author_email}']
-        gh_token = (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
         pull_env = os.environ.copy()
         pull_env['GIT_TERMINAL_PROMPT'] = '0'
-        if gh_token:
-            pull_cmd += self._github_auth_git_args(gh_token)
-        pull_target = self._github_https_remote_target(git_cmd, base, rem, gh_token)
-        pull_cmd += ['pull', '--no-rebase', '--no-edit', '--', pull_target]
-        if target_branch:
-            refspec = target_branch
-            if pull_target != rem and target_branch != 'HEAD':
-                branch_name = target_branch.removeprefix('refs/heads/')
-                refspec = f'refs/heads/{branch_name}:refs/remotes/{rem}/{branch_name}'
-            pull_cmd.append(refspec)
+        if self.github_pat_repositories:
+            fetched = self.git_fetch(project, rem, target_branch)
+            pull_cmd += ['merge', '--no-edit', fetched['commit']]
+        else:
+            gh_token = (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
+            if gh_token:
+                pull_cmd += self._github_auth_git_args(gh_token)
+            pull_target = self._github_https_remote_target(git_cmd, base, rem, gh_token)
+            pull_cmd += ['pull', '--no-rebase', '--no-edit', '--', pull_target]
+            if target_branch:
+                refspec = target_branch
+                if pull_target != rem and target_branch != 'HEAD':
+                    branch_name = target_branch.removeprefix('refs/heads/')
+                    refspec = f'refs/heads/{branch_name}:refs/remotes/{rem}/{branch_name}'
+                pull_cmd.append(refspec)
         try:
             res = subprocess.run(pull_cmd, cwd=base, capture_output=True, text=True, timeout=75, env=pull_env)
         except subprocess.TimeoutExpired:
@@ -4866,20 +5106,22 @@ class LocalCore:
     def git_create_pr(self, project: str, title: str, body: str, head: str, base: str = 'main', token: str = '') -> dict[str, Any]:
         base_dir = self._project(project)
         git_cmd = shutil.which('git') or 'git'
-        gh_token = (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip()
+        gh_token = (self._require_github_pat() if self.github_pat_repositories
+                    else (token or '').strip() or os.environ.get('GITHUB_TOKEN', '').strip())
         if not gh_token:
             raise BridgeError('GitHub authentication required. Please sign in via Settings → Agents & Git.', 401)
 
-        remote_res = subprocess.run([git_cmd, 'remote', 'get-url', 'origin'], cwd=base_dir, capture_output=True, text=True, timeout=10)
-        remote_url = remote_res.stdout.strip() if remote_res.returncode == 0 else ''
-        if not remote_url:
-            raise BridgeError('No git remote "origin" found. Please push to GitHub first.', 400)
-
-        m = re.search(r'github\.com[:/]([^/]+)/([^/\s]+?)(?:\.git)?/?$', remote_url)
-        if not m:
-            raise BridgeError(f'Remote origin is not a recognized GitHub URL: {remote_url}', 400)
-        owner = m.group(1)
-        repo = m.group(2)
+        if self.github_pat_repositories:
+            owner, repo = self._github_pat_target(git_cmd, base_dir, 'origin').split('/')
+        else:
+            remote_res = subprocess.run([git_cmd, 'remote', 'get-url', 'origin'], cwd=base_dir, capture_output=True, text=True, timeout=10)
+            remote_url = remote_res.stdout.strip() if remote_res.returncode == 0 else ''
+            if not remote_url:
+                raise BridgeError('No git remote "origin" found. Please push to GitHub first.', 400)
+            match = re.search(r'github\.com[:/]([^/]+)/([^/\s]+?)(?:\.git)?/?$', remote_url)
+            if not match:
+                raise BridgeError('Remote origin is not a recognized GitHub URL.', 400)
+            owner, repo = match.groups()
 
         clean_title = (title or '').strip()
         if not clean_title:
@@ -4913,7 +5155,12 @@ class LocalCore:
             method='POST'
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            if self.github_pat_repositories:
+                from oidc import NoRedirect
+                open_request = urllib.request.build_opener(NoRedirect()).open
+            else:
+                open_request = urllib.request.urlopen
+            with open_request(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
                 return {
                     'success': True,
@@ -4924,6 +5171,9 @@ class LocalCore:
                     'created_at': data.get('created_at', '')
                 }
         except urllib.error.HTTPError as he:
+            if self.github_pat_repositories and he.code in {401, 403, 404}:
+                he.close()
+                raise self._github_pat_failure(f'{he.code} repository not found' if he.code == 404 else str(he.code), 'pull request') from None
             err_body = he.read().decode('utf-8', errors='replace')
             try:
                 err_json = json.loads(err_body)

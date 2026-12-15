@@ -115,7 +115,8 @@ class Handler(BaseHTTPRequestHandler):
             session = self._account_session() if auth else None
             return self.reply(200, {'mode': auth.config.mode if auth else 'device',
                                     'authenticated': bool(session) if auth else self._has_valid_auth(),
-                                    'github_app': bool(self.github_app),
+                                    'github_app': bool(self.github_app) and not self.core.github_pat_repositories,
+                                    'github_pat': bool(self.core.github_pat_repositories),
                                     'account_id': digest(session['issuer'] + '\0' + session['subject']) if session else None})
         if not auth:
             raise BridgeError('Account login is not configured', 404)
@@ -188,7 +189,9 @@ class Handler(BaseHTTPRequestHandler):
             auth.revoke(session, seg[3])
             return self.reply(200, {'ok': True})
         if seg == ['v1', 'auth', 'github'] and method == 'GET':
-            return self.reply(200, {'connect_url': self.github_app.connect_url if self.github_app else None})
+            return self.reply(200, {'connect_url': self.github_app.connect_url
+                                    if self.github_app and not self.core.github_pat_repositories else None,
+                                    'provider': 'bridge_pat' if self.core.github_pat_repositories else 'github_app'})
         raise BridgeError('Endpoint not found', 404)
 
     def _cookie_value_expected(self) -> str:
@@ -716,12 +719,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200,self.core.git_checkout(name,str(obj.get('branch','')),create=bool(obj.get('create',False))))
                 if seg[4]=='push' and method=='POST':
                     obj=self._body()
+                    if self.core.github_pat_repositories:
+                        return self.reply(200,self.core.git_push(name,str(obj.get('remote','origin')),str(obj.get('branch',''))))
                     if self.account_auth:
                         if not self.github_app:
                             raise BridgeError('Configure a GitHub App installation on the Bridge before pushing',403)
                         return self.reply(200,self.core.git_push(name,str(obj.get('remote','origin')),str(obj.get('branch','')),installation=self.github_app))
                     return self.reply(200,self.core.git_push(name,str(obj.get('remote','origin')),str(obj.get('branch','')),token=str(obj.get('token',''))))
                 if seg[4]=='create-and-push' and method=='POST':
+                    if self.core.github_pat_repositories:
+                        raise BridgeError('Create the repository on GitHub and add it to the Bridge PAT allowlist first.',403)
                     if self.account_auth:
                         raise BridgeError('Add an existing repository to the GitHub App installation first',403)
                     obj=self._body()
@@ -735,6 +742,9 @@ class Handler(BaseHTTPRequestHandler):
                 if seg[4]=='pull' and method=='POST':
                     obj=self._body()
                     return self.reply(200,self.core.git_pull(name,str(obj.get('remote','origin')),str(obj.get('branch','')),token=str(obj.get('token',''))))
+                if seg[4]=='fetch' and method=='POST':
+                    obj=self._body()
+                    return self.reply(200,self.core.git_fetch(name,str(obj.get('remote','origin')),str(obj.get('branch',''))))
                 if seg[4]=='discard' and method=='POST':
                     obj=self._body()
                     return self.reply(200,self.core.git_discard(name,str(obj.get('path','')),discard_all=bool(obj.get('all',False))))
@@ -913,15 +923,17 @@ class Handler(BaseHTTPRequestHandler):
     do_DELETE = _process
 
 def create_server(home:Path,port:int=8765, *, oidc_config=None, oidc_provider=None, pairing_config=None,
-                  android_fingerprints=(), installation=None, preview_origin=''):
+                  android_fingerprints=(), installation=None, preview_origin='', github_pat_repositories=(), github_pat=''):
     if oidc_config and pairing_config:
         raise ValueError('Choose one workspace login mode')
     auth_config = oidc_config or pairing_config
+    if github_pat_repositories and auth_config and len(auth_config.subjects) != 1:
+        raise ValueError('Bridge PAT mode requires exactly one authorized workspace account')
     if preview_origin:
         https_url(preview_origin, origin=True)
         if not auth_config or urlsplit(preview_origin).hostname == urlsplit(auth_config.origin).hostname:
             raise ValueError('Account previews require a separate HTTPS hostname')
-    bridge=LocalCore(home)
+    bridge=LocalCore(home, github_pat_repositories=github_pat_repositories, github_pat=github_pat)
     auth=WorkspaceAuth(bridge, oidc_config, oidc_provider) if oidc_config else None
     if pairing_config:
         auth = PairingAuth(bridge, pairing_config)
@@ -943,12 +955,15 @@ if __name__=='__main__':
     pairing_origin = os.getenv('TABLET_PAIRING_ORIGIN', '')
     pairing_config = PairingConfig(pairing_origin) if pairing_origin else None
     os.environ.pop('TABLET_OIDC_CLIENT_SECRET', None)
-    installation = GitHubInstallation.from_env(os.environ)
+    pat_repositories = tuple(name.strip() for name in os.getenv('TABLET_GITHUB_PAT_REPOSITORIES', '').split(',') if name.strip())
+    installation = GitHubInstallation.from_env(os.environ) if not pat_repositories else None
     os.environ.pop('TABLET_GITHUB_APP_PRIVATE_KEY', None)
+    github_pat = os.environ.pop('GITHUB_TOKEN', '') if pat_repositories else ''
     fingerprints = tuple(x.strip().upper() for x in os.getenv('TABLET_ANDROID_CERT_FINGERPRINTS', '').split(',') if x.strip())
     server,core=create_server(home,port,oidc_config=oidc_config,pairing_config=pairing_config,
                               android_fingerprints=fingerprints,installation=installation,
-                              preview_origin=os.getenv('TABLET_PREVIEW_ORIGIN', ''))
+                              preview_origin=os.getenv('TABLET_PREVIEW_ORIGIN', ''),
+                              github_pat_repositories=pat_repositories,github_pat=github_pat)
     print('Local Tablet Agent API: http://127.0.0.1:%d'%port,flush=True)
     if not (oidc_config or pairing_config) and os.getenv('TABLET_AGENT_EMBEDDED')!='1':
         print('Device-token mode. Configure the device token through your local setup.',flush=True)

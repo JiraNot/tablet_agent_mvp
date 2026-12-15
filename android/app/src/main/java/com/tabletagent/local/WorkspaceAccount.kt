@@ -35,7 +35,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 
 internal data class AccountControls(
-    val enabled: Boolean, val signedIn: Boolean, val managedGitHub: Boolean, val id: String, val open: () -> Unit,
+    val enabled: Boolean, val signedIn: Boolean, val managedGitHub: Boolean, val bridgePat: Boolean, val id: String, val open: () -> Unit,
 )
 
 private fun encode(bytes: ByteArray) =
@@ -66,6 +66,7 @@ internal fun rememberWorkspaceAccount(
     var pairing by remember(config.remoteUrl) { mutableStateOf(false) }
     var signedIn by remember(config.remoteUrl) { mutableStateOf(false) }
     var managedGitHub by remember(config.remoteUrl) { mutableStateOf(false) }
+    var bridgePat by remember(config.remoteUrl) { mutableStateOf(false) }
     var accountId by remember(config.remoteUrl) { mutableStateOf("") }
     var show by remember(config.remoteUrl) { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -85,6 +86,7 @@ internal fun rememberWorkspaceAccount(
                 enabled = status.optString("mode") == "oidc" || pairing
                 signedIn = enabled && status.optBoolean("authenticated")
                 managedGitHub = enabled && status.optBoolean("github_app")
+                bridgePat = status.optBoolean("github_pat")
                 accountId = status.optString("account_id").takeIf { signedIn }.orEmpty()
                 if (enabled && !wasEnabled && !signedIn) show = true
             } catch (error: CancellationException) {
@@ -252,5 +254,5 @@ internal fun rememberWorkspaceAccount(
             dismissButton = { TextButton(enabled = !busy, onClick = ::closeAccount) { Text("Close") } },
         )
     }
-    return AccountControls(enabled, signedIn, managedGitHub, accountId) { show = true }
+    return AccountControls(enabled, signedIn, managedGitHub, bridgePat, accountId) { show = true }
 }

@@ -1306,7 +1306,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             scope.launch {
                                 cloningProject = true
                                 error = if (gitUrl.isNotBlank()) "Cloning $gitUrl into $name…" else "Creating workspace $name…"
-                                val ghToken = SecureSecrets.getKey(context, SecureSecrets.KEY_GITHUB)
+                                val ghToken = if (account.bridgePat) "" else SecureSecrets.getKey(context, SecureSecrets.KEY_GITHUB)
                                 runCatching { api.createProject(name.trim(), gitUrl.trim(), ghToken) }
                                     .onSuccess {
                                         val projArr = api.projects()
@@ -1911,7 +1911,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                     require(clones.isEmpty() || (clones.size in 2..10 && gitUrl.isBlank())) {
                                         "Enter 2–10 repositories and leave the single Git URL blank."
                                     }
-                                    val ghToken = SecureSecrets.getKey(context, SecureSecrets.KEY_GITHUB)
+                                    val ghToken = if (account.bridgePat) "" else SecureSecrets.getKey(context, SecureSecrets.KEY_GITHUB)
                                     if (clones.isEmpty()) api.createProject(name.trim(), gitUrl.trim(), ghToken)
                                     else api.createMultiRepositoryProject(name.trim(), clones, ghToken)
                                 }
@@ -2040,11 +2040,11 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         var ghErr by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { if (!savingGh) showGitHubSignInDialog = false },
-            title = { Text("Sign in to GitHub") },
+            title = { Text("Configure GitHub PAT") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        "Create or paste a GitHub Personal Access Token (repo + workflow scopes). It is synced securely to your bridge server so both APK & Web UI can browse, clone, push, and create PRs.",
+                        "Save a fine-grained personal access token with access to the intended repositories on your Bridge. Web and Android share this connection.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -2054,7 +2054,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 context.startActivity(
                                     android.content.Intent(
                                         android.content.Intent.ACTION_VIEW,
-                                        android.net.Uri.parse("https://github.com/settings/tokens/new?description=OmniDev+Bridge&scopes=repo,workflow")
+                                        android.net.Uri.parse("https://github.com/settings/personal-access-tokens/new")
                                     )
                                 )
                             }
@@ -2100,7 +2100,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                         ghErr = ""
                         scope.launch {
                             val tok = patInput.trim()
-                            SecureSecrets.saveKey(context, SecureSecrets.KEY_GITHUB, tok)
+                            if (!account.bridgePat) SecureSecrets.saveKey(context, SecureSecrets.KEY_GITHUB, tok)
                             if (userInput.isNotBlank()) SecureSecrets.saveKey(context, SecureSecrets.KEY_GITHUB_USER, userInput.trim())
                             if (emailInput.isNotBlank()) SecureSecrets.saveKey(context, SecureSecrets.KEY_GITHUB_EMAIL, emailInput.trim())
                             val patch = JSONObject().put("GITHUB_TOKEN", tok)
@@ -2188,6 +2188,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                 api = api,
                 workspaceAccount = account.enabled,
                 managedGitHub = account.managedGitHub,
+                bridgePat = account.bridgePat,
                 onDismiss = { gitReviewDialog = false; gitRevision += 1 },
                 initialTab = gitReviewInitialTab,
                 onStatusChanged = { gitRevision += 1 },
@@ -4266,6 +4267,7 @@ fun GitReviewDialog(
     onStatusChanged: () -> Unit = {},
     workspaceAccount: Boolean = false,
     managedGitHub: Boolean = false,
+    bridgePat: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     val dialogCtx = LocalContext.current
@@ -4333,7 +4335,7 @@ fun GitReviewDialog(
                 val arrRem = br.optJSONArray("remotes")
                 hasOriginRemote = arrRem != null && (0 until arrRem.length()).any { arrRem.getString(it) == "origin" }
                 originUrl = br.optString("origin_url", "")
-                if (!hasOriginRemote) {
+                if (!hasOriginRemote && !bridgePat && !workspaceAccount) {
                     createNewRepoMode = true
                 }
                 val hasConf = st.optBoolean("has_conflicts", false)
@@ -4684,7 +4686,7 @@ fun GitReviewDialog(
                                                     pulling = true
                                                     scope.launch {
                                                         try {
-                                                            val ghToken = SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB)
+                                                            val ghToken = if (bridgePat) "" else SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB)
                                                             val res = api.gitPull(project, "origin", currentBranch, ghToken)
                                                             val isConf = res.optBoolean("has_conflicts", false)
                                                             if (isConf) {
@@ -5141,8 +5143,8 @@ fun GitReviewDialog(
 
     if (showPushDialog) {
         val ctx = LocalContext.current
-        val hasDeviceGitHub = !workspaceAccount && SecureSecrets.hasKey(ctx, SecureSecrets.KEY_GITHUB)
-        val hasServerGitHub = if (workspaceAccount) managedGitHub else statusObj?.optBoolean("github_auth_configured") == true
+        val hasDeviceGitHub = !bridgePat && !workspaceAccount && SecureSecrets.hasKey(ctx, SecureSecrets.KEY_GITHUB)
+        val hasServerGitHub = if (workspaceAccount && !bridgePat) managedGitHub else statusObj?.optBoolean("github_auth_configured") == true
         val hasGh = hasDeviceGitHub || hasServerGitHub
         val originTracking = statusObj?.optJSONObject("origin_tracking")?.takeIf { it.optString("branch") == currentBranch }
         val originAhead = originTracking?.optInt("ahead") ?: 0
@@ -5180,7 +5182,8 @@ fun GitReviewDialog(
                             ) {
                                 Icon(Icons.Default.CheckCircle, null, tint = Color(0xFF10B981), modifier = Modifier.size(14.dp))
                                 Text(
-                                    if (hasDeviceGitHub) "GitHub account: @${ghUser.ifBlank { "authorized" }}"
+                                    if (bridgePat) "GitHub connected with the Bridge PAT"
+                                    else if (hasDeviceGitHub) "GitHub account: @${ghUser.ifBlank { "authorized" }}"
                                     else "GitHub is configured on the Bridge",
                                     fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF10B981)
                                 )
@@ -5255,7 +5258,7 @@ fun GitReviewDialog(
                         }
                         Text("Pushes strictly over secure loopback authorization. Force-push is disabled.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-                        if (!workspaceAccount) TextButton(
+                        if (!workspaceAccount && !bridgePat) TextButton(
                             onClick = {
                                 newRepoName = project
                                 createNewRepoMode = true
@@ -5290,7 +5293,7 @@ fun GitReviewDialog(
                         pushError = ""
                         scope.launch {
                             try {
-                                val ghToken = if (workspaceAccount) "" else SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB)
+                                val ghToken = if (bridgePat || workspaceAccount) "" else SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB)
                                 if (createNewRepoMode) {
                                     val ghEmail = SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB_EMAIL)
                                     val res = api.gitCreateAndPush(project, newRepoName, isPrivateRepo, newRepoDesc, ghToken, ghUser, ghEmail)
@@ -5333,7 +5336,8 @@ fun GitReviewDialog(
                             }
                         }
                     },
-                    enabled = !pushing && hasGh && !needsIntegration && (!createNewRepoMode || newRepoName.isNotBlank()),
+                    enabled = !pushing && hasGh && !needsIntegration &&
+                        (!bridgePat || hasOriginRemote) && (!createNewRepoMode || newRepoName.isNotBlank()),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
                 ) {
                     if (pushing) {
@@ -5428,7 +5432,7 @@ fun GitReviewDialog(
                         prError = ""
                         scope.launch {
                             try {
-                                val ghToken = SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB)
+                                val ghToken = if (bridgePat) "" else SecureSecrets.getKey(ctx, SecureSecrets.KEY_GITHUB)
                                 val res = api.gitCreatePr(project, prTitle, prBody, prHeadBranch, prBaseBranch, ghToken)
                                 HapticFeedbackHelper.vibrateSuccess(ctx)
                                 createdPrUrl = res.optString("pr_url", "")

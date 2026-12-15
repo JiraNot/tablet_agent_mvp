@@ -8,6 +8,7 @@ const source = readFileSync(__dirname + '/../webui/app.js', 'utf8');
 
 function createClient(request) {
   const elements = new Map();
+  const downloads = [];
   function createElement() {
     return {
       children: [],
@@ -22,6 +23,8 @@ function createClient(request) {
       appendChild(child) { this.children.push(child); },
       append(...children) { this.children.push(...children); },
       showModal() { this.open = true; },
+      click() { downloads.push({ href: this.href, name: this.download }); },
+      remove() {},
     };
   }
   function element(id) {
@@ -29,7 +32,7 @@ function createClient(request) {
     return elements.get(id);
   }
   const context = vm.createContext({
-    document: { getElementById: element, createElement, createTextNode: (text) => ({ text }), querySelectorAll: () => [], documentElement: { dataset: {} } },
+    document: { getElementById: element, createElement, createTextNode: (text) => ({ text }), querySelectorAll: () => [], documentElement: { dataset: {} }, body: createElement() },
     window: { addEventListener() {} },
     localStorage: { getItem: () => '', setItem() {} },
     setTimeout() {}, clearTimeout() {}, setInterval() {},
@@ -51,7 +54,7 @@ function createClient(request) {
     loadProjectData = async () => {};
     updateEditorGutter = () => {};
   `, context);
-  return { element, run: (code) => vm.runInContext(code, context) };
+  return { element, downloads, run: (code) => vm.runInContext(code, context) };
 }
 
 test('slash suggestions include explicit-only skills without enabling them', () => {
@@ -156,7 +159,7 @@ test('Files opens nested folders and text files, and goes up to the parent', asy
   });
   const firstItem = () => element('fileList').children[0].children[0];
   await run('loadFiles()');
-  assert.equal(firstItem().textContent, '📁 src dir/');
+  assert.equal(firstItem().children[1].textContent, 'src dir');
   await firstItem().handlers.click();
   await firstItem().handlers.click();
   assert.equal(element('filesPathLabel').textContent, 'src dir/nested');
@@ -185,6 +188,34 @@ test('Files keeps the latest folder request and offers a direct download for bin
   const download = element('fileList').children[0].children[1];
   assert.equal(download.download, 'test app.apk');
   assert.equal(download.href, '/v1/projects/demo/file/download?path=build%2Ftest%20app.apk');
+  assert.equal(download['aria-label'], 'Download test app.apk');
+  assert.equal(element('fileList').children[0].children[2]['aria-label'], 'Actions for test app.apk');
+});
+
+test('chat APK links download through the current workspace and refresh the device session', async () => {
+  const calls = [];
+  const { element, downloads, run } = createClient(async (method, url) => {
+    calls.push([method, url]);
+    return {};
+  });
+  run(`
+    state.authMode = 'device';
+    state.token = 'synthetic-device-session';
+    appendInlineMarkdown($('links'), '[Download APK](/home/tablet-agent/workspaces/demo/build/test app.apk)');
+    appendInlineMarkdown($('links'), '[External APK](https://example.test/app.apk)');
+    appendInlineMarkdown($('links'), '[Other workspace](/home/tablet-agent/workspaces/other/build/app.apk)');
+  `);
+  const [local, external, outside] = element('links').children;
+  assert.equal(local.textContent, 'Download APK');
+  assert.equal(local.href, '/v1/projects/demo/file/download?path=build%2Ftest%20app.apk');
+  assert.equal(local.download, 'test app.apk');
+  assert.equal(external.href, 'https://example.test/app.apk');
+  assert.equal(outside.download, undefined);
+  let prevented = false;
+  await local.handlers.click({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.deepEqual(calls, [['POST', '/v1/auth/session']]);
+  assert.deepEqual(downloads, [{ href: local.href, name: local.download }]);
 });
 
 test('Files opens a nested .env masked and saves the original draft only while revealed', async () => {
