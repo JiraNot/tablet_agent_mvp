@@ -105,14 +105,28 @@ class MultiRepositoryTests(unittest.TestCase):
         self.assertEqual(len(cards), 1)
         url = json.loads(self.request('/v1/tasks/preview-task/preview-link?seq=' + str(cards[0]['seq'])))['url']
         self.assertEqual(url, '/preview/shop~frontend/templates/buildnow/')
+        endpoint = '/v1/tasks/preview-task/preview-link?seq=' + str(cards[0]['seq'])
+        resumed = json.loads(self.request(endpoint + '&path=%2Fdetails.html'))['url']
+        self.assertEqual(resumed, '/preview/shop~frontend/details.html')
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + '&path=%2F..%2Foutside')
+        blocked.exception.close()
+        self.assertEqual(blocked.exception.code, 400)
         with self.assertRaises(HTTPError) as e:
             urlopen(self.url + url, timeout=4)
         with e.exception as response:
             self.assertEqual(response.code, 401)
         request = Request(self.url + url, headers={'Authorization': 'Bearer ' + self.core.token})
         with urlopen(request, timeout=4) as response:
-            self.assertIn(b'Buildnow test page', response.read())
+            document = response.read()
+            self.assertIn(b'Buildnow test page', document)
+            self.assertNotIn(b'omnidev-preview-reload', document)
             cookies = '; '.join(value.split(';', 1)[0] for value in response.headers.get_all('Set-Cookie'))
+        frame = Request(self.url + url, headers={'Cookie': cookies, 'Sec-Fetch-Dest': 'iframe'})
+        with urlopen(frame, timeout=4) as response:
+            document = response.read()
+            self.assertIn(b'Buildnow test page', document)
+            self.assertIn(b'omnidev-preview-reload', document)
         asset_request = Request(self.url + '/_next/fixture.css', headers={'Cookie': cookies})
         with urlopen(asset_request, timeout=4) as response:
             self.assertEqual(response.read(), b'body { color: blue; }')
@@ -329,7 +343,7 @@ class MultiRepositoryTests(unittest.TestCase):
         self.core.group_projects('shop', list(self.folders))
         with patch.object(self.core.adapters['codex'], 'is_available', return_value=False):
             result = json.loads(self.request('/v1/tasks', 'POST', {
-                'project': 'shop', 'mode': 'build', 'prompt': 'ช่วยเปิดหน้าเว็บพรีวิวให้ดู',
+                'project': 'shop', 'mode': 'build', 'prompt': 'พรีวิวเว็บให้ดู',
                 'preview_repository': 'frontend',
             }))
             self.addCleanup(self.core.stop_preview, self.core.repository_scope('shop', 'frontend'))
@@ -337,6 +351,7 @@ class MultiRepositoryTests(unittest.TestCase):
             self.assertEqual(finished['status'], 'COMPLETED', finished['error'])
             links = [json.loads(e['message']) for e in self.core.events(result['id']) if e['kind'] == 'preview.link']
             self.assertEqual(links, [{'repository': 'frontend', 'path': '/'}])
+            self.assertFalse(any(e['kind'] == 'preview.handoff' for e in self.core.events(result['id'])))
             followup = self.core.start_task('shop', '/preview frontend /templates/buildnow', 'plan',
                                             task_id=result['id'], preview_repository='api')
             self.assertEqual(self.wait_for_task(followup['id'])['status'], 'COMPLETED')
@@ -386,6 +401,7 @@ class MultiRepositoryTests(unittest.TestCase):
             start.assert_not_called()
         self.assertIsNone(self.core._chat_preview_request('เปิดเว็บพรีวิวไม่ได้ ช่วยแก้ให้หน่อย'))
         self.assertIsNone(self.core._chat_preview_request('เปิดหน้าเว็บพรีวิว แล้วแก้หน้าเว็บ'))
+        self.assertEqual(self.core._chat_preview_request('ช่วยพรีวิวเว็บที่ทำให้ดูหน่อย'), ('', '/'))
 
     def test_writing_tasks_share_one_project_queue(self):
         with self.local_clones():

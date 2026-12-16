@@ -113,10 +113,13 @@ class LocalApi(
         JSONObject().put("project", project).put("prompt", prompt).put("mode", mode).put("agent", agent).put("model", model).put("task_id", taskId).put("use_worktree", useWorktree).put("queue_if_busy", queueIfBusy).put("preview_repository", previewRepository))
     suspend fun clearChatQueue(taskId: String) = request("DELETE", "/v1/tasks/${encode(taskId)}/queue")
     suspend fun chatQueue(taskId: String) = request("GET", "/v1/tasks/${encode(taskId)}/queue")
+    suspend fun deleteChatQueueItem(taskId: String, itemId: Long) =
+        request("DELETE", "/v1/tasks/${encode(taskId)}/queue/$itemId")
     suspend fun editChatQueue(taskId: String, itemId: Long, prompt: String) =
         request("PUT", "/v1/tasks/${encode(taskId)}/queue/$itemId", JSONObject().put("prompt", prompt))
-    suspend fun steerChatQueue(taskId: String, itemId: Long) =
-        request("POST", "/v1/tasks/${encode(taskId)}/queue/$itemId", JSONObject())
+    suspend fun steerChatQueue(taskId: String, itemId: Long, prompt: String? = null) =
+        request("POST", "/v1/tasks/${encode(taskId)}/queue/$itemId",
+            JSONObject().apply { if (prompt != null) put("prompt", prompt) })
     suspend fun runChatQueue(taskId: String) = request("POST", "/v1/tasks/${encode(taskId)}/queue", JSONObject())
     suspend fun enableCodexAppServer() = request("PUT", "/v1/settings", JSONObject().put("codex_use_app_server", true))
     suspend fun eventsPage(taskId: String, after: Int): JSONObject = request("GET", "/v1/tasks/${encode(taskId)}/events?after=$after")
@@ -212,10 +215,13 @@ class LocalApi(
         request("PUT", "/v1/projects/${encode(project)}/run-preview", JSONObject().put("profiles", profiles))
     suspend fun startRunProfile(project: String, profile: String): JSONObject =
         request("POST", "/v1/projects/${encode(project)}/run-preview", JSONObject().put("profile", profile))
-    suspend fun openPreviewLink(task: String, sequence: Long): String {
-        val url = request("GET", "/v1/tasks/${encode(task)}/preview-link?seq=$sequence").getString("url")
+    suspend fun openPreviewLink(task: String, sequence: Long, path: String? = null): String {
+        val target = "/v1/tasks/${encode(task)}/preview-link?seq=$sequence" +
+            (path?.let { "&path=${encode(it)}" } ?: "")
+        val url = request("GET", target).getString("url")
         return if (url.startsWith("/preview/")) host + url else url
     }
+    suspend fun task(taskId: String): JSONObject = request("GET", "/v1/tasks/${encode(taskId)}")
     suspend fun previewHandoff(task: String, sequence: Long, action: String, event: JSONObject? = null): JSONObject =
         request("POST", "/v1/tasks/${encode(task)}/preview-handoff/$action",
             JSONObject().put("request_seq", sequence).apply { if (event != null) put("event", event) })

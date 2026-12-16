@@ -10,6 +10,8 @@ pkg update -y
 pkg install -y python git nodejs-lts
 mkdir -p "$DEST/bridge" "$DEST/workspaces"
 cp "$SOURCE/bridge/"*.py "$DEST/bridge/"
+mkdir -p "$DEST/.agents/skills/goal"
+cp "$SOURCE/.agents/skills/goal/SKILL.md" "$DEST/.agents/skills/goal/"
 chmod 700 "$DEST" "$DEST/bridge" "$DEST/workspaces"
 chmod 600 "$DEST/bridge/"*.py
 cat <<EOF

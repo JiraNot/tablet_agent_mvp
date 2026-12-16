@@ -1721,11 +1721,13 @@ function updateSendButtons() {
 const queueDialog = $('dlgChatQueue');
 let queueDialogTask = '';
 let queuePoll;
+let queueLoadRequest = 0;
 
 async function loadChatQueue(task) {
+  const request = ++queueLoadRequest;
   const path = `/v1/tasks/${encodeURIComponent(task)}/queue`;
   const queue = await api('GET', path);
-  if (task !== queueDialogTask || task !== state.selectedTask) return;
+  if (request !== queueLoadRequest || task !== queueDialogTask || task !== state.selectedTask) return;
   const list = $('chatQueueList');
   list.textContent = '';
   const items = queue.items || [];
@@ -1747,6 +1749,7 @@ async function loadChatQueue(task) {
     };
     const edit = button('Edit', async () => {
       clearTimeout(queuePoll);
+      queueLoadRequest++;
       const input = document.createElement('textarea');
       input.rows = 4;
       input.maxLength = 24000;
@@ -1754,16 +1757,20 @@ async function loadChatQueue(task) {
       input.value = item.prompt;
       text.replaceWith(input);
       controls.textContent = '';
-      const save = button('Save', async () => {
-        save.disabled = true;
+      let saving = false;
+      const saveMessage = async (method) => {
+        if (saving || !input.value.trim()) return;
+        saving = true;
         try {
-          await api('PUT', `${path}/${item.id}`, { prompt: input.value });
+          await api(method, `${path}/${item.id}`, { prompt: input.value });
           await loadChatQueue(task);
         } finally {
-          save.disabled = false;
+          saving = false;
         }
-      });
-      button('Cancel', () => loadChatQueue(task));
+      };
+      button('Save', () => saveMessage('PUT'));
+      if (item.can_steer && queue.supports_edit_and_steer) button('Save & Steer', () => saveMessage('POST'));
+      button('Cancel', () => saving ? undefined : loadChatQueue(task));
       input.focus();
     });
     edit.disabled = item.steering;
@@ -1777,6 +1784,19 @@ async function loadChatQueue(task) {
       }
     });
     steer.disabled = !item.can_steer;
+    if (queue.supports_delete_item) {
+      const remove = button('Delete', async () => {
+        if (remove.disabled) return;
+        remove.disabled = true;
+        try {
+          await api('DELETE', `${path}/${item.id}`);
+          await loadChatQueue(task);
+        } finally {
+          remove.disabled = false;
+        }
+      });
+      remove.disabled = item.steering;
+    }
     row.append(text, controls);
     list.appendChild(row);
   }
@@ -3773,6 +3793,99 @@ $('btnStartRunProfile').addEventListener('click', () => safeRun(async () => {
   await refreshRunProfiles();
 }));
 
+let previewLinkOrigin = '';
+let activePreviewLink;
+let previewLinkBookmark;
+let previewLinkPoll;
+
+function previewLinkPath(value) {
+  return typeof value === 'string' && /^\/(?!\/)[a-z0-9_./~-]{0,180}$/i.test(value) &&
+    !value.includes('//') && !value.split('/').some(part => part.startsWith('.')) ? value : '';
+}
+
+function updatePreviewLinkStatus(message = '') {
+  $('previewLinkStatus').textContent = message;
+  $('previewLinkStatus').hidden = !message;
+}
+
+function setPreviewLinkControls(ready, canGoBack = false) {
+  $('btnPreviewLinkBack').disabled = !ready || !canGoBack;
+  $('btnPreviewLinkReload').disabled = !ready;
+  $('btnPreviewLinkReport').disabled = !ready;
+}
+
+function sendPreviewLinkCommand(command) {
+  if (previewLinkOrigin && $('dlgProjectPreviewLink').open) {
+    $('previewLinkFrame').contentWindow?.postMessage(command, previewLinkOrigin);
+  }
+}
+
+window.addEventListener('message', event => {
+  if (event.origin !== previewLinkOrigin || event.source !== $('previewLinkFrame').contentWindow ||
+      !activePreviewLink || !$('dlgProjectPreviewLink').open) return;
+  const data = event.data;
+  const current = activePreviewLink;
+  if (data?.type === 'omnidev-preview-state') {
+    const path = previewLinkPath(data.path);
+    if (path) {
+      if (current.restore?.path === path) {
+        sendPreviewLinkCommand({ type: 'omnidev-preview-scroll', y: current.restore.y });
+        current.restore = null;
+      }
+      const y = Number.isSafeInteger(data.y) ? Math.max(0, Math.min(data.y, 1_000_000)) : 0;
+      previewLinkBookmark = { key: current.key, path, y };
+    }
+    setPreviewLinkControls(true, data.canGoBack === true);
+  } else if (data?.type === 'omnidev-preview-reload-pending') {
+    updatePreviewLinkStatus('Build finished. Use Reload when you are done editing the page.');
+  } else if (data?.type === 'omnidev-preview-issue' && current.picking && current.draftKey === chatDraftKey()) {
+    const path = previewLinkPath(data.path) || current.path;
+    const selector = typeof data.element === 'string' && /^[a-z0-9(): >-]{1,250}$/.test(data.element) ? data.element : 'page';
+    const errors = Number.isSafeInteger(data.errors) ? Math.max(0, Math.min(data.errors, 999)) : 0;
+    const details = `Preview issue on ${current.repository || current.project} ${path}\nElement: ${selector}\nBrowser errors observed: ${errors}`;
+    setChatDraft([$('promptInput').value, details].filter(Boolean).join('\n\n'));
+    $('dlgProjectPreviewLink').close();
+    $('promptInput').focus();
+    showToast('Issue added to the draft. Describe the problem or attach a screenshot before sending.');
+  }
+});
+$('previewLinkFrame').addEventListener('load', () => {
+  if (activePreviewLink?.picking) {
+    activePreviewLink.picking = false;
+    $('btnPreviewLinkReport').textContent = 'Report issue';
+    updatePreviewLinkStatus();
+  }
+  sendPreviewLinkCommand('omnidev-preview-status');
+});
+$('btnPreviewLinkBack').addEventListener('click', () => sendPreviewLinkCommand('omnidev-preview-back'));
+$('btnPreviewLinkReload').addEventListener('click', () => sendPreviewLinkCommand('omnidev-preview-reload'));
+$('btnPreviewLinkReport').addEventListener('click', () => {
+  if (!activePreviewLink) return;
+  const picking = activePreviewLink.picking = !activePreviewLink.picking;
+  $('btnPreviewLinkReport').textContent = picking ? 'Cancel selection' : 'Report issue';
+  updatePreviewLinkStatus(picking ? 'Select the part of the page you want to report.' : '');
+  sendPreviewLinkCommand(picking ? 'omnidev-preview-pick' : 'omnidev-preview-cancel-pick');
+});
+$('previewLinkViewport').addEventListener('change', () => {
+  $('previewLinkViewportWrap').dataset.viewport = $('previewLinkViewport').value;
+});
+
+async function pollPreviewBuild(current) {
+  if (current.polling || !$('previewLinkAutoReload').checked) return;
+  current.polling = true;
+  try {
+    const task = await api('GET', `/v1/tasks/${encodeURIComponent(current.task)}`);
+    if (activePreviewLink !== current || !$('previewLinkAutoReload').checked) return;
+    const previous = current.buildTimestamp;
+    current.buildTimestamp = task.updated_at;
+    if (previous != null && previous !== task.updated_at && task.mode === 'build' && task.status === 'COMPLETED') {
+      current.restore = previewLinkBookmark?.key === current.key ? previewLinkBookmark : null;
+      sendPreviewLinkCommand('omnidev-preview-auto-reload');
+    }
+  } catch { /* Recheck on the next poll. */ }
+  finally { current.polling = false; }
+}
+
 function previewLinkCard(event, task) {
   let reference;
   try { reference = JSON.parse(event.message); } catch { return null; }
@@ -3788,11 +3901,26 @@ function previewLinkCard(event, task) {
   button.addEventListener('click', () => safeRun(async () => {
     button.disabled = true;
     try {
-      const result = await api('GET', `/v1/tasks/${encodeURIComponent(task)}/preview-link?seq=${event.seq}`);
+      const project = state.selectedProject;
+      const draftKey = chatDraftKey();
+      const key = `${draftKey}:${event.seq}`;
+      const restore = previewLinkBookmark?.key === key ? previewLinkBookmark : null;
+      const path = `/v1/tasks/${encodeURIComponent(task)}/preview-link?seq=${event.seq}`;
+      const result = await api('GET', path + (restore ? `&path=${encodeURIComponent(restore.path)}` : ''));
       if (task !== state.selectedTask || state.view !== 'chat') return;
+      const url = new URL(result.url, window.location.href);
+      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Invalid Preview URL');
       const dialog = $('dlgProjectPreviewLink');
-      $('previewLinkFrame').src = result.url;
+      previewLinkOrigin = url.origin;
+      const current = { task, project, repository: reference.repository, path: reference.path, draftKey, key, restore };
+      activePreviewLink = current;
+      updatePreviewLinkStatus();
+      setPreviewLinkControls(false);
       if (!dialog.open) dialog.showModal();
+      $('previewLinkFrame').src = url.href;
+      clearInterval(previewLinkPoll);
+      previewLinkPoll = setInterval(() => pollPreviewBuild(current), 3000);
+      void pollPreviewBuild(current);
     } finally {
       button.disabled = false;
     }
@@ -3800,7 +3928,14 @@ function previewLinkCard(event, task) {
   card.append(details, button);
   return card;
 }
-$('dlgProjectPreviewLink').addEventListener('close', () => $('previewLinkFrame').removeAttribute('src'));
+$('dlgProjectPreviewLink').addEventListener('close', () => {
+  previewLinkOrigin = '';
+  activePreviewLink = undefined;
+  clearInterval(previewLinkPoll);
+  $('btnPreviewLinkReport').textContent = 'Report issue';
+  setPreviewLinkControls(false);
+  $('previewLinkFrame').removeAttribute('src');
+});
 
 // The browser lives on the Bridge. Closing this viewer does not release it.
 const sharedPreviewDialog = $('dlgSharedPreview');

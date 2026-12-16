@@ -87,6 +87,29 @@ class SkillsTests(unittest.TestCase):
         ctx2 = self.core._build_skills_context('demo', 'Please /ponytail this module')
         self.assertIn('Ponytail (/ponytail)', ctx2)
 
+    def test_goal_is_available_for_each_project_and_only_applies_when_invoked(self):
+        self.core.create_project('another')
+        for project in ('demo', 'another'):
+            with self.subTest(project=project):
+                goal = next(skill for skill in self.core.list_skills(project) if skill['id'] == 'goal')
+                self.assertEqual(goal['slash'], '/goal')
+                self.assertTrue(goal['manual_only'])
+                self.assertFalse(goal['enabled'])
+
+        with self.assertRaises(BridgeError):
+            self.core.toggle_skill('demo', 'goal', True)
+        with self.assertRaises(BridgeError):
+            self.core.create_custom_skill('demo', 'Goal', 'Example', 'Custom instructions')
+        with self.core._db() as db:
+            db.execute("INSERT INTO project_skills VALUES ('demo', 'goal', 1, 0)")
+        self.assertEqual(self.core._build_skills_context('demo', 'Fix the dashboard'), '')
+        self.assertNotIn('(/goal)', self.core._build_skills_context('demo', '/design-workflow Review the dashboard'))
+
+        skill_file = Path(__file__).resolve().parents[2] / '.agents' / 'skills' / 'goal' / 'SKILL.md'
+        instructions = skill_file.read_text(encoding='utf-8').split('\n---\n', 1)[1].strip()
+        context = self.core._build_skills_context('demo', '/goal Fix the dashboard and run the regression tests')
+        self.assertIn('[Goal (/goal)]: ' + instructions, context)
+
     def test_design_to_code_is_opt_in_and_points_to_the_full_skill(self):
         skill = Path('.agents/skills/design-to-code')
         source = Path(__file__).resolve().parents[2] / skill

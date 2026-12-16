@@ -1,4 +1,4 @@
-import json, os, pathlib, sys, tempfile, time, unittest
+import json, os, pathlib, subprocess, sys, tempfile, time, unittest
 from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from core import HermesMemoryLedger, LocalCore
@@ -14,9 +14,11 @@ class WorkflowTests(unittest.TestCase):
         self.bin = self.root / 'bin'; self.bin.mkdir()
         codex = self.bin / 'codex'
         codex.write_text('''#!/usr/bin/env python3
-import json,os,sys
+import json,os,pathlib,sys
 marker=os.environ['TABLET_AGENT_TEST_LOG']
 with open(marker,'a') as f:f.write(json.dumps(sys.argv[1:])+"\\n")
+if os.environ.get('TABLET_AGENT_TEST_REPAIR_EDITS') == '1' and 'resume' in sys.argv:
+    pathlib.Path('repair.txt').write_text(pathlib.Path(marker).read_text())
 print(json.dumps({'type':'thread.started','thread_id':'a-valid-thread-identifier-123456'}))
 print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'Finished work'}}))
 print(json.dumps({'type':'turn.completed'}))
@@ -26,8 +28,9 @@ print(json.dumps({'type':'turn.completed'}))
         npm.write_text('''#!/usr/bin/env python3
 import os, pathlib, sys
 p=pathlib.Path(os.environ['TABLET_AGENT_NPM_MARKER'])
-if not p.exists() or os.environ.get('TABLET_AGENT_TEST_FAIL_RETRY') == '1':
-    p.write_text('first build failed')
+count=int(p.read_text()) + 1 if p.exists() else 1
+p.write_text(str(count))
+if count <= int(os.environ.get('TABLET_AGENT_TEST_FAIL_COUNT', '1')) or os.environ.get('TABLET_AGENT_TEST_FAIL_RETRY') == '1':
     print('Build failure: synthetic test')
     sys.exit(1)
 print('Build succeeded')
@@ -96,6 +99,40 @@ print('Build succeeded')
         verification = self.core.task(task['id'])['verification']
         self.assertIn('-m unittest discover -s bridge/tests -v', verification)
         self.assertIn('Ran 1 test', verification)
+
+    def test_goal_retries_twice_and_passes_the_original_goal_to_repair(self):
+        with patch.dict(os.environ, self.env | {'TABLET_AGENT_TEST_FAIL_COUNT': '2', 'TABLET_AGENT_TEST_REPAIR_EDITS': '1'}):
+            task = self.core.start_task('project', '/goal Fix dashboard. npm build must pass.', 'build')
+            self.assertEqual(self.until_terminal(task['id']), 'COMPLETED', self.core.task(task['id']))
+        calls = [json.loads(line) for line in (self.root / 'agent_calls').read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        self.assertIn('Fix dashboard. npm build must pass.', ' '.join(calls[-1]))
+        self.assertEqual((self.root / 'npm_marker').read_text(), '3')
+
+    def test_goal_stops_when_the_same_verifier_failure_repeats_without_edits(self):
+        with patch.dict(os.environ, self.env | {'TABLET_AGENT_TEST_FAIL_RETRY': '1'}):
+            task = self.core.start_task('project', '/goal Fix dashboard', 'build')
+            self.assertEqual(self.until_terminal(task['id']), 'FAILED')
+        self.assertIn('same failure and no repository changes', self.core.task(task['id'])['error'])
+        self.assertEqual((self.root / 'npm_marker').read_text(), '2')
+
+    def test_goal_stops_after_two_repairs_even_when_the_agent_keeps_editing(self):
+        with patch.dict(os.environ, self.env | {'TABLET_AGENT_TEST_FAIL_RETRY': '1', 'TABLET_AGENT_TEST_REPAIR_EDITS': '1'}):
+            task = self.core.start_task('project', '/goal Fix dashboard', 'build')
+            self.assertEqual(self.until_terminal(task['id']), 'FAILED')
+        self.assertIn('after 2 repair attempts', self.core.task(task['id'])['error'])
+        self.assertEqual((self.root / 'npm_marker').read_text(), '3')
+
+    def test_goal_verifies_a_clean_checkout_even_when_the_agent_makes_no_edits(self):
+        project = self.core.workspaces / 'project'
+        subprocess.run(['git', 'add', '--', 'package.json'], cwd=project, check=True)
+        subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        'commit', '-qm', 'Fixture'], cwd=project, check=True)
+        with patch.dict(os.environ, self.env | {'TABLET_AGENT_TEST_FAIL_COUNT': '0'}):
+            task = self.core.start_task('project', '/goal Verify the existing build', 'build')
+            self.assertEqual(self.until_terminal(task['id']), 'COMPLETED')
+        self.assertEqual((self.root / 'npm_marker').read_text(), '1')
+        self.assertIn('Verified: npm run build', self.core.task(task['id'])['verification'])
     def test_followup_reuses_session_id(self):
         with patch.dict(os.environ,self.env):
             first=self.core.start_task('project','First plan','plan')

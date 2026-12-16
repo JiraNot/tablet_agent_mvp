@@ -25,6 +25,7 @@ from pairing import PAIR_TTL, PairingAuth, PairingConfig
 from github_app import GitHubInstallation
 
 WEBUI_DIR = Path(__file__).resolve().parent / 'webui'
+PREVIEW_CONTROLS = (WEBUI_DIR / 'preview-controls.js').read_text(encoding='utf-8')
 WEBUI_MIME = {
     '.html': 'text/html; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
@@ -230,6 +231,17 @@ class Handler(BaseHTTPRequestHandler):
             open_preview = build_opener(NoRedirect()).open if isolated else urlopen
             with open_preview(req, timeout=10) as resp:
                 data = resp.read()
+                if (self.headers.get('Sec-Fetch-Dest') == 'iframe'
+                        and resp.headers.get_content_type() == 'text/html'):
+                    parent_origin = escape(self.account_auth.config.origin, quote=True) if isolated else ''
+                    preview_prefix = '/preview/' + quote(project, safe='')
+                    script = (f'<script data-parent-origin="{parent_origin}" '
+                              f'data-preview-prefix="{escape(preview_prefix, quote=True)}">'
+                              f'{PREVIEW_CONTROLS}</script>').encode()
+                    body_end = data.lower().rfind(b'</body>')
+                    if body_end < 0:
+                        body_end = len(data)
+                    data = data[:body_end] + script + data[body_end:]
                 self.send_response(resp.status)
                 for k, v in resp.headers.items():
                     if k.lower() == 'content-type' or (not isolated and k.lower() == 'cache-control'):
@@ -596,6 +608,10 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError):
                     raise BridgeError('Invalid preview card sequence') from None
                 scope, destination = self.core.preview_link_target(tid, sequence)
+                if 'path' in q:
+                    destination = q['path'][0]
+                    if not valid_preview_path(destination) or any(part.startswith('.') for part in destination.split('/')):
+                        raise BridgeError('Expected a plain project path for Preview')
                 return self.reply(200, self._preview_access(scope, destination))
             if len(seg)==4 and seg[3]=='approvals' and method=='GET':
                 return self.reply(200,{'approvals':self.core.approvals(tid)})
@@ -609,16 +625,20 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(202,self.core.run_chat_queue(tid))
                 if method=='DELETE':
                     return self.reply(200,self.core.clear_chat_queue(tid))
-            if len(seg)==5 and seg[3]=='queue' and method in {'PUT','POST'}:
+            if len(seg)==5 and seg[3]=='queue' and method in {'PUT','POST','DELETE'}:
                 try:
                     item_id = int(seg[4])
                     if not 0 < item_id < 1 << 63:
                         raise ValueError
                 except ValueError:
                     raise BridgeError('Invalid queued message ID') from None
+                if method=='DELETE':
+                    return self.reply(200,self.core.delete_chat_queue_item(tid,item_id))
                 if method=='POST':
-                    self._body(max_bytes=2048)
-                    return self.reply(202,self.core.steer_chat_queue(tid,item_id))
+                    payload = self._body()
+                    if 'prompt' in payload and not isinstance(payload['prompt'], str):
+                        raise BridgeError('Expected a text prompt')
+                    return self.reply(202,self.core.steer_chat_queue(tid,item_id,payload.get('prompt')))
                 payload = self._body()
                 if not isinstance(payload, dict):
                     raise BridgeError('Expected a queued message object')

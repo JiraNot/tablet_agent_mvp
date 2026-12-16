@@ -2,6 +2,7 @@ import json, pathlib, sys, tempfile, threading, unittest
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request,urlopen
+from unittest.mock import patch
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
 from server import create_server
 
@@ -18,6 +19,39 @@ class ApiTests(unittest.TestCase):
         body=None if obj is None else json.dumps(obj).encode()
         r=Request(self.base+path,data=body,headers={'Authorization':'Bearer '+self.core.token,'Content-Type':'application/json'},method=method)
         with urlopen(r,timeout=4) as resp:return resp.status,json.loads(resp.read())
+
+    def test_delete_queued_message_is_authenticated_and_scoped_to_its_conversation(self):
+        self.core.create_project('demo')
+        self.core.create_project('other')
+        with patch.object(self.core, '_worker'), patch.object(self.core.adapters['codex'], 'is_available', return_value=True):
+            task = self.core.start_task('demo', 'Running', 'plan')['id']
+            other = self.core.start_task('other', 'Running', 'plan')['id']
+            for prompt in ('Keep first', 'Delete second', 'Keep third'):
+                self.core.start_task('demo', prompt, 'plan', task_id=task, queue_if_busy=True)
+        items = self.core.chat_queue(task)['items']
+        item = items[1]['id']
+        route = f'/v1/tasks/{task}/queue/{item}'
+        with self.assertRaises(HTTPError) as unauthorized:
+            urlopen(Request(self.base + route, method='DELETE'), timeout=4)
+        self.assertEqual(unauthorized.exception.code, 401)
+        unauthorized.exception.close()
+        with self.assertRaises(HTTPError) as wrong_task:
+            self.call('DELETE', f'/v1/tasks/{other}/queue/{item}')
+        self.assertEqual(wrong_task.exception.code, 404)
+        wrong_task.exception.close()
+        self.core.pending_steers[task] = ('fixture-rpc', item, 'Delete second')
+        with self.assertRaises(HTTPError) as pending:
+            self.call('DELETE', route)
+        self.assertEqual(pending.exception.code, 409)
+        pending.exception.close()
+        self.core.pending_steers.pop(task)
+
+        status, body = self.call('DELETE', route)
+        self.assertEqual(status, 200)
+        self.assertTrue(body['supports_delete_item'])
+        self.assertTrue(body['supports_edit_and_steer'])
+        self.assertEqual([row['id'] for row in body['items']], [items[0]['id'], items[2]['id']])
+        self.assertEqual(self.core.task(task)['queued_count'], 2)
     def test_device_diagnostics_accepts_only_fixed_fields_and_saves_latest(self):
         route = '/v1/diagnostics/device'
         self.assertEqual(self.call('GET', route), (200, {'report': None}))

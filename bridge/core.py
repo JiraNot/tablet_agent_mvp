@@ -2088,6 +2088,8 @@ class LocalCore:
             ]
             return {
                 'items': items,
+                'supports_edit_and_steer': True,
+                'supports_delete_item': True,
                 'can_run': bool(items and task['archived_at'] is None and task['status'] in TERMINAL
                                 and task_id not in self.chat_workers and not paused),
                 'can_enable_app_server': task['agent'] == 'codex' and not app_server_enabled,
@@ -2108,19 +2110,41 @@ class LocalCore:
                 raise BridgeError('Queued message not found', 404)
             return self.chat_queue(task_id)
 
-    def steer_chat_queue(self, task_id: str, item_id: int) -> dict[str, Any]:
+    def delete_chat_queue_item(self, task_id: str, item_id: int) -> dict[str, Any]:
+        with self.lock:
+            self.task(task_id)
+            pending = self.pending_steers.get(task_id)
+            if pending and pending[1] == item_id:
+                raise BridgeError('Wait for Codex to acknowledge the steering message', 409)
+            with self._db() as db:
+                removed = db.execute('DELETE FROM chat_queue WHERE task_id=? AND id=?',
+                                     (task_id, item_id)).rowcount
+            if not removed:
+                raise BridgeError('Queued message not found', 404)
+            queue = self.chat_queue(task_id)
+            if not queue['items']:
+                self.chat_queue_ready.discard(task_id)
+            return queue
+
+    def steer_chat_queue(self, task_id: str, item_id: int, edited_prompt: str | None = None) -> dict[str, Any]:
         with self.lock:
             item = next((row for row in self.chat_queue(task_id)['items'] if row['id'] == item_id), None)
             if item is None:
                 raise BridgeError('Queued message not found', 404)
             if not item['can_steer']:
                 raise BridgeError('Steer requires an active Codex app-server turn and a text message in the same mode', 409)
+            prompt = item['prompt']
+            if edited_prompt is not None:
+                if not isinstance(edited_prompt, str) or re.search(r'\[(?:Attached|Attachment (?:Image|Video|File)):', edited_prompt):
+                    raise BridgeError('Steer accepts text-only messages')
+                self.edit_chat_queue(task_id, item_id, edited_prompt)
+                prompt = edited_prompt
             proc, thread_id, turn_id = self.app_server_turns[task_id]
             rpc_id = 'steer-' + uuid.uuid4().hex
-            self.pending_steers[task_id] = (rpc_id, item_id, item['prompt'])
+            self.pending_steers[task_id] = (rpc_id, item_id, prompt)
             payload = {'jsonrpc': '2.0', 'id': rpc_id, 'method': 'turn/steer', 'params': {
                 'threadId': thread_id, 'expectedTurnId': turn_id,
-                'input': [{'type': 'text', 'text': item['prompt'], 'text_elements': []}],
+                'input': [{'type': 'text', 'text': prompt, 'text_elements': []}],
             }}
         if not self._send_app_rpc(proc, payload):
             with self.lock:
@@ -3916,6 +3940,7 @@ class LocalCore:
             else:
                 thread = self._thread_for_project(project_name, agent_name)
             skills_ctx = self._build_skills_context(project_name, effective_prompt)
+            goal_mode = mode == 'build' and self._skill_requested(effective_prompt, 'goal')
             browser_policy = (
                 '\nIf the user must personally sign in or approve a step on a website, explain why, then end your reply '
                 'with one separate line: BROWSER_REQUEST: https://example.com/login using the actual public HTTPS login page. '
@@ -3927,12 +3952,13 @@ class LocalCore:
                 'For in-app Preview use Bridge access through the workspace HTTPS connection. '
                 'Do not search for host/LAN IPs, change bindings or configure port forwarding for this workflow. '
                 f'For a Build turn run python3 {str(browser_tool)!r} start REPO if needed. '
-                'Then end with PREVIEW_LINK: REPO /path using the repository folder or root for a standalone project. '
+                'For a regular preview, end with PREVIEW_LINK: REPO /path to open the live website inside the app. '
+                'Use the repository folder or root for a standalone project. '
                 'Never present localhost or loopback URLs as user-openable links. '
                 f'Only for explicit shared-tab control use python3 {str(browser_tool)!r} open REPO /path or frame. '
                 'The tool can save a frame with --out .agents/preview.jpg and accepts tap, text, scroll, and key input. '
                 'Use the actual repository folder or root for a standalone project. '
-                'To hand the current tab to the user, end with PREVIEW_HANDOFF: REPO /path using the same opening path. '
+                'Use PREVIEW_HANDOFF: REPO /path only when the user explicitly requests control of the same shared tab. '
                 'Use a plain local path. Wait for the user to return control. '
                 'After return use frame to inspect the retained tab. Use Preview only when requested.\n'
             )
@@ -4037,7 +4063,7 @@ class LocalCore:
                 self.set_status(task_id, 'NEEDS_VERIFICATION', verification=VERIFICATION_SETUP_MESSAGE)
                 return
             post_git_fp = self._git_fingerprint(project_path)
-            if pre_git_fp is not None and post_git_fp == pre_git_fp:
+            if not goal_mode and pre_git_fp is not None and post_git_fp == pre_git_fp:
                 self.append(task_id, 'verification', 'Skipped build verification (read-only turn: no workspace files modified)')
                 self.set_status(task_id, 'COMPLETED', verification='Read-only turn: no workspace files modified; build verification skipped.')
                 return
@@ -4051,7 +4077,9 @@ class LocalCore:
                         self.set_status(task_id,'FAILED',error=f'{pkg_mgr} install failed (exit {rc_inst})',verification=inst_out); return
             verifier_command = ' '.join(command)
             repair_failure = ''
-            for attempt in range(2):
+            repair_limit = 2 if goal_mode else 1
+            previous_failure = None
+            for attempt in range(repair_limit + 1):
                 rc, verify_output=self._run(task_id, command, project_path, timeout=300, phase='verify')
                 if self.task(task_id)['status']=='CANCELLED':return
                 if rc==0:
@@ -4062,27 +4090,44 @@ class LocalCore:
                     except (OSError, UnicodeError):
                         self.append(task_id, 'log', 'Verification passed. Hermes could not save the result.')
                     self.set_status(task_id,'COMPLETED',verification='Verified: '+ ' '.join(command)+'\n'+verify_output[-2000:]);return
-                if attempt==1:
+                stalled = False
+                if goal_mode:
+                    fingerprint = self._repository_fingerprint(project_path)
+                    failure = (rc, verify_output.strip(), fingerprint)
+                    stalled = fingerprint is not None and failure == previous_failure
+                    previous_failure = failure
+                if attempt == repair_limit or stalled:
+                    failure_reason = 'after repair'
+                    if goal_mode:
+                        failure_reason = (f'after {attempt} repair attempts' if not stalled
+                                          else f'with the same failure and no repository changes after repair {attempt}')
                     try:
-                        HermesMemoryLedger.record_pitfall(project_path, f'{verifier_command} failed after repair (exit {rc})')
+                        HermesMemoryLedger.record_pitfall(project_path, f'{verifier_command} failed {failure_reason} (exit {rc})')
                     except (OSError, UnicodeError):
                         self.append(task_id, 'log', 'Hermes could not save the verification result.')
-                    self.append(task_id, 'verification', f'VERIFICATION_FAILED: {" ".join(command)} exited with code {rc} after repair attempt.')
-                    self.set_status(task_id,'FAILED',error=f'VERIFICATION_FAILED: Build verification failed after repair (exit {rc})',verification=verify_output);return
+                    self.append(task_id, 'verification', f'VERIFICATION_FAILED: {verifier_command} exited with code {rc} {failure_reason}.')
+                    self.set_status(task_id,'FAILED',error=f'VERIFICATION_FAILED: Build verification failed {failure_reason} (exit {rc})',verification=verify_output);return
                 repair_failure = f'{verifier_command} failed (exit {rc})'
                 self.set_status(task_id,'REPAIRING',verification=verify_output)
                 fix_prompt=(f'Your previous task for project {project_name} was not verified.\n'
                             f'Command: {" ".join(command)}\nExit code: {rc}\nError log:\n{REDACTION.sub("[REDACTED]",verify_output)[-2400:]}\n'
                             'Fix these errors within the workspace, rerun your own checks, and report changes. '
-                            'Do not access credentials or deploy.')
+                            'Do not access credentials, push, or deploy.')
+                if goal_mode:
+                    goal = REDACTION.sub('[REDACTED]', effective_prompt)[:4000]
+                    fix_prompt += (f'\n\nGoal and acceptance criteria:\n{goal}\n'
+                                   f'Repair attempt {attempt + 1} of {repair_limit}. '
+                                   'Keep the failing checks intact. If the failure persists, use a different diagnosis '
+                                   'and report any remaining blocker.')
                 fix_thread = self._thread_for_project(project_name, agent_name)
+                repair_timeout = 600 if goal_mode else 1200
                 if use_app_server and isinstance(adapter, CodexAdapter):
                     rc, repair_output = self._run_codex_app_server(
-                        task_id, adapter, project_path, fix_prompt, 'build', fix_thread, model, sandbox_override=sandbox_override, timeout=1200
+                        task_id, adapter, project_path, fix_prompt, 'build', fix_thread, model, sandbox_override=sandbox_override, timeout=repair_timeout
                     )
                 else:
                     fix_cmd = adapter.build_cmd(project_path, fix_prompt, 'build', fix_thread, model, sandbox_override=sandbox_override) if sandbox_override else adapter.build_cmd(project_path, fix_prompt, 'build', fix_thread, model)
-                    rc,repair_output=self._run(task_id,fix_cmd,project_path,timeout=1200,phase='agent')
+                    rc,repair_output=self._run(task_id,fix_cmd,project_path,timeout=repair_timeout,phase='agent')
                 if self.task(task_id)['status']=='CANCELLED':return
                 if rc:
                     try:
@@ -6418,7 +6463,8 @@ if __name__ == '__main__':
         if explicit:
             return explicit[1] or '', explicit[2] or '/'
         natural = re.fullmatch(
-            r'(?:ช่วย|ขอ)?\s*เปิด\s*(?:(?:หน้า)?เว็?บ(?:ไซต์)?\s*)?(?:พรีวิว|preview)'
+            r'(?:ช่วย|ขอ)?\s*(?:เปิด\s*(?:(?:หน้า)?เว็?บ(?:ไซต์)?\s*)?(?:พรีวิว|preview)'
+            r'|(?:พรีวิว|preview)\s*(?:หน้า)?เว็?บ(?:ไซต์)?(?:\s*ที่ทำ(?:ไว้)?)?)'
             r'(?:\s+(?:ของ\s*|repo\s+)?([a-z0-9][a-z0-9._-]{0,69}))?'
             r'(?:\s+(/[^ ]{0,180}))?\s*(?:ให้ดู|ให้หน่อย|ให้ฉันดู|หน่อย|ครับ|ค่ะ)*[.!?]?',
             command, re.IGNORECASE,
@@ -6832,6 +6878,7 @@ if __name__ == '__main__':
         },
     ]
     MANUAL_DESIGN_SKILL_IDS = frozenset(skill['id'] for skill in DESIGN_SKILLS)
+    MANUAL_SKILL_IDS = MANUAL_DESIGN_SKILL_IDS | {'goal'}
 
     BUILTIN_SKILLS: list[dict[str, str]] = [
         {
@@ -6859,6 +6906,12 @@ if __name__ == '__main__':
             ),
         },
         *DESIGN_SKILLS,
+        {
+            'id': 'goal',
+            'name': 'Goal',
+            'category': 'Workflow',
+            'description': 'Implement, test, and fix until the goal is verified or a blocker remains.',
+        },
         {
             'id': 'tdd-verify',
             'name': 'TDD & Verify',
@@ -6964,7 +7017,7 @@ if __name__ == '__main__':
         builtin_ids: set[str] = set()
         for s in self.BUILTIN_SKILLS:
             builtin_ids.add(s['id'])
-            manual_only = s['id'] in self.MANUAL_DESIGN_SKILL_IDS
+            manual_only = s['id'] in self.MANUAL_SKILL_IDS
             items.append({
                 'id': s['id'],
                 'name': s['name'],
@@ -6994,7 +7047,7 @@ if __name__ == '__main__':
         sid = re.sub(r'[^a-zA-Z0-9_-]', '', (skill_id or '').strip().lower())
         if not sid:
             raise BridgeError('Skill ID is required', 400)
-        if enabled and sid in self.MANUAL_DESIGN_SKILL_IDS:
+        if enabled and sid in self.MANUAL_SKILL_IDS:
             raise BridgeError(f'/{sid} is invoked from chat', 400)
         now = time.time()
         with self._db() as db:
@@ -7012,8 +7065,8 @@ if __name__ == '__main__':
         if not clean_name or not clean_instr:
             raise BridgeError('Skill name and instruction are required', 400)
         sid = re.sub(r'[^a-z0-9_-]+', '-', clean_name.lower()).strip('-') or 'custom-skill'
-        if sid in self.MANUAL_DESIGN_SKILL_IDS:
-            raise BridgeError(f'/{sid} is a built-in design skill', 400)
+        if sid in self.MANUAL_SKILL_IDS:
+            raise BridgeError(f'/{sid} is a built-in skill', 400)
         skill_dir = p_dir / '.agents' / 'skills' / sid
         skill_dir.mkdir(parents=True, exist_ok=True)
         clean_desc = (description or clean_name).strip().replace('\n', ' ')[:160]
@@ -7030,6 +7083,10 @@ if __name__ == '__main__':
             'enabled': True,
         }
 
+    @staticmethod
+    def _skill_requested(prompt: str, skill_id: str) -> bool:
+        return bool(re.search(rf'(?:^|\s)/{re.escape(skill_id)}(?:\s|$|[,.!?])', prompt, re.IGNORECASE))
+
     def _build_skills_context(self, project: str, prompt_text: str) -> str:
         catalog: dict[str, dict[str, str]] = {s['id']: s for s in self.BUILTIN_SKILLS}
         for ws in self._scan_workspace_skills(project):
@@ -7044,11 +7101,10 @@ if __name__ == '__main__':
                 ).fetchall()
                 enabled_ids = {str(r['skill_id']) for r in rows}
 
-        enabled_ids.difference_update(self.MANUAL_DESIGN_SKILL_IDS)
+        enabled_ids.difference_update(self.MANUAL_SKILL_IDS)
         # Also activate any skill referenced inline via `/skill-id` in the prompt
-        lower_prompt = (prompt_text or '').lower()
         for sid in catalog:
-            if re.search(rf'(?:^|\s)/{re.escape(sid)}(?:\s|$|[,.!?])', lower_prompt):
+            if self._skill_requested(prompt_text or '', sid):
                 enabled_ids.add(sid)
 
         if 'design-workflow' in enabled_ids:
@@ -7060,7 +7116,11 @@ if __name__ == '__main__':
         for sid in sorted(enabled_ids):
             sk = catalog.get(sid)
             if sk:
-                lines.append(f"- [{sk['name']} (/{sid})]: {sk['instruction']}")
+                instruction = sk.get('instruction', '')
+                if sid == 'goal':
+                    path = Path(__file__).resolve().parents[1] / '.agents' / 'skills' / 'goal' / 'SKILL.md'
+                    instruction = path.read_text(encoding='utf-8').split('\n---\n', 1)[1].strip()
+                lines.append(f"- [{sk['name']} (/{sid})]: {instruction}")
         return '\n'.join(lines) if len(lines) > 1 else ''
 
     # ---- MCP (Model Context Protocol) Manager ----

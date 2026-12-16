@@ -9,6 +9,7 @@ const source = readFileSync(__dirname + '/../webui/app.js', 'utf8');
 function createClient(request) {
   const elements = new Map();
   const downloads = [];
+  const windowHandlers = {};
   function createElement() {
     return {
       children: [],
@@ -20,10 +21,13 @@ function createClient(request) {
       get textContent() { return this.text; },
       addEventListener(name, handler) { this.handlers[name] = handler; },
       setAttribute(name, value) { this[name] = value; },
+      removeAttribute(name) { delete this[name]; },
       appendChild(child) { this.children.push(child); },
       append(...children) { this.children.push(...children); },
       showModal() { this.open = true; },
       click() { downloads.push({ href: this.href, name: this.download }); },
+      replaceWith(element) { this.replacement = element; },
+      focus() {},
       remove() {},
     };
   }
@@ -33,9 +37,9 @@ function createClient(request) {
   }
   const context = vm.createContext({
     document: { getElementById: element, createElement, createTextNode: (text) => ({ text }), querySelectorAll: () => [], documentElement: { dataset: {} }, body: createElement() },
-    window: { addEventListener() {} },
+    window: { location: { href: 'https://workspace.example/' }, addEventListener(name, handler) { windowHandlers[name] = handler; } },
     localStorage: { getItem: () => '', setItem() {} },
-    setTimeout() {}, clearTimeout() {}, setInterval() {},
+    setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
     fetch: () => new Promise(() => {}),
     crypto: webcrypto,
     URL,
@@ -54,8 +58,68 @@ function createClient(request) {
     loadProjectData = async () => {};
     updateEditorGutter = () => {};
   `, context);
-  return { element, downloads, run: (code) => vm.runInContext(code, context) };
+  return { element, downloads, windowHandlers, run: (code) => vm.runInContext(code, context) };
 }
+
+test('queue deletes one message and sends edited text to the Steer endpoint', async () => {
+  const queue = '/v1/tasks/task-1/queue';
+  const items = [{ id: 8, prompt: 'Remove this' }, { id: 9, prompt: 'Original', can_steer: true }];
+  const mutations = [];
+  const { element, run } = createClient(async (method, path, body) => {
+    if (method === 'GET') {
+      assert.equal(path, queue);
+      return { items, supports_edit_and_steer: true, supports_delete_item: true };
+    }
+    mutations.push([method, path, body?.prompt]);
+    if (method === 'DELETE') items.shift();
+    return {};
+  });
+  run("state.selectedTask = 'task-1'");
+  await element('btnChatQueue').handlers.click();
+  const list = element('chatQueueList');
+  const action = (row, name) => row.children[1].children.find(button => button.textContent === name);
+  await action(list.children[0], 'Delete').handlers.click();
+  assert.equal(list.children.length, 1);
+  await action(list.children[0], 'Edit').handlers.click();
+  list.children[0].children[0].replacement.value = 'Edited message';
+  await action(list.children[0], 'Save & Steer').handlers.click();
+  assert.deepEqual(mutations, [['DELETE', `${queue}/8`, undefined], ['POST', `${queue}/9`, 'Edited message']]);
+});
+
+test('live Preview controls accept messages only from the resolved frame and origin', async () => {
+  const { element, run, windowHandlers } = createClient(async (method, path) => {
+    assert.equal(method, 'GET');
+    assert.equal(path, '/v1/tasks/task-1/preview-link?seq=4');
+    return { url: 'https://preview.example/_omnidev/open/demo' };
+  });
+  const commands = [];
+  const frame = element('previewLinkFrame');
+  frame.contentWindow = { postMessage: (...args) => commands.push(args) };
+  const card = run(`state.selectedTask = 'task-1'; state.view = 'chat';
+    previewLinkCard({seq: 4, message: '{"path":"/"}'}, 'task-1')`);
+  await card.children[1].handlers.click();
+  assert.equal(frame.src, 'https://preview.example/_omnidev/open/demo');
+  const message = {
+    data: { type: 'omnidev-preview-state', canGoBack: true },
+    source: frame.contentWindow,
+    origin: 'https://preview.example',
+  };
+  windowHandlers.message({ ...message, origin: 'https://other.example' });
+  windowHandlers.message({ ...message, source: {} });
+  assert.equal(element('btnPreviewLinkReload').disabled, true);
+  windowHandlers.message(message);
+  assert.equal(element('btnPreviewLinkBack').disabled, false);
+  element('btnPreviewLinkBack').handlers.click();
+  element('btnPreviewLinkReload').handlers.click();
+  assert.deepEqual(commands, [
+    ['omnidev-preview-back', 'https://preview.example'],
+    ['omnidev-preview-reload', 'https://preview.example'],
+  ]);
+  element('dlgProjectPreviewLink').handlers.close();
+  windowHandlers.message(message);
+  assert.equal(element('btnPreviewLinkReload').disabled, true);
+  assert.equal(frame.src, undefined);
+});
 
 test('slash suggestions include explicit-only skills without enabling them', () => {
   const { element, run } = createClient(async () => ({}));

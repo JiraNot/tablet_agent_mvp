@@ -25,6 +25,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -44,6 +46,15 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -66,6 +77,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -1544,6 +1556,11 @@ fun AionClaudeAgentPane(
     val readyPrompt = remember(prompt, attachments) {
         attachmentPrompt(prompt, attachments.map { it.type to it.upload })
     }
+    val sendEnabled = canRun && !sendingPrompt && !readyPrompt.isNullOrBlank() && isSelectedVisible
+    val updatePromptEditor: (TextFieldValue) -> Unit = { value ->
+        editorValue = value
+        if (value.text != prompt) onPrompt(value.text)
+    }
     var showQuickAttachDialog by remember { mutableStateOf(false) }
     var showWorkspaceFileDialog by remember { mutableStateOf(false) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
@@ -1651,7 +1668,7 @@ fun AionClaudeAgentPane(
 
     val doSendWithAttachments = {
         val finalPrompt = readyPrompt
-        if (!sendingPrompt && !finalPrompt.isNullOrBlank()) {
+        if (sendEnabled && !sendingPrompt && !finalPrompt.isNullOrBlank()) {
             val submitted = attachments
             sendingPrompt = true
             scope.launch {
@@ -1666,6 +1683,25 @@ fun AionClaudeAgentPane(
             }
         }
     }
+    val composerKeys = Modifier.onPreviewKeyEvent { event ->
+        if ((event.key != Key.Enter && event.key != Key.NumPadEnter) ||
+            event.isCtrlPressed || event.isAltPressed || event.isMetaPressed || promptValue.composition != null
+        ) {
+            return@onPreviewKeyEvent false
+        }
+        if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) {
+            if (event.isShiftPressed) {
+                val selection = promptValue.selection
+                val multiline = promptValue.text.replaceRange(selection.min, selection.max, "\n")
+                updatePromptEditor(TextFieldValue(multiline, TextRange(selection.min + 1)))
+            } else {
+                doSendWithAttachments()
+            }
+        }
+        true
+    }
+    val composerKeyboard = KeyboardOptions(imeAction = ImeAction.Send)
+    val composerActions = KeyboardActions(onSend = { doSendWithAttachments() })
 
     if (showQuickAttachDialog) {
         QuickAttachmentDialog(
@@ -2353,10 +2389,7 @@ fun AionClaudeAgentPane(
                     Column(Modifier.padding(14.dp)) {
                         OutlinedTextField(
                             value = promptValue,
-                            onValueChange = {
-                                editorValue = it
-                                if (it.text != prompt) onPrompt(it.text)
-                            },
+                            onValueChange = updatePromptEditor,
                             placeholder = {
                                 Text(
                                     "$selectedAgentDisplay — Send a message, attach files, or build in ${selectedProject.ifEmpty { "project" }}...",
@@ -2370,7 +2403,9 @@ fun AionClaudeAgentPane(
                                 focusedContainerColor = Color.Transparent,
                                 unfocusedContainerColor = Color.Transparent
                             ),
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp).focusRequester(composerFocus),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp).focusRequester(composerFocus).then(composerKeys),
+                            keyboardOptions = composerKeyboard,
+                            keyboardActions = composerActions,
                             maxLines = 6
                         )
 
@@ -2619,7 +2654,6 @@ fun AionClaudeAgentPane(
                             Spacer(Modifier.width(6.dp))
 
                             // Circular Send Button
-                            val sendEnabled = canRun && !sendingPrompt && !readyPrompt.isNullOrBlank() && isSelectedVisible
                             IconButton(
                                 onClick = { doSendWithAttachments() },
                                 enabled = sendEnabled,
@@ -3233,14 +3267,13 @@ fun AionClaudeAgentPane(
                         Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
                             BasicTextField(
                                 value = promptValue,
-                                onValueChange = { value ->
-                                    editorValue = value
-                                    if (value.text != prompt) onPrompt(value.text)
-                                },
+                                onValueChange = updatePromptEditor,
+                                keyboardOptions = composerKeyboard,
+                                keyboardActions = composerActions,
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
                                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                 maxLines = 5,
-                                modifier = Modifier.fillMaxWidth().focusRequester(composerFocus),
+                                modifier = Modifier.fillMaxWidth().focusRequester(composerFocus).then(composerKeys),
                                 decorationBox = { innerTextField ->
                                     Box(
                                         modifier = Modifier.fillMaxWidth().heightIn(min = if (shortChat) 32.dp else 44.dp).padding(horizontal = 4.dp, vertical = 6.dp),
@@ -3457,7 +3490,6 @@ fun AionClaudeAgentPane(
                                 }
                                 Spacer(Modifier.width(4.dp))
 
-                                val sendEnabled = canRun && !sendingPrompt && !readyPrompt.isNullOrBlank() && isSelectedVisible
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier

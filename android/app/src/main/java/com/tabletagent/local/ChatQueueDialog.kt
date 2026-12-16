@@ -2,6 +2,8 @@ package com.tabletagent.local
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -29,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatQueueDialog(
     api: LocalApi,
@@ -61,6 +64,7 @@ internal fun ChatQueueDialog(
     }
 
     fun mutate(action: suspend () -> Unit) {
+        if (busy) return
         busy = true
         scope.launch {
             try {
@@ -71,6 +75,12 @@ internal fun ChatQueueDialog(
         }
     }
 
+    suspend fun saveEdit(id: Long, steer: Boolean) {
+        queue = if (steer) api.steerChatQueue(taskId, id, draft) else api.editChatQueue(taskId, id, draft)
+        editingId = null
+        onChanged()
+    }
+
     LaunchedEffect(api, taskId) { perform { queue = api.chatQueue(taskId) } }
     LaunchedEffect(api, taskId, steering) {
         if (steering) perform {
@@ -78,7 +88,11 @@ internal fun ChatQueueDialog(
                     (0 until array.length()).any { array.getJSONObject(it).optBoolean("steering") }
                 } == true) {
                 delay(500)
-                queue = api.chatQueue(taskId)
+                if (!busy) {
+                    val before = queue
+                    val refreshed = api.chatQueue(taskId)
+                    if (!busy && queue === before) queue = refreshed
+                }
             }
             onChanged()
         }
@@ -115,26 +129,39 @@ internal fun ChatQueueDialog(
                                 modifier = Modifier.fillMaxWidth(),
                                 maxLines = 5,
                             )
-                            Row {
+                            FlowRow {
                                 TextButton(enabled = !busy && draft.isNotBlank(), onClick = {
-                                    mutate {
-                                        queue = api.editChatQueue(taskId, id, draft)
-                                        editingId = null
-                                    }
+                                    mutate { saveEdit(id, steer = false) }
                                 }) { Text("Save") }
+                                if (item.optBoolean("can_steer") && queue?.optBoolean("supports_edit_and_steer") == true) {
+                                    TextButton(enabled = !busy && draft.isNotBlank(), onClick = {
+                                        mutate { saveEdit(id, steer = true) }
+                                    }) { Text("Save & Steer") }
+                                }
                                 TextButton(enabled = !busy, onClick = { editingId = null }) { Text("Cancel") }
                             }
                         } else {
                             Text(item.getString("prompt"), maxLines = 4, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(top = 4.dp))
-                            Row {
+                            FlowRow {
                                 TextButton(enabled = !busy && !sending, onClick = {
                                     draft = item.getString("prompt")
                                     editingId = id
                                 }) { Text("Edit") }
                                 TextButton(enabled = !busy && item.optBoolean("can_steer"), onClick = {
-                                    mutate { queue = api.steerChatQueue(taskId, id) }
+                                    mutate {
+                                        queue = api.steerChatQueue(taskId, id)
+                                        onChanged()
+                                    }
                                 }) { Text(if (sending) "Sending…" else "Steer") }
+                                if (queue?.optBoolean("supports_delete_item") == true) {
+                                    TextButton(enabled = !busy && !sending, onClick = {
+                                        mutate {
+                                            queue = api.deleteChatQueueItem(taskId, id)
+                                            onChanged()
+                                        }
+                                    }) { Text("Delete") }
+                                }
                             }
                         }
                     }

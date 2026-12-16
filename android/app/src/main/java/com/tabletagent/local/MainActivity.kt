@@ -1,20 +1,12 @@
 package com.tabletagent.local
 
-import android.annotation.SuppressLint
-import android.app.Activity
-import android.content.ActivityNotFoundException
-import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.provider.Settings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,7 +41,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.tabletagent.local.runtime.AllCliAuthStatus
 import com.tabletagent.local.runtime.CliAuthState
 import com.tabletagent.local.runtime.CliVersions
@@ -127,7 +118,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
+internal fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -295,10 +286,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     var keySummary by remember { mutableStateOf(SecureSecrets.getSummary(context)) }
     var authBusy by remember { mutableStateOf(false) }
     var detectedApks by remember(selectedProject, api) { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var downloadingApk by remember { mutableStateOf(false) }
-    var apkInstallError by remember { mutableStateOf("") }
-    var pendingApkPath by rememberSaveable { mutableStateOf("") }
-    var pendingApkProject by rememberSaveable { mutableStateOf("") }
     var hermesMemoryData by remember { mutableStateOf<JSONObject?>(null) }
     var showHermesMemoryDialog by remember { mutableStateOf(false) }
     var showGitHubSignInDialog by remember { mutableStateOf(false) }
@@ -379,109 +366,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         }
     }
 
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { cleanExpiredApkDownloads(context.cacheDir) }
-    }
-
-    fun downloadAndInstallApk(project: String, apkPath: String) {
-        if (downloadingApk) return
-        val advertisedApk = detectedApks.firstOrNull { it.optString("path") == apkPath }
-        downloadingApk = true
-        scope.launch {
-            try {
-                val currentApks = api.listApks(project).objects().sortedByDescending { it.optDouble("updated_at", 0.0) }
-                if (project == selectedProject) detectedApks = currentApks
-                val latestApk = currentApks.firstOrNull()
-                val versionChanged = advertisedApk != null && listOf("version_name", "version_code").any { field ->
-                    !advertisedApk.isNull(field) && advertisedApk.optString(field) != latestApk?.optString(field)
-                }
-                if (latestApk == null || latestApk.optString("path") != apkPath || versionChanged) {
-                    throw java.io.IOException("The available APK changed. Select Install APK again after the list refreshes.")
-                }
-                val expectedSize = latestApk.optLong("size_bytes").takeIf { it > 0 }
-                    ?: throw java.io.IOException("The APK is empty. Rebuild it, then try again.")
-                val targetFile = withContext(Dispatchers.IO) {
-                    val pending = java.io.File.createTempFile("install_", ".apk", context.cacheDir)
-                    val latest = java.io.File(context.cacheDir, "install_latest.apk")
-                    try {
-                        api.downloadFile(project, apkPath, expectedSize) { pending.outputStream() }
-                        val packageInfo = context.packageManager.getPackageArchiveInfo(pending.path, 0)
-                            ?: throw java.io.IOException("Android could not read this APK. Rebuild the app and try again.")
-                        val expectedCode = latestApk.optLong("version_code", -1)
-                        val expectedName = latestApk.optString("version_name", "")
-                        if ((expectedCode >= 0 && androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(packageInfo) != expectedCode)
-                            || (expectedName.isNotBlank() && !latestApk.isNull("version_name") && packageInfo.versionName != expectedName)
-                        ) {
-                            throw java.io.IOException("The APK version changed during download. Refresh and try again.")
-                        }
-                        if (packageInfo.packageName == context.packageName) {
-                            val installed = context.packageManager.getPackageInfo(context.packageName, 0)
-                            val archiveCode = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(packageInfo)
-                            val installedCode = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(installed)
-                            if (archiveCode < installedCode) {
-                                throw java.io.IOException("This APK is Build $archiveCode. Build $installedCode is already installed.")
-                            }
-                        }
-                        if (!pending.renameTo(latest)) throw java.io.IOException("Could not save the downloaded APK")
-                        latest
-                    } finally {
-                        pending.delete()
-                    }
-                }
-                val uri = androidx.core.content.FileProvider.getUriForFile(
-                    context, "${context.packageName}.fileprovider", targetFile
-                )
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "application/vnd.android.package-archive")
-                    clipData = ClipData.newRawUri("APK", uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                if (project == selectedProject) context.startActivity(intent)
-            } catch (e: ActivityNotFoundException) {
-                apkInstallError = "Android's package installer is unavailable. Save the APK from Files and open it in your file manager."
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                apkInstallError = e.message ?: "The APK could not be downloaded or opened."
-            } finally {
-                downloadingApk = false
-            }
-        }
-    }
-    val apkInstallSettings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        val project = pendingApkProject
-        val path = pendingApkPath
-        pendingApkProject = ""
-        pendingApkPath = ""
-        if (path.isNotBlank() && project == selectedProject) {
-            if (context.packageManager.canRequestPackageInstalls()) downloadAndInstallApk(project, path)
-            else apkInstallError = "Allow OmniDev Tablet to install apps in Android's Install unknown apps settings, then try again."
-        }
-    }
-    val launchInstallApk: (String) -> Unit = install@{ apkPath ->
-        if (downloadingApk || pendingApkPath.isNotEmpty() || selectedProject.isBlank() || apkPath.isBlank()) return@install
-        if (context.packageManager.canRequestPackageInstalls()) {
-            downloadAndInstallApk(selectedProject, apkPath)
-        } else {
-            pendingApkProject = selectedProject
-            pendingApkPath = apkPath
-            try {
-                apkInstallSettings.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", context.packageName, null)))
-            } catch (e: ActivityNotFoundException) {
-                pendingApkProject = ""
-                pendingApkPath = ""
-                apkInstallError = "Android could not open install permissions. Look for Install unknown apps in device settings."
-            }
-        }
-    }
-    if (apkInstallError.isNotEmpty()) {
-        AlertDialog(
-            onDismissRequest = { apkInstallError = "" },
-            title = { Text("Can't install APK") },
-            text = { Text(apkInstallError) },
-            confirmButton = { TextButton(onClick = { apkInstallError = "" }) { Text("OK") } }
-        )
-    }
+    val apkInstaller = rememberWorkspaceApkInstaller(api, selectedProject, detectedApks) { detectedApks = it }
 
     val doExportProject: () -> Unit = {
         scope.launch {
@@ -640,16 +525,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     var showRunProfiles by rememberSaveable { mutableStateOf(false) }
     var sharedPreviewSequence by rememberSaveable { mutableLongStateOf(0) }
     var sharedPreviewTask by rememberSaveable { mutableStateOf("") }
-    val previewLinkTask by rememberUpdatedState(selectedTask)
-    var previewLinkUrl by remember(selectedTask) { mutableStateOf("") }
-    val openPreviewLink: (Long) -> Unit = { sequence ->
-        val task = selectedTask
-        scope.launch {
-            runCatching { api.openPreviewLink(task, sequence) }
-                .onSuccess { if (previewLinkTask == task) previewLinkUrl = it }
-                .onFailure { if (previewLinkTask == task) notify(it) }
-        }
-    }
+    val projectPreview = remember(selectedTask) { ProjectPreviewSession() }
+    val openPreviewLink: (Long) -> Unit = { projectPreview.sequence = it }
     val onSharedPreview: (Long) -> Unit = { seq ->
         sharedPreviewTask = selectedTask
         sharedPreviewSequence = seq
@@ -1099,51 +976,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         }
     }
 
-    var downloadProject by rememberSaveable { mutableStateOf("") }
-    var downloadPath by rememberSaveable { mutableStateOf("") }
-    val saveFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val destination = result.data?.data
-        val project = downloadProject
-        val path = downloadPath
-        downloadProject = ""
-        downloadPath = ""
-        if (result.resultCode == Activity.RESULT_OK && destination != null && project.isNotEmpty() && path.isNotEmpty()) {
-            scope.launch {
-                val resolver = context.contentResolver
-                try {
-                    api.downloadFile(project, path) {
-                        resolver.openOutputStream(destination) ?: throw java.io.IOException("Cannot save to this location")
-                    }
-                    error = "Downloaded ${path.substringAfterLast('/')}"
-                } catch (failure: Exception) {
-                    withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
-                        runCatching { android.provider.DocumentsContract.deleteDocument(resolver, destination) }
-                    }
-                    if (failure is kotlin.coroutines.cancellation.CancellationException) throw failure
-                    notify(failure)
-                }
-            }
-        }
-    }
-
-    fun downloadWorkspaceFile(path: String) {
-        val name = path.substringAfterLast('/')
-        val extension = name.substringAfterLast('.', "").lowercase()
-        val type = if (extension == "apk") "application/vnd.android.package-archive"
-        else android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
-        downloadProject = selectedProject
-        downloadPath = path
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            this.type = type
-            putExtra(Intent.EXTRA_TITLE, name)
-        }
-        runCatching { saveFilePicker.launch(intent) }.onFailure {
-            downloadProject = ""
-            downloadPath = ""
-            notify(it)
-        }
-    }
+    val downloadWorkspaceFile = rememberWorkspaceFileDownload(api, selectedProject, notify) { error = it }
     LaunchedEffect(online, token, bridgePort, keySummary.coolifyConfigured) {
         if (online && activeToken.isNotBlank() && keySummary.coolifyConfigured) {
             val cUrl = SecureSecrets.getKey(context, SecureSecrets.KEY_COOLIFY_URL)
@@ -1261,8 +1094,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                         onOpenSlm = { showSlmManagerDialog = true },
                         onOpenImageGen = { showImageGenDialog = true },
                         apks = detectedApks,
-                        downloadingApk = downloadingApk,
-                        onInstallApk = launchInstallApk,
+                        downloadingApk = apkInstaller.downloading,
+                        onInstallApk = apkInstaller.launch,
                         onExportProject = doExportProject,
                         onViewMemory = doViewMemory
                     )
@@ -1372,8 +1205,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 onCommitClick = { gitReviewInitialTab = 0; gitReviewDialog = true },
                                 onPushClick = { gitReviewInitialTab = 1; gitReviewDialog = true },
                                 apks = detectedApks,
-                                downloadingApk = downloadingApk,
-                                onInstallApk = launchInstallApk,
+                                downloadingApk = apkInstaller.downloading,
+                                onInstallApk = apkInstaller.launch,
                                 onExportProject = doExportProject,
                                 onViewMemory = doViewMemory,
                                 onUploadAttachment = uploadAttachmentHandler,
@@ -1449,8 +1282,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                             onCommitClick = { gitReviewInitialTab = 0; gitReviewDialog = true },
                                             onPushClick = { gitReviewInitialTab = 1; gitReviewDialog = true },
                                             apks = detectedApks,
-                                            downloadingApk = downloadingApk,
-                                            onInstallApk = launchInstallApk,
+                                            downloadingApk = apkInstaller.downloading,
+                                            onInstallApk = apkInstaller.launch,
                                             onExportProject = doExportProject,
                                             onViewMemory = doViewMemory,
                                             onUploadAttachment = uploadAttachmentHandler,
@@ -1554,7 +1387,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                     if (filesProject == selectedProject && filesDir == fileDir) files else emptyList(),
                                     fileDir, fileName, fileBody, project = selectedProject, api = api,
                                     onFolder = { fileDir = it; fileRequest++ },
-                                    onDownload = ::downloadWorkspaceFile,
+                                    onDownload = downloadWorkspaceFile,
                                     onFile = { path ->
                                         val project = selectedProject
                                         val request = ++fileRequest
@@ -1589,8 +1422,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                     onClose = { tab = settingsReturnTab },
                     account = account,
                     latestApk = detectedApks.firstOrNull(),
-                    onInstallApk = launchInstallApk,
-                    downloadingApk = downloadingApk,
+                    onInstallApk = apkInstaller.launch,
+                    downloadingApk = apkInstaller.downloading,
                     online = online,
                     agents = availableAgents,
                     selectedProject = selectedProject,
@@ -1693,18 +1526,9 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             tab = 2
         })
     }
-    if (previewLinkUrl.isNotBlank()) {
-        androidx.compose.ui.window.Dialog(onDismissRequest = { previewLinkUrl = "" },
-            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.fillMaxWidth(0.98f).fillMaxHeight(0.96f), shape = MaterialTheme.shapes.large) {
-                Column {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Project Preview", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        TextButton(onClick = { previewLinkUrl = "" }) { Text("Back to chat") }
-                    }
-                    key(previewLinkUrl) { LocalPreview(previewLinkUrl, Modifier.fillMaxWidth().weight(1f)) }
-                }
-            }
+    if (projectPreview.sequence > 0) {
+        ChatProjectPreview(projectPreview, api, selectedTask, selectedProject, notify) { details ->
+            prompt = listOf(prompt, details).filter(String::isNotBlank).joinToString("\n\n")
         }
     }
     if (sharedPreviewSequence > 0 && sharedPreviewTask == selectedTask) {
@@ -3003,54 +2827,6 @@ private fun PreviewScreen(
         }
     }
     }
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun LocalPreview(
-    url: String,
-    modifier: Modifier = Modifier,
-    onWebViewCreated: ((WebView) -> Unit)? = null
-) {
-    val ctx = LocalContext.current
-    val remoteCfg = remember { SecureRemoteBridge.load(ctx) }
-    val tok = remoteCfg.remoteToken.ifBlank { SecureDeviceToken.get(ctx) }
-    val allowedHost = remember(url, remoteCfg.remoteUrl) {
-        runCatching { android.net.Uri.parse(url).host }.getOrNull()
-            ?: runCatching { android.net.Uri.parse(remoteCfg.remoteUrl).host }.getOrNull()
-            ?: "127.0.0.1"
-    }
-    val headers = remember(tok, remoteCfg, url) {
-        val target = Uri.parse(url)
-        val server = Uri.parse(remoteCfg.remoteUrl)
-        buildMap {
-            if (remoteCfg.accountSession.isNotBlank() ||
-                (remoteCfg.remoteUrl.isNotBlank() && (target.host != server.host || target.scheme != server.scheme || target.port != server.port))) {
-                return@buildMap
-            }
-            if (tok.isNotBlank()) put("Authorization", "Bearer $tok")
-            if (remoteCfg.cfClientId.isNotBlank()) put("CF-Access-Client-Id", remoteCfg.cfClientId)
-            if (remoteCfg.cfClientSecret.isNotBlank()) put("CF-Access-Client-Secret", remoteCfg.cfClientSecret)
-        }
-    }
-    AndroidView(modifier = modifier, factory = { context ->
-        WebView(context).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.allowFileAccess = false
-            settings.allowContentAccess = false
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
-                    val host = request?.url?.host ?: return true
-                    return host != "127.0.0.1" && host != "localhost" && host != allowedHost
-                }
-            }
-            onWebViewCreated?.invoke(this)
-            loadUrl(url, headers)
-        }
-    }, update = { wv ->
-        onWebViewCreated?.invoke(wv)
-    })
 }
 
 private enum class FileAction(val wireName: String, val title: String) {

@@ -361,14 +361,14 @@ class CodexAppServerHarnessTests(unittest.TestCase):
         with patch.dict(os.environ, self.env | {"FAKE_APP_SERVER_SCENARIO": "steer"}):
             tid = self.core.start_task("app_proj", "Start fixture", "plan")["id"]
             self.addCleanup(self.core.cancel, tid)
-            self.core.start_task("app_proj", "Reject fixture", "plan", task_id=tid, queue_if_busy=True)
+            self.core.start_task("app_proj", "Original fixture", "plan", task_id=tid, queue_if_busy=True)
             wait_until(lambda: self.core.chat_queue(tid)["items"][0]["can_steer"])
             item = self.core.chat_queue(tid)["items"][0]["id"]
-            self.core.steer_chat_queue(tid, item)
+            self.core.steer_chat_queue(tid, item, "Reject fixture")
             wait_until(lambda: self.core.chat_queue(tid)["items"][0]["can_steer"])
             self.assertEqual(self.core.task(tid)["queued_count"], 1)
-            self.core.edit_chat_queue(tid, item, "Accepted fixture")
-            self.core.steer_chat_queue(tid, item)
+            self.assertEqual(self.core.chat_queue(tid)["items"][0]["prompt"], "Reject fixture")
+            self.core.steer_chat_queue(tid, item, "Accepted fixture")
             self.assertEqual(self.until_terminal(tid), "PLANNED")
             self.assertEqual(self.core.chat_queue(tid)["items"], [])
             self.assertEqual([event["message"] for event in self.core.events(tid) if event["kind"] == "user"],

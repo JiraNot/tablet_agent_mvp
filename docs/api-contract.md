@@ -79,7 +79,9 @@ Send `queue_if_busy: true` with an existing `task_id` to queue a follow-up while
 
 - `GET /v1/tasks/{uuid}/queue` returns ordered `items` with `id`, `prompt`, `mode`, `agent`, `can_steer` and `steering`, plus `can_run` and `can_enable_app_server`. A user can enable app-server for future Codex turns through the existing `PUT /v1/settings` flag.
 - `PUT /v1/tasks/{uuid}/queue/{id}` accepts `{prompt}` to edit a pending message in place. Its order and execution settings are retained.
-- `POST /v1/tasks/{uuid}/queue/{id}` starts steering a text-only queued message into an active Codex app-server turn of the same mode. The item remains queued until Codex acknowledges it. Failed or unsupported steering leaves it in the queue.
+- `POST /v1/tasks/{uuid}/queue/{id}` starts steering a text-only queued message into an active Codex app-server turn of the same mode. Pass an optional `prompt` to save the edited text and reserve it for steering in the same operation. The item leaves the queue after Codex acknowledges it. If Codex rejects the request, the text saved for steering stays queued.
+- `DELETE /v1/tasks/{uuid}/queue/{id}` removes one queued message and returns the updated queue. If that message is awaiting a steering acknowledgment, the request returns `409`.
+- Older Bridge versions omit `supports_edit_and_steer` and `supports_delete_item` from `GET /v1/tasks/{uuid}/queue`. Clients use those flags to display the new actions.
 - `POST /v1/tasks/{uuid}/queue` starts the oldest pending message in an idle conversation. It respects the same interaction and project build guards.
 - `DELETE /v1/tasks/{uuid}/queue` clears pending messages. Editing or clearing a message while it is being sent to Codex returns HTTP 409.
 
@@ -213,14 +215,22 @@ An agent can end its reply with `PREVIEW_LINK: frontend /templates/example` (or 
 
 `GET /v1/tasks/{id}/preview-link?seq={event_sequence}` resolves that event to an authenticated preview entry URL when the selected repository's Bridge-managed preview is running. Account mode issues a fresh one-time entry URL on the configured preview origin. Device mode returns a Bridge-relative URL. Clients resolve it at click time. The local `preview_agent.py start REPO` command starts a Bridge-managed dev server for the agent's own project during a build turn.
 
-Chat submissions may include `preview_repository` with the current repository folder in `POST /v1/tasks`. The Bridge keeps that selection with queued turns. An explicit preview-only request such as “เปิดหน้าเว็บพรีวิวให้ดู”, “open the preview”, or `/preview frontend /templates/example` uses the Bridge-managed preview directly and emits a `preview.link` card. The shortcut accepts only repositories in the task project. Plan turns can link an existing preview and require Build mode to start a stopped server. Requests that also ask for code changes remain normal agent turns.
+Open Preview displays the running site inside the workspace. Android uses WebView navigation for Back and Reload. In a browser, Bridge-proxied HTML loaded in an iframe receives controls for Reload and, where the frame supports the Navigation API, Back. The parent and frame accept navigation messages only from each other's expected window and origin. Back to chat closes the viewer and returns to the current conversation.
+
+The chat viewer offers Full, Tablet and Mobile widths. It remembers the latest plain path and scroll position for the card during the workspace session. The preview-link endpoint accepts a `path` query override for resume, scoped to the original card's repository. Queries, fragments, traversal, and dot-prefixed segments are excluded from the saved location.
+
+Optional Reload after Build reloads the current page when the same conversation finishes a Build and leaves forms with edits alone. Report issue adds the plain page path, a structural element selector and an error count to the chat draft. It leaves sending the draft to the operator. Android can attach an opt-in screenshot of the visible WebView. The browser uses the existing composer attachment picker for screenshots.
+
+Chat submissions may include `preview_repository` with the current repository folder in `POST /v1/tasks`. The Bridge keeps that selection with queued turns. A preview-only request such as “พรีวิวเว็บให้ดู”, “เปิดหน้าเว็บพรีวิวให้ดู”, “open the preview”, or `/preview frontend /templates/example` uses the Bridge-managed preview directly and emits a `preview.link` card. The shortcut accepts only repositories in the task project. Plan turns can link an existing preview and require Build mode to start a stopped server. Requests that also ask for code changes remain normal agent turns.
 
 ## Design skills
 
 `GET /v1/skills?project={name}` lists the shared design skills for every project. The five commands are `/brainstorming`, `/taste-skill`, `/icons`, `/impeccable`, and `/layout-audit`. `/design-workflow` loads all five for the current turn. These entries return `manual_only: true` and `enabled: false`. Invoke them in chat. Attempts to persistently enable them with `POST /v1/skills/toggle` return HTTP 400.
 
+`/goal <outcome and acceptance checks>` is also available in every project's chat. In Build mode it guides the agent to implement, test, diagnose, and retry within the active turn until the checks pass or a blocker remains. In Plan mode it defines the checks without editing. It follows the existing Bridge time limit and approval flow. Include `/goal` again in a later turn to resume the loop explicitly.
+
 ## Bridge scratch maintenance
 
 `POST /v1/server/ops/clean-temp` returns `supported`, `removed` and `failed`. It removes only unlocked Bridge scratch directories older than 24 hours in the Bridge data directory. The Bridge applies the same cleanup at startup. Active jobs, workspace files, saved attachments and system temporary directories are outside its scope.
 
-Automatic repair runs one retry after a verification failure. The Bridge records a successful Hermes repair only after the retry verifier passes. Automatic repair leaves the Git index alone. User-initiated Git checkpoints remain available.
+Automatic repair for a single-repository Build normally runs one retry after a verification failure. A Build invoked with `/goal` runs the detected verifier even if the checkout is unchanged, allows up to two repairs and reruns the verifier after each. It stops early if the same failure returns without repository changes. Each repair receives the original goal and the latest verifier output. Grouped repositories retain their existing per-repository verification. The Bridge records a successful Hermes repair only after the verifier passes. Automatic repair leaves the Git index alone. User-initiated Git checkpoints remain available.
