@@ -215,11 +215,12 @@ class LocalApi(
         request("PUT", "/v1/projects/${encode(project)}/run-preview", JSONObject().put("profiles", profiles))
     suspend fun startRunProfile(project: String, profile: String): JSONObject =
         request("POST", "/v1/projects/${encode(project)}/run-preview", JSONObject().put("profile", profile))
-    suspend fun openPreviewLink(task: String, sequence: Long, path: String? = null): String {
+    suspend fun openPreviewLink(task: String, sequence: Long, path: String? = null): Pair<String, Boolean> {
         val target = "/v1/tasks/${encode(task)}/preview-link?seq=$sequence" +
             (path?.let { "&path=${encode(it)}" } ?: "")
-        val url = request("GET", target).getString("url")
-        return if (url.startsWith("/preview/")) host + url else url
+        val result = request("GET", target)
+        val url = result.getString("url")
+        return (if (url.startsWith("/preview/")) host + url else url) to result.optBoolean("worktree")
     }
     suspend fun task(taskId: String): JSONObject = request("GET", "/v1/tasks/${encode(taskId)}")
     suspend fun previewHandoff(task: String, sequence: Long, action: String, event: JSONObject? = null): JSONObject =

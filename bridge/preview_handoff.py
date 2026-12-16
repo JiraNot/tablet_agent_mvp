@@ -152,25 +152,28 @@ class PreviewHandoffs:
                 raise BridgeError('Preview requires an active agent turn', 409)
             if self.core._pending_interaction(task_id, 'preview.handoff') is not None:
                 raise BridgeError('Wait for the user to return the Preview', 409)
-            if data.get('action') == 'start':
+            action = data.get('action')
+            if action == 'start':
                 if task['mode'] != 'build':
                     raise BridgeError('Starting a dev server requires a Build turn', 409)
                 offer = self.offer(task_id, f"PREVIEW_LINK: {data.get('repository')} /")
                 if offer is None:
                     raise BridgeError('Select a repository in this project')
-                scope = self.core.run_preview.scope(task['project'], offer['repository'])
-                preview = self.core.start_preview(scope)
-                return {'status': preview['status']}
-            if data.get('action') == 'open':
-                repo, path = data.get('repository'), data.get('path')
-                offer = self.offer(task_id, f'PREVIEW_HANDOFF: {repo} {path}')
-                if not offer:
-                    raise BridgeError('Select a repository and local Preview path')
-                self.prepare(task_id, 0, offer)
-            tab = self._running_tab(task_id, self.tabs.get(task_id))
-            if not tab or tab['owner'] is not None:
-                raise BridgeError('Open a Preview that the agent can control', 409)
-            return tab['worker'].request(self._input(data.get('event', {'kind': 'frame'})))
+                scope = self.core.task_preview_scope(task['project'], task_id, offer['repository'],
+                                                     worktree=offer.get('worktree', False))
+            else:
+                if action == 'open':
+                    repo, path = data.get('repository'), data.get('path')
+                    offer = self.offer(task_id, f'PREVIEW_HANDOFF: {repo} {path}')
+                    if not offer:
+                        raise BridgeError('Select a repository and local Preview path')
+                    self.prepare(task_id, 0, offer)
+                tab = self._running_tab(task_id, self.tabs.get(task_id))
+                if not tab or tab['owner'] is not None:
+                    raise BridgeError('Open a Preview that the agent can control', 409)
+                return tab['worker'].request(self._input(data.get('event', {'kind': 'frame'})))
+        preview = self.core.start_preview(scope)
+        return {'status': preview['status']}
 
     def offer(self, task_id, message):
         line = message.rstrip().rsplit('\n', 1)[-1]
@@ -184,7 +187,10 @@ class PreviewHandoffs:
         repository = '' if repositories == [''] and repo == 'root' else repo
         if repository not in repositories or not valid_preview_path(path):
             return None
-        return {'repository': repository, 'path': path}
+        offer = {'repository': repository, 'path': path}
+        if not repository and task_id in self.core.active_worktrees:
+            offer['worktree'] = True
+        return offer
 
     def _expire(self, task_id, tab):
         with self.lock:
@@ -220,7 +226,8 @@ class PreviewHandoffs:
     def prepare(self, task_id, seq, offer):
         task = self.core.task(task_id)
         repo, path = offer['repository'], offer['path']
-        scope = self.core.run_preview.scope(task['project'], repo)
+        scope = self.core.task_preview_scope(task['project'], task_id, repo,
+                                             worktree=offer.get('worktree', False))
         with self.lock:
             preview = self.core.preview(scope)
             if preview.get('status') != 'running':

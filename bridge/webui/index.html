@@ -289,6 +289,13 @@
               <a class="chip-btn" id="btnPreviewOpen" href="#" target="_blank" rel="noopener" hidden>Open Tab ↗</a>
             </div>
           </div>
+          <div id="previewChatActions" class="row-actions" hidden>
+            <button type="button" class="chip-btn" id="btnPreviewLinkBack" disabled>Back</button>
+            <label><input type="checkbox" id="previewLinkAutoReload"> Reload after Build</label>
+            <button type="button" class="chip-btn" id="btnPreviewLinkReport" disabled>Report issue</button>
+            <button type="button" class="chip-btn" id="btnPreviewBackToChat">Back to chat</button>
+          </div>
+          <div id="previewLinkStatus" class="muted" role="status" hidden></div>
           <div class="preview-split">
             <div class="preview-frame-wrap" id="previewFrameWrap" data-viewport="full">
               <iframe class="preview-frame" id="previewFrame" title="Live application preview"></iframe>
@@ -867,27 +874,6 @@
       </div>
       <p id="runProfileStatus" class="muted" role="status"></p>
       <div id="runServices" class="settings-stack"></div>
-    </div>
-  </dialog>
-  <dialog id="dlgProjectPreviewLink" aria-labelledby="previewLinkTitle">
-    <div class="preview-link-panel">
-      <div class="pane-head">
-        <h1 id="previewLinkTitle">Live Preview</h1>
-        <div class="row-actions">
-          <button type="button" class="chip-btn" id="btnPreviewLinkBack" disabled>Back</button>
-          <button type="button" class="chip-btn" id="btnPreviewLinkReload" disabled>Reload</button>
-          <select id="previewLinkViewport" aria-label="Preview screen size">
-            <option value="full">Full</option><option value="tablet">Tablet</option><option value="mobile">Mobile</option>
-          </select>
-          <label><input type="checkbox" id="previewLinkAutoReload"> Reload after Build</label>
-          <button type="button" class="chip-btn" id="btnPreviewLinkReport" disabled>Report issue</button>
-          <button type="button" class="chip-btn" data-close="dlgProjectPreviewLink">Back to chat</button>
-        </div>
-      </div>
-      <div id="previewLinkStatus" class="muted" role="status" hidden></div>
-      <div class="preview-link-viewport" id="previewLinkViewportWrap" data-viewport="full">
-        <iframe id="previewLinkFrame" title="Project preview" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
-      </div>
     </div>
   </dialog>
   <dialog id="dlgSharedPreview" aria-labelledby="sharedPreviewTitle">

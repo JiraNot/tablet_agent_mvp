@@ -120,7 +120,7 @@ Codex chat accepts `[Attachment Image: .agents/attachments/<filename>]` from And
 - **`POST /v1/projects/{name}/git/checkpoint`**: `{"label": "apply-to-file"}` creates snapshot commit prior to manual file mutations.
 
 ### 4. Full Stack Preview & Live Logs
-- **`GET /v1/projects/{name}/preview`**: Returns `{"status": "running", "url": "http://127.0.0.1:5173", "stack": "vite", "logs": ["..."]}` with last 200 lines ring-buffer.
+- **`GET /v1/projects/{name}/preview`** returns the process status and the last 200 log lines. The status is `starting` until the dev server accepts a connection, `running` once it does, or `stopped` after exit.
 - Multi-stack auto-detection: Vite/Next, Monorepo (`frontend/`), Python FastAPI (`uvicorn`), Flask (`flask run`), Django (`manage.py runserver`), Static HTML (`http.server`).
 
 ### 5. Git Worktrees (Multi-Agent Parallelism)
@@ -213,15 +213,19 @@ For Wireless debugging, `GET /v1/server/ops/adb` also reports detected mDNS conn
 
 An agent can end its reply with `PREVIEW_LINK: frontend /templates/example` (or `root` for a standalone project). The Bridge validates the repository against the task's project and emits a `preview.link` event. It contains a repository and a plain path. The event leaves the conversation active and does not transfer browser control.
 
-`GET /v1/tasks/{id}/preview-link?seq={event_sequence}` resolves that event to an authenticated preview entry URL when the selected repository's Bridge-managed preview is running. Account mode issues a fresh one-time entry URL on the configured preview origin. Device mode returns a Bridge-relative URL. Clients resolve it at click time. The local `preview_agent.py start REPO` command starts a Bridge-managed dev server for the agent's own project during a build turn.
+`GET /v1/tasks/{id}/preview-link?seq={event_sequence}` checks the requested page before issuing an authenticated entry URL. A failed HTTP response is reported to the client. Account mode issues a fresh one-time entry URL on the configured preview origin. Device mode returns a Bridge-relative URL. Clients resolve it at click time. The local `preview_agent.py start REPO` command starts a Bridge-managed dev server for the agent's checkout during a build turn.
 
-Open Preview displays the running site inside the workspace. Android uses WebView navigation for Back and Reload. In a browser, Bridge-proxied HTML loaded in an iframe receives controls for Reload and, where the frame supports the Navigation API, Back. The parent and frame accept navigation messages only from each other's expected window and origin. Back to chat closes the viewer and returns to the current conversation.
+Cards emitted while a standalone task uses an isolated worktree carry `worktree: true`. Their Preview runs in the task's worktree on its own port. Opening one of these cards starts its dev server if needed and returns `worktree: true` with the entry URL. The Bridge keeps the worktree for reopening and stops its Preview when the worktree is removed. A card for a removed worktree returns HTTP 410. The normal Preview controls still manage the repository checkout.
+
+Open in Run & Preview selects the repository from the card and opens its path in the workspace Preview tab. Android uses WebView navigation for Back and Reload. In a browser, Bridge-proxied HTML loaded in the Preview iframe receives controls for Reload and, where the frame supports the Navigation API, Back. The parent and frame accept navigation messages only from each other's expected window and origin. Back to chat returns to the current conversation.
 
 The chat viewer offers Full, Tablet and Mobile widths. It remembers the latest plain path and scroll position for the card during the workspace session. The preview-link endpoint accepts a `path` query override for resume, scoped to the original card's repository. Queries, fragments, traversal, and dot-prefixed segments are excluded from the saved location.
 
+The proxy returns project redirects to the browser under that repository's Preview URL so relative assets resolve from the destination page. Redirects to other origins are rejected. Preview API calls can forward request bodies up to 4 MiB.
+
 Optional Reload after Build reloads the current page when the same conversation finishes a Build and leaves forms with edits alone. Report issue adds the plain page path, a structural element selector and an error count to the chat draft. It leaves sending the draft to the operator. Android can attach an opt-in screenshot of the visible WebView. The browser uses the existing composer attachment picker for screenshots.
 
-Chat submissions may include `preview_repository` with the current repository folder in `POST /v1/tasks`. The Bridge keeps that selection with queued turns. A preview-only request such as “พรีวิวเว็บให้ดู”, “เปิดหน้าเว็บพรีวิวให้ดู”, “open the preview”, or `/preview frontend /templates/example` uses the Bridge-managed preview directly and emits a `preview.link` card. The shortcut accepts only repositories in the task project. Plan turns can link an existing preview and require Build mode to start a stopped server. Requests that also ask for code changes remain normal agent turns.
+Chat submissions may include `preview_repository` with the current repository folder in `POST /v1/tasks`. The Bridge keeps that selection with queued turns. A preview-only request such as “พรีวิวเว็บให้ดู”, “เปิดหน้าเว็บพรีวิวให้ดู”, “open the preview”, or `/preview frontend /templates/example` uses the Bridge-managed preview directly and emits a `preview.link` card after checking the page. The shortcut accepts only repositories in the task project. Plan turns can link an existing preview and require Build mode to start a stopped server. Requests that also ask for code changes remain normal agent turns.
 
 ## Design skills
 

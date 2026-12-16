@@ -1496,7 +1496,7 @@ fun AionClaudeAgentPane(
     onOpenFileInWorkspace: ((String) -> Unit)? = null,
     onProceedPlan: (() -> Unit)? = null,
     onSharedPreview: (Long) -> Unit = {},
-    onPreviewLink: (Long) -> Unit = {},
+    onPreviewLink: (Long, String) -> Unit = { _, _ -> },
     onBrowserContinue: (Long) -> Unit = {},
     continuingBrowserRequest: Boolean = false,
     onAnswerQuestion: (Long, Int?, String?) -> Unit,
@@ -3055,7 +3055,9 @@ fun AionClaudeAgentPane(
                                 Column(Modifier.padding(12.dp)) {
                                     Text(turn.repository.ifBlank { selectedProject }, style = MaterialTheme.typography.titleSmall)
                                     Text(turn.path, style = MaterialTheme.typography.bodySmall)
-                                    TextButton(enabled = turn.seq > 0, onClick = { onPreviewLink(turn.seq) }) { Text("Open Preview") }
+                                    TextButton(enabled = turn.seq > 0, onClick = { onPreviewLink(turn.seq, turn.repository) }) {
+                                        Text("Open in Run & Preview")
+                                    }
                                 }
                             }
                         }

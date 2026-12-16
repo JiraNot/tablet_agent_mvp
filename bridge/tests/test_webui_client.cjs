@@ -16,11 +16,12 @@ function createClient(request) {
       handlers: {},
       dataset: {},
       value: '',
-      classList: { add() {}, remove() {}, contains() { return false; } },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
       set textContent(value) { this.text = value; this.children = []; },
       get textContent() { return this.text; },
       addEventListener(name, handler) { this.handlers[name] = handler; },
       setAttribute(name, value) { this[name] = value; },
+      getAttribute(name) { return this[name]; },
       removeAttribute(name) { delete this[name]; },
       appendChild(child) { this.children.push(child); },
       append(...children) { this.children.push(...children); },
@@ -86,19 +87,25 @@ test('queue deletes one message and sends edited text to the Steer endpoint', as
   assert.deepEqual(mutations, [['DELETE', `${queue}/8`, undefined], ['POST', `${queue}/9`, 'Edited message']]);
 });
 
-test('live Preview controls accept messages only from the resolved frame and origin', async () => {
+test('chat Preview opens the card repository in Run & Preview and guards frame controls', async () => {
   const { element, run, windowHandlers } = createClient(async (method, path) => {
     assert.equal(method, 'GET');
-    assert.equal(path, '/v1/tasks/task-1/preview-link?seq=4');
-    return { url: 'https://preview.example/_omnidev/open/demo' };
+    if (path === '/v1/tasks/task-1/preview-link?seq=4') {
+      return { url: 'https://preview.example/_omnidev/open/demo~frontend?path=%2Fcheckout' };
+    }
+    assert.equal(path, '/v1/projects/demo/repos/frontend/preview');
+    return { status: 'running', url: 'http://127.0.0.1:5173' };
   });
   const commands = [];
-  const frame = element('previewLinkFrame');
+  const frame = element('previewFrame');
   frame.contentWindow = { postMessage: (...args) => commands.push(args) };
-  const card = run(`state.selectedTask = 'task-1'; state.view = 'chat';
-    previewLinkCard({seq: 4, message: '{"path":"/"}'}, 'task-1')`);
-  await card.children[1].handlers.click();
-  assert.equal(frame.src, 'https://preview.example/_omnidev/open/demo');
+  const card = run(`state.selectedTask = 'task-1'; state.view = 'chat'; state.selectedRepository = 'backend';
+    previewLinkCard({seq: 4, message: '{"repository":"frontend","path":"/checkout"}'}, 'task-1')`);
+  await card.children.find(child => child.textContent === 'Open in Run & Preview').handlers.click();
+  assert.equal(run('state.view'), 'preview');
+  assert.equal(element('repositorySelect').value, 'frontend');
+  assert.equal(frame.src, 'https://preview.example/_omnidev/open/demo~frontend?path=%2Fcheckout');
+  assert.equal(element('previewLinkStatus').hidden, false);
   const message = {
     data: { type: 'omnidev-preview-state', canGoBack: true },
     source: frame.contentWindow,
@@ -106,18 +113,21 @@ test('live Preview controls accept messages only from the resolved frame and ori
   };
   windowHandlers.message({ ...message, origin: 'https://other.example' });
   windowHandlers.message({ ...message, source: {} });
-  assert.equal(element('btnPreviewLinkReload').disabled, true);
+  assert.equal(element('btnPreviewLinkReport').disabled, true);
   windowHandlers.message(message);
+  assert.equal(element('previewLinkStatus').hidden, true);
   assert.equal(element('btnPreviewLinkBack').disabled, false);
   element('btnPreviewLinkBack').handlers.click();
-  element('btnPreviewLinkReload').handlers.click();
+  element('btnPreviewReload').handlers.click();
   assert.deepEqual(commands, [
     ['omnidev-preview-back', 'https://preview.example'],
     ['omnidev-preview-reload', 'https://preview.example'],
   ]);
-  element('dlgProjectPreviewLink').handlers.close();
+  element('btnPreviewBackToChat').handlers.click();
   windowHandlers.message(message);
-  assert.equal(element('btnPreviewLinkReload').disabled, true);
+  assert.equal(run('state.view'), 'chat');
+  assert.equal(run('state.selectedTask'), 'task-1');
+  assert.equal(element('btnPreviewLinkReport').disabled, true);
   assert.equal(frame.src, undefined);
 });
 

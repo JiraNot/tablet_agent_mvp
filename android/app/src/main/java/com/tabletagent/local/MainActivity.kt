@@ -76,6 +76,7 @@ import com.tabletagent.local.ui.SettingsAdvanced
 import com.tabletagent.local.ui.WorkspaceSettingsLayout
 import com.tabletagent.local.ui.WorkspaceSettingsSection
 import com.tabletagent.local.ui.WorkspaceContextMenu
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -119,6 +120,22 @@ class MainActivity : ComponentActivity() {
 }
 
 internal fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
+
+private class WorkspaceDialogs {
+    var createDialog by mutableStateOf(false)
+    var groupDialog by mutableStateOf(false)
+    var showTemplatesDialog by mutableStateOf(false)
+    var gitReviewDialog by mutableStateOf(false)
+    var showCoolifyDialog by mutableStateOf(false)
+    var showApprovalsInbox by mutableStateOf(false)
+    var showSkillsDialog by mutableStateOf(false)
+    var showMcpDialog by mutableStateOf(false)
+    var showSlmManagerDialog by mutableStateOf(false)
+    var showHermesMemoryDialog by mutableStateOf(false)
+    var showGitHubSignInDialog by mutableStateOf(false)
+    var showImageGenDialog by mutableStateOf(false)
+    var cliSignInDialogTarget by mutableStateOf<String?>(null)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -167,7 +184,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     var repoSelection by remember(selectedProject) { mutableStateOf("") }
     val repoFolder = repoSelection.takeIf { it in repositories } ?: repositories.firstOrNull().orEmpty()
     val toolProject = if (repoFolder.isEmpty()) selectedProject else "$selectedProject~$repoFolder"
-    val activeToolProject by rememberUpdatedState(toolProject)
     var tasks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var selectedTask by rememberSaveable { mutableStateOf("") }
     var events by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -183,10 +199,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     var restoredRecentChat by remember(historyScope) { mutableStateOf(false) }
     var hasCachedHistory by remember(historyScope, selectedProject, selectedTask) { mutableStateOf(false) }
     var reloadHistory by remember(historyScope, selectedProject, selectedTask) { mutableStateOf(false) }
-    var previewUrl by remember { mutableStateOf("") }
-    var previewRenewAt by remember { mutableLongStateOf(0L) }
-    var previewState by remember { mutableStateOf("stopped") }
-    var previewLogs by remember { mutableStateOf<List<String>>(emptyList()) }
     var files by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var filesProject by remember { mutableStateOf("") }
     var fileDir by rememberSaveable { mutableStateOf(".") }
@@ -201,9 +213,11 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             error = it.message ?: it.javaClass.simpleName 
         }
     }
-    var createDialog by remember { mutableStateOf(false) }
-    var groupDialog by remember { mutableStateOf(false) }
-    var showTemplatesDialog by remember { mutableStateOf(false) }
+    val workspacePreview = rememberWorkspacePreview(
+        api, toolProject, selectedProject, remoteConfig.remoteUrl, account.enabled,
+        online && activeToken.isNotBlank(), tab, onAutoOpen = { tab = 1 }, onError = notify,
+    )
+    val dialogs = remember { WorkspaceDialogs() }
     var isLaunchingTemplate by remember { mutableStateOf(false) }
     val isInternetConnected by NetworkMonitor.isOnline.collectAsState()
     var previousCloudAgent by rememberSaveable { mutableStateOf("codex") }
@@ -235,12 +249,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             }
         }
     }
-    var gitReviewDialog by remember { mutableStateOf(false) }
-    var showCoolifyDialog by remember { mutableStateOf(false) }
-    var showApprovalsInbox by remember { mutableStateOf(false) }
-    var showSkillsDialog by remember { mutableStateOf(false) }
-    var showMcpDialog by remember { mutableStateOf(false) }
-    var showSlmManagerDialog by remember { mutableStateOf(false) }
     var pickerExpanded by remember { mutableStateOf(false) }
     val chatDrafts = remember(context) { ChatDrafts(context) }
     val draftAccount = if (account.enabled) account.id.ifBlank { "account-pending" } else ""
@@ -256,8 +264,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             selectedTask = ""
             fileBody = ""
             fileName = ""
-            previewUrl = ""
-            previewState = "stopped"
+            workspacePreview.reset()
         }
     }
     var mode by rememberSaveable { mutableStateOf("plan") }
@@ -287,11 +294,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     var authBusy by remember { mutableStateOf(false) }
     var detectedApks by remember(selectedProject, api) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var hermesMemoryData by remember { mutableStateOf<JSONObject?>(null) }
-    var showHermesMemoryDialog by remember { mutableStateOf(false) }
-    var showGitHubSignInDialog by remember { mutableStateOf(false) }
-    var showImageGenDialog by remember { mutableStateOf(false) }
-    var cliSignInDialogTarget by remember { mutableStateOf<String?>(null) }
-    var autoOpenedPreviewProject by remember { mutableStateOf("") }
 
     val refreshServerAuthAndSecrets: suspend () -> Unit = {
         runCatching {
@@ -385,7 +387,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             runCatching {
                 val mem = api.hermesMemory(selectedProject)
                 hermesMemoryData = mem
-                showHermesMemoryDialog = true
+                dialogs.showHermesMemoryDialog = true
             }.onFailure { notify(it) }
         }
     }
@@ -525,8 +527,19 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
     var showRunProfiles by rememberSaveable { mutableStateOf(false) }
     var sharedPreviewSequence by rememberSaveable { mutableLongStateOf(0) }
     var sharedPreviewTask by rememberSaveable { mutableStateOf("") }
-    val projectPreview = remember(selectedTask) { ProjectPreviewSession() }
-    val openPreviewLink: (Long) -> Unit = { projectPreview.sequence = it }
+    val projectPreview = remember(selectedProject, selectedTask) { ProjectPreviewSession() }
+    val openPreviewLink: (Long, String) -> Unit = { sequence, repository ->
+        if (repository.isNotBlank() && repository !in repositories) {
+            notify(IllegalStateException("This Preview repository is no longer available"))
+        } else {
+            repoSelection = repository
+            projectPreview.repository = repository
+            projectPreview.worktree = false
+            projectPreview.sequence = sequence
+            tab = 2
+        }
+    }
+    val chatPreviewActive = projectPreview.sequence > 0 && repoFolder == projectPreview.repository
     val onSharedPreview: (Long) -> Unit = { seq ->
         sharedPreviewTask = selectedTask
         sharedPreviewSequence = seq
@@ -920,52 +933,6 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             delay(if (hasRunningTask) 700L else 12_000L)
         }
     }
-    suspend fun updatePreview(target: String, response: JSONObject) {
-        if (target != activeToolProject) return
-        val previousState = previewState
-        previewState = response.optString("status", "stopped")
-        if (previousState != "running" && previewState == "running" && tab == 0 && autoOpenedPreviewProject != selectedProject) {
-            autoOpenedPreviewProject = selectedProject
-            tab = 1
-        }
-        val url = response.optString("url", "")
-        previewUrl = if (url.isNotBlank() && account.enabled) {
-            if (previousState == "running" && previewUrl.isNotBlank() && android.os.SystemClock.elapsedRealtime() < previewRenewAt) {
-                previewUrl
-            } else {
-                val access = runCatching { api.previewAccess(target) }.getOrDefault("")
-                if (target != activeToolProject) return
-                previewRenewAt = android.os.SystemClock.elapsedRealtime() + 20 * 60_000
-                access
-            }
-        } else if (url.isNotBlank() && remoteConfig.remoteUrl.isNotBlank()) {
-            "${remoteConfig.remoteUrl}/preview/${java.net.URLEncoder.encode(target, "UTF-8")}/"
-        } else url
-        previewLogs = response.optJSONArray("logs")?.let { logs ->
-            List(logs.length()) { logs.getString(it) }
-        }.orEmpty()
-    }
-
-    fun changePreview(start: Boolean) {
-        val target = toolProject
-        scope.launch {
-            runCatching {
-                if (start) api.previewStart(target) else api.previewStop(target)
-            }.onSuccess { updatePreview(target, it) }.onFailure { notify(it) }
-        }
-    }
-
-    LaunchedEffect(toolProject, activeToken, remoteConfig, online, account.enabled) {
-        updatePreview(toolProject, JSONObject())
-        if (toolProject.isNotBlank() && activeToken.isNotBlank() && online) {
-            while (isActive) {
-                runCatching { api.previewStatus(toolProject) }
-                    .onSuccess { updatePreview(toolProject, it) }
-                delay(if (previewState == "running" || tab == 1) 2_500L else 12_000L)
-            }
-        }
-    }
-
     LaunchedEffect(tab, selectedProject, fileDir, filesRefresh, activeToken) {
         val project = selectedProject
         val dir = fileDir
@@ -1016,8 +983,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             selectedProject = name; selectedTask = ""; isNewChatMode = false
                             events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                         },
-                        onNewProject = { drawerOpen = false; createDialog = true },
-                        onOpenTemplates = { drawerOpen = false; showTemplatesDialog = true },
+                        onNewProject = { drawerOpen = false; dialogs.createDialog = true },
+                        onOpenTemplates = { drawerOpen = false; dialogs.showTemplatesDialog = true },
                         onDeleteProject = { name ->
                             scope.launch {
                                 runCatching {
@@ -1085,14 +1052,14 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             if (nextView == 4) openSettings() else tab = nextView
                             if (nextView in 1..2) sidebarOpen = false
                         },
-                        onOpenGit = { gitReviewInitialTab = 0; gitReviewDialog = true },
+                        onOpenGit = { gitReviewInitialTab = 0; dialogs.gitReviewDialog = true },
                         onOpenDevOps = { openSettings(WorkspaceSettingsSection.Server) },
-                        onOpenApprovals = { showApprovalsInbox = true },
-                        onOpenCoolify = { showCoolifyDialog = true },
-                        onOpenSkills = { showSkillsDialog = true },
-                        onOpenMcp = { showMcpDialog = true },
-                        onOpenSlm = { showSlmManagerDialog = true },
-                        onOpenImageGen = { showImageGenDialog = true },
+                        onOpenApprovals = { dialogs.showApprovalsInbox = true },
+                        onOpenCoolify = { dialogs.showCoolifyDialog = true },
+                        onOpenSkills = { dialogs.showSkillsDialog = true },
+                        onOpenMcp = { dialogs.showMcpDialog = true },
+                        onOpenSlm = { dialogs.showSlmManagerDialog = true },
+                        onOpenImageGen = { dialogs.showImageGenDialog = true },
                         apks = detectedApks,
                         downloadingApk = apkInstaller.downloading,
                         onInstallApk = apkInstaller.launch,
@@ -1114,6 +1081,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                         DropdownMenuItem(
                                             text = { Text(folder) },
                                             onClick = {
+                                                if (folder != repoFolder) projectPreview.sequence = 0
                                                 repoSelection = folder
                                                 repositoryMenu = false
                                             }
@@ -1167,8 +1135,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                     selectedProject = name; selectedTask = ""; events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                                 },
                                 onCreateOrCloneProject = createOrCloneHandler,
-                                onGroupLocalProjects = { groupDialog = true },
-                                onSignInGitHub = { showGitHubSignInDialog = true },
+                                onGroupLocalProjects = { dialogs.groupDialog = true },
+                                onSignInGitHub = { dialogs.showGitHubSignInDialog = true },
                                 onLoadGithubRepos = {
                                     val arr = api.serverGithubRepos().optJSONArray("repos") ?: org.json.JSONArray()
                                     (0 until arr.length()).map { idx ->
@@ -1202,8 +1170,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 onApprove = { respondToChatApproval(it, allow = true) },
                                 onDeny = { respondToChatApproval(it, allow = false) },
                                 gitStatus = commitStatus,
-                                onCommitClick = { gitReviewInitialTab = 0; gitReviewDialog = true },
-                                onPushClick = { gitReviewInitialTab = 1; gitReviewDialog = true },
+                                onCommitClick = { gitReviewInitialTab = 0; dialogs.gitReviewDialog = true },
+                                onPushClick = { gitReviewInitialTab = 1; dialogs.gitReviewDialog = true },
                                 apks = detectedApks,
                                 downloadingApk = apkInstaller.downloading,
                                 onInstallApk = apkInstaller.launch,
@@ -1224,7 +1192,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
                                 onSendPrompt = sendPromptHandler,
                                 onOpenChatQueue = { queueDialogTask = it },
-                                onOpenCoolifyReport = { showCoolifyDialog = true },
+                                onOpenCoolifyReport = { dialogs.showCoolifyDialog = true },
                             )
                             1 -> BoxWithConstraints(Modifier.fillMaxSize()) {
                                 val density = LocalDensity.current
@@ -1244,8 +1212,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                                 selectedProject = name; selectedTask = ""; events = emptyList(); eventCursor = 0; fileDir = "."; fileName = ""
                                             },
                                             onCreateOrCloneProject = createOrCloneHandler,
-                                            onGroupLocalProjects = { groupDialog = true },
-                                            onSignInGitHub = { showGitHubSignInDialog = true },
+                                            onGroupLocalProjects = { dialogs.groupDialog = true },
+                                            onSignInGitHub = { dialogs.showGitHubSignInDialog = true },
                                             onLoadGithubRepos = {
                                                 val arr = api.serverGithubRepos().optJSONArray("repos") ?: org.json.JSONArray()
                                                 (0 until arr.length()).map { idx ->
@@ -1279,8 +1247,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                             onApprove = { respondToChatApproval(it, allow = true) },
                                             onDeny = { respondToChatApproval(it, allow = false) },
                                             gitStatus = commitStatus,
-                                            onCommitClick = { gitReviewInitialTab = 0; gitReviewDialog = true },
-                                            onPushClick = { gitReviewInitialTab = 1; gitReviewDialog = true },
+                                            onCommitClick = { gitReviewInitialTab = 0; dialogs.gitReviewDialog = true },
+                                            onPushClick = { gitReviewInitialTab = 1; dialogs.gitReviewDialog = true },
                                             apks = detectedApks,
                                             downloadingApk = apkInstaller.downloading,
                                             onInstallApk = apkInstaller.launch,
@@ -1301,7 +1269,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                             loadSkills = { api.skills(it).optJSONArray("skills")?.objects().orEmpty() },
                                             onSendPrompt = sendPromptHandler,
                                             onOpenChatQueue = { queueDialogTask = it },
-                                            onOpenCoolifyReport = { showCoolifyDialog = true },
+                                            onOpenCoolifyReport = { dialogs.showCoolifyDialog = true },
                                         )
                                     }
 
@@ -1334,7 +1302,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
 
                                     Box(Modifier.weight(1f - ratio).fillMaxHeight()) {
                                         PreviewScreen(
-                                            url = previewUrl, status = previewState, logs = previewLogs,
+                                            url = workspacePreview.url, status = workspacePreview.status, logs = workspacePreview.logs,
                                             onRunProfiles = { showRunProfiles = true },
                                             project = selectedProject, api = api,
                                             onSendPromptWithSketch = { instr, b64 ->
@@ -1352,35 +1320,24 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                                 tab = 0
                                                 prompt = instr
                                             },
-                                            onStart = { changePreview(true) },
-                                            onStop = { changePreview(false) },
+                                            onStart = { workspacePreview.change(true) },
+                                            onStop = { workspacePreview.change(false) },
                                             enabled = online && selectedProject.isNotBlank()
                                         )
                                     }
                                 }
                             }
-                            2 -> PreviewScreen(
-                                url = previewUrl, status = previewState, logs = previewLogs,
-                                            onRunProfiles = { showRunProfiles = true },
-                                project = selectedProject, api = api,
-                                onSendPromptWithSketch = { instr, b64 ->
-                                    tab = 0
-                                    prompt = instr
-                                    scope.launch {
-                                        runCatching {
-                                            val fn = "sketch_${System.currentTimeMillis()}.jpg"
-                                            api.saveAttachment(selectedProject, fn, b64)
-                                            prompt = "Attached sketch annotation ($fn):\n$instr"
-                                        }
-                                    }
-                                },
-                                onSendPromptWithInspect = { instr ->
-                                    tab = 0
-                                    prompt = instr
-                                },
-                                onStart = { changePreview(true) },
-                                onStop = { changePreview(false) },
-                                enabled = online && selectedProject.isNotBlank()
+                            2 -> ConversationPreviewScreen(
+                                url = workspacePreview.url, status = workspacePreview.status, logs = workspacePreview.logs,
+                                project = selectedProject, task = selectedTask, api = api,
+                                scope = scope,
+                                activePreview = projectPreview.takeIf { chatPreviewActive },
+                                enabled = online && selectedProject.isNotBlank(),
+                                onRunProfiles = { showRunProfiles = true },
+                                changePreview = { start -> workspacePreview.change(start) },
+                                onBackToChat = { tab = 0 },
+                                onUpdateDraft = { update -> prompt = update(prompt) },
+                                onError = notify,
                             )
                             3 -> key(selectedProject) {
                                 FilesScreen(
@@ -1460,9 +1417,9 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                     authBusy = authBusy,
                     onSignInCli = { cliName ->
                         if (cliName == "GitHub") {
-                            showGitHubSignInDialog = true
+                            dialogs.showGitHubSignInDialog = true
                         } else {
-                            cliSignInDialogTarget = cliName
+                            dialogs.cliSignInDialogTarget = cliName
                         }
                     },
                     onSignOutCli = { cliName ->
@@ -1521,20 +1478,16 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         }
     if (showRunProfiles && selectedProject.isNotBlank()) {
         RunProfilesDialog(api, selectedProject, onClose = { showRunProfiles = false }, onPreview = { repo ->
+            projectPreview.sequence = 0
             repoSelection = repo
             showRunProfiles = false
             tab = 2
         })
     }
-    if (projectPreview.sequence > 0) {
-        ChatProjectPreview(projectPreview, api, selectedTask, selectedProject, notify) { details ->
-            prompt = listOf(prompt, details).filter(String::isNotBlank).joinToString("\n\n")
-        }
-    }
     if (sharedPreviewSequence > 0 && sharedPreviewTask == selectedTask) {
         SharedPreviewDialog(api, sharedPreviewTask, sharedPreviewSequence, onClose = { sharedPreviewSequence = 0 })
     }
-    if (createDialog) {
+    if (dialogs.createDialog) {
         var dialogTab by remember { mutableIntStateOf(0) }
         var name by remember { mutableStateOf("") }
         var gitUrl by remember { mutableStateOf("") }
@@ -1570,11 +1523,11 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
         }
 
         AlertDialog(
-            onDismissRequest = { createDialog = false },
+            onDismissRequest = { dialogs.createDialog = false },
             title = { Text("Open or Clone Project") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    TextButton(onClick = { createDialog = false; groupDialog = true }, enabled = !isCloning) {
+                    TextButton(onClick = { dialogs.createDialog = false; dialogs.groupDialog = true }, enabled = !isCloning) {
                         Text("Group existing Git projects")
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1603,8 +1556,8 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                     Text("Sign in to GitHub to browse & clone your repositories", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                                     Text("Authorize once via GitHub Device OAuth to see both your public and private repositories.", style = MaterialTheme.typography.bodySmall)
                                     Button(onClick = {
-                                        createDialog = false
-                                        showGitHubSignInDialog = true
+                                        dialogs.createDialog = false
+                                        dialogs.showGitHubSignInDialog = true
                                     }) {
                                         Icon(Icons.Default.Login, null, Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
@@ -1741,7 +1694,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                 }
                                     .onSuccess {
                                         selectedProject = name.trim()
-                                        createDialog = false
+                                        dialogs.createDialog = false
                                         projects = api.projects().objects()
                                     }
                                     .onFailure { err ->
@@ -1763,21 +1716,21 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                     }
                 }
             },
-            dismissButton = { TextButton(onClick = { createDialog = false }, enabled = !isCloning) { Text("Cancel") } }
+            dismissButton = { TextButton(onClick = { dialogs.createDialog = false }, enabled = !isCloning) { Text("Cancel") } }
         )
     }
-    if (groupDialog) {
+    if (dialogs.groupDialog) {
         val localProjects = projects.filter { it.optBoolean("git") && (it.optJSONArray("repositories")?.length() ?: 0) == 0 }
             .map { it.getString("name") }
         GroupProjectsDialog(
             projects = localProjects,
-            onDismiss = { groupDialog = false },
+            onDismiss = { dialogs.groupDialog = false },
             onMove = { name, sources ->
                 val workspace = api.groupProjects(name, sources)
                 projects = (projects.filterNot { it.optString("name") in sources } + workspace)
                     .sortedBy { it.optString("name") }
                 lastProjectsRaw = ""
-                groupDialog = false
+                dialogs.groupDialog = false
                 selectedProject = name
                 selectedTask = ""
                 isNewChatMode = true
@@ -1789,13 +1742,13 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             }
         )
     }
-    if (showImageGenDialog) {
+    if (dialogs.showImageGenDialog) {
         var imgPrompt by remember { mutableStateOf("") }
         var imgEngine by remember { mutableStateOf("auto") }
         var genBusy by remember { mutableStateOf(false) }
         var genStatus by remember { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { if (!genBusy) showImageGenDialog = false },
+            onDismissRequest = { if (!genBusy) dialogs.showImageGenDialog = false },
             title = { Text("Generate Project Image") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1839,7 +1792,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                                     if (path.isNotBlank()) {
                                         prompt = if (prompt.isBlank()) "Use generated image [$path]($path)" else "$prompt\nGenerated image: [$path]($path)"
                                     }
-                                    showImageGenDialog = false
+                                    dialogs.showImageGenDialog = false
                                     error = if (path.isNotBlank()) "Image generated: $path" else "Image generated"
                                 }
                                 .onFailure { e -> genStatus = "Error: ${e.message ?: "Failed"}" }
@@ -1851,19 +1804,19 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showImageGenDialog = false }, enabled = !genBusy) { Text("Close") }
+                TextButton(onClick = { dialogs.showImageGenDialog = false }, enabled = !genBusy) { Text("Close") }
             }
         )
     }
 
-    if (showGitHubSignInDialog) {
+    if (dialogs.showGitHubSignInDialog) {
         var patInput by remember { mutableStateOf("") }
         var userInput by remember { mutableStateOf(keySummary.githubUser) }
         var emailInput by remember { mutableStateOf(keySummary.githubEmail) }
         var savingGh by remember { mutableStateOf(false) }
         var ghErr by remember { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { if (!savingGh) showGitHubSignInDialog = false },
+            onDismissRequest = { if (!savingGh) dialogs.showGitHubSignInDialog = false },
             title = { Text("Configure GitHub PAT") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1933,7 +1886,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                             runCatching { api.updateServerSecrets(patch) }
                                 .onSuccess {
                                     refreshServerAuthAndSecrets()
-                                    showGitHubSignInDialog = false
+                                    dialogs.showGitHubSignInDialog = false
                                     error = "GitHub connected & synced to bridge server"
                                 }
                                 .onFailure { e -> ghErr = e.message ?: "Failed to sync GitHub token" }
@@ -1945,13 +1898,13 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showGitHubSignInDialog = false }, enabled = !savingGh) { Text("Cancel") }
+                TextButton(onClick = { dialogs.showGitHubSignInDialog = false }, enabled = !savingGh) { Text("Cancel") }
             }
         )
     }
 
-    if (cliSignInDialogTarget != null) {
-        val target = cliSignInDialogTarget ?: ""
+    if (dialogs.cliSignInDialogTarget != null) {
+        val target = dialogs.cliSignInDialogTarget ?: ""
         val authCmd = when (target.lowercase()) {
             "codex" -> "codex login"
             "claude" -> "claude"
@@ -1959,7 +1912,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             else -> target.lowercase()
         }
         AlertDialog(
-            onDismissRequest = { cliSignInDialogTarget = null },
+            onDismissRequest = { dialogs.cliSignInDialogTarget = null },
             title = { Text("Authenticate $target CLI") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1971,19 +1924,19 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             },
             confirmButton = {
                 Button(onClick = {
-                    cliSignInDialogTarget = null
+                    dialogs.cliSignInDialogTarget = null
                     tab = 5
                 }) { Text("Open Linux Terminal") }
             },
             dismissButton = {
-                TextButton(onClick = { cliSignInDialogTarget = null }) { Text("Close") }
+                TextButton(onClick = { dialogs.cliSignInDialogTarget = null }) { Text("Close") }
             }
         )
     }
 
-    if (showTemplatesDialog) {
+    if (dialogs.showTemplatesDialog) {
         StarterTemplatesDialog(
-            onDismiss = { showTemplatesDialog = false },
+            onDismiss = { dialogs.showTemplatesDialog = false },
             isCreating = isLaunchingTemplate,
             onLaunchTemplate = { tName, tmplId ->
                 scope.launch {
@@ -1991,7 +1944,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                     runCatching {
                         api.initTemplate(tName, tmplId)
                     }.onSuccess {
-                        showTemplatesDialog = false
+                        dialogs.showTemplatesDialog = false
                         val projArr = api.projects()
                         projects = projArr.objects()
                         selectedProject = tName
@@ -2005,7 +1958,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             }
         )
     }
-    if (gitReviewDialog && selectedProject.isNotBlank()) {
+    if (dialogs.gitReviewDialog && selectedProject.isNotBlank()) {
         key(toolProject) {
             GitReviewDialog(
                 project = toolProject,
@@ -2013,7 +1966,7 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
                 workspaceAccount = account.enabled,
                 managedGitHub = account.managedGitHub,
                 bridgePat = account.bridgePat,
-                onDismiss = { gitReviewDialog = false; gitRevision += 1 },
+                onDismiss = { dialogs.gitReviewDialog = false; gitRevision += 1 },
                 initialTab = gitReviewInitialTab,
                 onStatusChanged = { gitRevision += 1 },
                 onCommitted = { error = "Changes committed locally" },
@@ -2025,61 +1978,61 @@ fun TabletAgentApp(accountCallback: Uri? = null, onAccountCallbackConsumed: () -
             )
         }
     }
-    if (showHermesMemoryDialog && selectedProject.isNotBlank()) {
+    if (dialogs.showHermesMemoryDialog && selectedProject.isNotBlank()) {
         HermesMemoryDialog(
             project = selectedProject,
             memory = hermesMemoryData,
-            onDismiss = { showHermesMemoryDialog = false }
+            onDismiss = { dialogs.showHermesMemoryDialog = false }
         )
     }
-    if (showSlmManagerDialog) {
+    if (dialogs.showSlmManagerDialog) {
         SlmManagerDialog(
             api = api,
-            onDismiss = { showSlmManagerDialog = false },
+            onDismiss = { dialogs.showSlmManagerDialog = false },
             notify = notify
         )
     }
-    if (showApprovalsInbox) {
-        ApprovalsInboxDialog(api, onDismiss = { showApprovalsInbox = false }) { taskId, approvalId ->
+    if (dialogs.showApprovalsInbox) {
+        ApprovalsInboxDialog(api, onDismiss = { dialogs.showApprovalsInbox = false }) { taskId, approvalId ->
             if (taskId == selectedTask) approvals = approvals.filterNot { it.optString("id") == approvalId }
         }
     }
-    if (showCoolifyDialog) {
+    if (dialogs.showCoolifyDialog) {
         CoolifyDialog(
             api = api,
             selectedProject = selectedProject,
-            onDismiss = { showCoolifyDialog = false },
+            onDismiss = { dialogs.showCoolifyDialog = false },
             onOpenSettings = {
-                showCoolifyDialog = false
+                dialogs.showCoolifyDialog = false
                 tab = 4
             },
             onCheckInChat = {
-                showCoolifyDialog = false
+                dialogs.showCoolifyDialog = false
                 tab = 0
                 scope.launch { submitChatPrompt("/coolify", checkCoolify = true) }
             },
             onSendDeployPrompt = { deployPrompt ->
-                showCoolifyDialog = false
+                dialogs.showCoolifyDialog = false
                 tab = 0
                 prompt = deployPrompt
             }
         )
     }
-    if (showSkillsDialog) {
+    if (dialogs.showSkillsDialog) {
         SkillsDialog(
             api = api,
             selectedProject = selectedProject,
-            onDismiss = { showSkillsDialog = false },
+            onDismiss = { dialogs.showSkillsDialog = false },
             onInsertSlashCommand = { slashCmd ->
                 tab = 0
                 prompt = if (prompt.isBlank()) slashCmd else "$slashCmd$prompt"
             }
         )
     }
-    if (showMcpDialog) {
+    if (dialogs.showMcpDialog) {
         McpManagerDialog(
             api = api,
-            onDismiss = { showMcpDialog = false }
+            onDismiss = { dialogs.showMcpDialog = false }
         )
     }
     }
@@ -2466,6 +2419,59 @@ private fun AgentScreen(prompt: String, onPrompt: (String) -> Unit, mode: String
 }
 
 @Composable
+private fun ConversationPreviewScreen(
+    url: String,
+    status: String,
+    logs: List<String>,
+    project: String,
+    task: String,
+    api: LocalApi,
+    scope: CoroutineScope,
+    activePreview: ProjectPreviewSession?,
+    enabled: Boolean,
+    onRunProfiles: () -> Unit,
+    changePreview: (Boolean) -> Unit,
+    onBackToChat: () -> Unit,
+    onUpdateDraft: ((String) -> String) -> Unit,
+    onError: (Throwable) -> Unit,
+) {
+    PreviewScreen(
+        url = url, status = status, logs = logs, project = project, api = api,
+        onRunProfiles = onRunProfiles,
+        onSendPromptWithSketch = { instruction, image ->
+            onBackToChat()
+            onUpdateDraft { instruction }
+            scope.launch {
+                runCatching {
+                    val filename = "sketch_${System.currentTimeMillis()}.jpg"
+                    api.saveAttachment(project, filename, image)
+                    onUpdateDraft { "Attached sketch annotation ($filename):\n$instruction" }
+                }
+            }
+        },
+        onSendPromptWithInspect = { instruction ->
+            onBackToChat()
+            onUpdateDraft { instruction }
+        },
+        onStart = { changePreview(true) },
+        onStop = {
+            activePreview?.sequence = 0
+            changePreview(false)
+        },
+        enabled = enabled,
+        taskWorktree = activePreview?.worktree == true,
+        chatContent = if (activePreview != null) {
+            { width, refresh, onWebViewCreated ->
+                ChatProjectPreview(activePreview, api, task, project, width, refresh,
+                    onWebViewCreated = onWebViewCreated, onBackToChat = onBackToChat, onError = onError) { details ->
+                    onUpdateDraft { draft -> listOf(draft, details).filter(String::isNotBlank).joinToString("\n\n") }
+                }
+            }
+        } else null,
+    )
+}
+
+@Composable
 private fun PreviewScreen(
     url: String,
     status: String,
@@ -2477,7 +2483,9 @@ private fun PreviewScreen(
     onStop: () -> Unit,
     onSendPromptWithSketch: ((instruction: String, imageB64: String) -> Unit)? = null,
     onSendPromptWithInspect: ((instruction: String) -> Unit)? = null,
-    enabled: Boolean
+    enabled: Boolean,
+    taskWorktree: Boolean = false,
+    chatContent: (@Composable (Modifier, Int, (WebView) -> Unit) -> Unit)? = null,
 ) {
     var refreshTick by remember { mutableIntStateOf(0) }
     var viewportMode by rememberSaveable { mutableStateOf("full") }
@@ -2514,14 +2522,14 @@ private fun PreviewScreen(
                         .size(8.dp)
                         .clip(CircleShape)
                         .background(
-                            if (status == "running") MaterialTheme.colorScheme.tertiary
+                            if (taskWorktree || status == "running") MaterialTheme.colorScheme.tertiary
                             else MaterialTheme.colorScheme.outline
                         )
                 )
                 Spacer(Modifier.width(6.dp))
 
                 // Start / Stop Icon Button
-                if (status == "stopped") {
+                if (!taskWorktree && status == "stopped") {
                     FilledTonalIconButton(
                         onClick = onStart,
                         enabled = enabled,
@@ -2529,7 +2537,7 @@ private fun PreviewScreen(
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = "Start dev server", modifier = Modifier.size(16.dp))
                     }
-                } else {
+                } else if (!taskWorktree) {
                     FilledTonalIconButton(
                         onClick = onStop,
                         enabled = enabled,
@@ -2548,7 +2556,7 @@ private fun PreviewScreen(
                 // Reload Icon Button
                 IconButton(
                     onClick = { refreshTick++ },
-                    enabled = url.isNotBlank(),
+                    enabled = url.isNotBlank() || chatContent != null,
                     modifier = Modifier.size(30.dp)
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = "Reload", modifier = Modifier.size(16.dp))
@@ -2560,7 +2568,7 @@ private fun PreviewScreen(
                         isDrawingMode = !isDrawingMode
                         if (isDrawingMode) isInspectMode = false
                     },
-                    enabled = url.isNotBlank(),
+                    enabled = url.isNotBlank() || chatContent != null,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = if (isDrawingMode) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                         contentColor = if (isDrawingMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
@@ -2582,7 +2590,7 @@ private fun PreviewScreen(
                             null
                         )
                     },
-                    enabled = url.isNotBlank(),
+                    enabled = url.isNotBlank() || chatContent != null,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = if (isInspectMode) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                         contentColor = if (isInspectMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
@@ -2607,7 +2615,7 @@ private fun PreviewScreen(
                             isConfiguringPwa = false
                         }
                     },
-                    enabled = url.isNotBlank() && !isConfiguringPwa,
+                    enabled = url.isNotBlank() && chatContent == null && !isConfiguringPwa,
                     modifier = Modifier.size(30.dp)
                 ) {
                     if (isConfiguringPwa) {
@@ -2620,7 +2628,8 @@ private fun PreviewScreen(
                 if (!toolbarCollapsed && !compactPreview) {
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (url.isNotBlank()) url else "npm run dev ($status)",
+                        if (taskWorktree) "Task worktree Preview" else if (chatContent != null) "Preview from chat"
+                        else if (url.isNotBlank()) url else "npm run dev ($status)",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -2683,41 +2692,42 @@ private fun PreviewScreen(
         }
 
         Spacer(Modifier.height(6.dp))
-        if (url.startsWith("http://") || url.startsWith("https://")) {
+        if (chatContent != null || url.startsWith("http://") || url.startsWith("https://")) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                val previewMod = when (viewportMode) {
-                    "tablet" -> Modifier.width(768.dp).fillMaxHeight()
-                    "mobile" -> Modifier.width(375.dp).fillMaxHeight()
-                    else -> Modifier.fillMaxSize()
+                val width = when (viewportMode) {
+                    "tablet" -> Modifier.widthIn(max = 768.dp)
+                    "mobile" -> Modifier.widthIn(max = 375.dp)
+                    else -> Modifier
                 }
-                key(url, refreshTick) {
-                    LocalPreview(
-                        url = url,
-                        modifier = previewMod,
-                        onWebViewCreated = { wv ->
-                            webViewRef = wv
-                            wv.webChromeClient = object : android.webkit.WebChromeClient() {
-                                override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
-                                    val msg = consoleMessage?.message() ?: return false
-                                    if (msg.startsWith("__OMNI_INSPECT__:")) {
-                                        val jsonStr = msg.removePrefix("__OMNI_INSPECT__:")
-                                        runCatching {
-                                            val obj = JSONObject(jsonStr)
-                                            inspectedElement = InspectedElement(
-                                                tag = obj.optString("tag", ""),
-                                                id = obj.optString("id", ""),
-                                                classes = obj.optString("classes", ""),
-                                                htmlSnippet = obj.optString("htmlSnippet", ""),
-                                                computedText = obj.optString("computedText", "")
-                                            )
-                                        }
-                                        return true
-                                    }
-                                    return super.onConsoleMessage(consoleMessage)
+                val bindWebView: (WebView) -> Unit = { wv ->
+                    webViewRef = wv
+                    wv.webChromeClient = object : android.webkit.WebChromeClient() {
+                        override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
+                            val msg = consoleMessage?.message() ?: return false
+                            if (msg.startsWith("__OMNI_INSPECT__:")) {
+                                val jsonStr = msg.removePrefix("__OMNI_INSPECT__:")
+                                runCatching {
+                                    val obj = JSONObject(jsonStr)
+                                    inspectedElement = InspectedElement(
+                                        tag = obj.optString("tag", ""),
+                                        id = obj.optString("id", ""),
+                                        classes = obj.optString("classes", ""),
+                                        htmlSnippet = obj.optString("htmlSnippet", ""),
+                                        computedText = obj.optString("computedText", "")
+                                    )
                                 }
+                                return true
                             }
+                            return super.onConsoleMessage(consoleMessage)
                         }
-                    )
+                    }
+                }
+                if (chatContent != null) {
+                    chatContent(width, refreshTick, bindWebView)
+                } else {
+                    key(url, refreshTick) {
+                        LocalPreview(url, width.fillMaxSize(), onWebViewCreated = bindWebView)
+                    }
                 }
 
                 // Super Suite 1: Stylus Drawing Canvas Overlay
@@ -2751,9 +2761,13 @@ private fun PreviewScreen(
                         modifier = Modifier.size(32.dp)
                     )
                     Spacer(Modifier.height(8.dp))
-                    Text("No local preview running", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(if (status == "starting") "Preview is starting…" else "No local preview running",
+                        style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(4.dp))
-                    Text("Tap ▶ above to start npm run dev", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (status != "starting") {
+                        Text("Tap ▶ above to start npm run dev", style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }

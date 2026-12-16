@@ -14,11 +14,11 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError as UrlHTTPError
-from urllib.parse import parse_qs, quote, unquote, urlsplit
-from urllib.request import Request as UrlRequest, build_opener, urlopen
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.request import Request as UrlRequest, build_opener
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from core import LocalCore, BridgeError, HermesMemoryLedger
+from core import LocalCore, BridgeError, HermesMemoryLedger, WorktreePreviewScope
 from preview_handoff import valid_preview_path
 from oidc import NoRedirect, OIDCConfig, SECRET_RE, WorkspaceAuth, digest, https_url
 from pairing import PAIR_TTL, PairingAuth, PairingConfig
@@ -203,8 +203,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {'error': 'Account mode requires a separate preview origin'})
         if not isolated and not self._has_valid_auth():
             return self.reply(401, {'error': 'Invalid device token'})
-        name, separator, folder = project.partition('~')
-        scope = self.core.repository_scope(name, folder if separator else None)
+        scope = self.core.preview_scope(project)
         info = self.core.preview(scope)
         url_str = str(info.get('url') or '')
         if info.get('status') != 'running' or not url_str:
@@ -215,21 +214,21 @@ class Handler(BaseHTTPRequestHandler):
         if query_str:
             upstream += f'?{query_str}'
         body = None
-        if self.command in ('POST', 'PUT', 'PATCH'):
-            try:
-                n = int(self.headers.get('Content-Length', '0'))
-                if 0 < n <= 4 * 1024 * 1024:
-                    body = self.rfile.read(n)
-            except Exception:
-                pass
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            return self.reply(400, {'error': 'Invalid Preview request length'})
+        if not 0 <= length <= 4 * 1024 * 1024:
+            return self.reply(413, {'error': 'Preview request body is too large'})
+        if length:
+            body = self.rfile.read(length)
         fwd_headers = {}
         for h in ('Content-Type', 'Accept'):
             if self.headers.get(h):
                 fwd_headers[h] = self.headers.get(h)
         req = UrlRequest(upstream, data=body, headers=fwd_headers, method=self.command)
         try:
-            open_preview = build_opener(NoRedirect()).open if isolated else urlopen
-            with open_preview(req, timeout=10) as resp:
+            with build_opener(NoRedirect()).open(req, timeout=10) as resp:
                 data = resp.read()
                 if (self.headers.get('Sec-Fetch-Dest') == 'iframe'
                         and resp.headers.get_content_type() == 'text/html'):
@@ -256,7 +255,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
         except UrlHTTPError as e:
-            data = e.read()
+            with e:
+                data = e.read()
+            location = e.headers.get('Location')
+            if e.code in (301, 302, 303, 307, 308) and location:
+                try:
+                    if any(ord(char) < 32 or char in '\\' for char in location):
+                        raise ValueError('Invalid redirect')
+                    destination = urlsplit(urljoin(upstream, location))
+                    upstream_origin = f'127.0.0.1:{target_port}'
+                    if (destination.scheme != 'http' or destination.netloc != upstream_origin
+                            or not destination.path.startswith('/')):
+                        raise ValueError('Redirect outside preview')
+                except ValueError:
+                    return self.reply(502, {'error': 'The project redirected outside its Preview server'})
+                prefix = '/preview/' + quote(project, safe='')
+                self.send_response(e.code)
+                self.send_header('Location', urlunsplit(('', '', prefix + destination.path,
+                                                        destination.query, destination.fragment)))
+                self.send_header('Cache-Control', 'no-store')
+                if entry and not isolated:
+                    self.send_header('Set-Cookie', f'omnidev_preview_proj={project}; HttpOnly; SameSite=Lax; Path=/')
+                    self.send_header('Set-Cookie', f'omnidev_session={self._session_cookie_value()}; HttpOnly; SameSite=Lax; Path=/')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             self.send_response(e.code)
             self.send_header('Content-Type', e.headers.get('Content-Type', 'text/plain; charset=utf-8'))
             if isolated:
@@ -270,21 +293,30 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self.reply(502, {'error': f'Preview proxy failed: {e}'})
 
-    def _preview_access(self, scope, destination='/'):
+    def _preview_access(self, scope, destination='/', *, from_card=False):
         if not valid_preview_path(destination):
             raise BridgeError('Expected a plain preview path')
-        if self.core.preview(scope).get('status') != 'running':
+        if self.account_auth and not self.preview_origin:
+            raise BridgeError('Configure a separate HTTPS preview origin on the Bridge', 503)
+        info = self.core.preview(scope)
+        worktree = isinstance(scope, WorktreePreviewScope)
+        if from_card and worktree and info.get('status') == 'stopped':
+            info = self.core.start_preview(scope)
+        if info.get('status') == 'starting':
+            raise BridgeError('The Preview server is still starting. Try again when it is ready.', 409)
+        if info.get('status') != 'running':
             raise BridgeError('Start the repository dev server before opening a preview', 409)
+        if from_card:
+            self.core.check_preview_path(info, destination)
+        metadata = {'worktree': True} if worktree else {}
         project = quote(str(scope), safe='')
         if not self.account_auth:
-            return {'url': '/preview/' + project + destination}
-        if not self.preview_origin:
-            raise BridgeError('Configure a separate HTTPS preview origin on the Bridge', 503)
+            return {'url': '/preview/' + project + destination} | metadata
         ticket = self.account_auth.preview_ticket(self._account_session(), str(scope))
         url = self.preview_origin + '/_omnidev/open/' + project + '?ticket=' + quote(ticket)
         if destination != '/':
             url += '&path=' + quote(destination, safe='')
-        return {'url': url}
+        return {'url': url} | metadata
 
     def _isolated_preview(self, path, seg):
         if len(seg) == 3 and seg[:2] == ['_omnidev', 'open'] and self.command == 'GET':
@@ -612,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
                     destination = q['path'][0]
                     if not valid_preview_path(destination) or any(part.startswith('.') for part in destination.split('/')):
                         raise BridgeError('Expected a plain project path for Preview')
-                return self.reply(200, self._preview_access(scope, destination))
+                return self.reply(200, self._preview_access(scope, destination, from_card=True))
             if len(seg)==4 and seg[3]=='approvals' and method=='GET':
                 return self.reply(200,{'approvals':self.core.approvals(tid)})
             if len(seg)==4 and seg[3]=='question' and method=='POST':

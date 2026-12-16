@@ -1705,19 +1705,15 @@ dialog.wide-dialog {
 #sharedPreviewFrame:not([hidden]) { display: block; inline-size: 100%; max-block-size: 60dvh; object-fit: contain; cursor: crosshair; }
 #sharedPreviewFrame { aspect-ratio: 3 / 2; }
 
-#dlgProjectPreviewLink {
-  inline-size: 100%;
-  block-size: 100%;
-  max-inline-size: none;
-  max-block-size: none;
-  padding: 0;
-  border-radius: 0;
-}
-.preview-link-panel { display: flex; flex-direction: column; block-size: 100%; }
-.preview-link-panel .pane-head { flex-wrap: wrap; gap: 8px; }
-.preview-link-panel h1 { margin: 0; font-size: 1rem; }
-.preview-link-viewport { display: flex; justify-content: center; flex: 1; min-block-size: 0; background: var(--bg); }
-#previewLinkFrame { inline-size: 100%; block-size: 100%; border: 0; background: var(--surface); }
-.preview-link-viewport[data-viewport="tablet"] #previewLinkFrame { max-inline-size: 768px; }
-.preview-link-viewport[data-viewport="mobile"] #previewLinkFrame { max-inline-size: 375px; }
 #previewLinkStatus { padding: 4px 12px; }
+#previewChatActions[hidden] { display: none; }
+.chat-preview-card {
+  display: grid;
+  justify-items: start;
+  gap: 0.5rem;
+}
+
+.chat-preview-card p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

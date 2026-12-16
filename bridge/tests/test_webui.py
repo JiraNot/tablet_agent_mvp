@@ -2,18 +2,21 @@ import json
 import os
 import pathlib
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, urlopen
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from server import create_server
+from server import NoRedirect, create_server
 from runtime_temp import RETENTION_SECONDS, fcntl
 
 
@@ -128,6 +131,107 @@ class WebUiTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as e2:
             urlopen(req2, timeout=4)
         self.assertEqual(e2.exception.code, 503)
+
+    def test_preview_preserves_navigation_and_interactive_api_requests(self):
+        class ProjectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                redirect = {'/': '/demo/?mode=live#top', '/leave': 'https://outside.invalid/'}
+                if self.path in redirect:
+                    self.send_response(302)
+                    self.send_header('Location', redirect[self.path])
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.path.encode())
+
+            def do_DELETE(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+        project = ThreadingHTTPServer(('127.0.0.1', 0), ProjectHandler)
+        self.addCleanup(project.server_close)
+        self.addCleanup(project.shutdown)
+        threading.Thread(target=project.serve_forever, daemon=True).start()
+        self.core.create_project('demo')
+        auth = {'Authorization': 'Bearer ' + self.core.token}
+        base = self.base + '/preview/demo'
+        running = {'status': 'running', 'url': f'http://127.0.0.1:{project.server_port}'}
+        with mock.patch.object(self.core, 'preview', return_value=running):
+            opener = build_opener(NoRedirect())
+            with self.assertRaises(HTTPError) as match:
+                opener.open(Request(base + '/', headers=auth), timeout=4)
+            with match.exception as redirect:
+                self.assertEqual(redirect.code, 302)
+                self.assertEqual(redirect.headers['Location'], '/preview/demo/demo/?mode=live#top')
+                cookies = '; '.join(value.split(';')[0] for value in redirect.headers.get_all('Set-Cookie'))
+            with urlopen(Request(base + '/demo/app.js', headers={'Cookie': cookies}), timeout=4) as asset:
+                self.assertEqual(asset.read(), b'/demo/app.js')
+            with urlopen(Request(self.base + '/api/items', headers={'Cookie': cookies},
+                                 data=b'{"id":1}', method='DELETE'), timeout=4) as result:
+                self.assertEqual(result.read(), b'{"id":1}')
+            with self.assertRaises(HTTPError) as match:
+                opener.open(Request(base + '/leave', headers=auth), timeout=4)
+            with match.exception as rejected:
+                self.assertEqual(rejected.code, 502)
+                self.assertIsNone(rejected.headers.get('Location'))
+
+    def test_chat_preview_keeps_and_serves_the_task_worktree(self):
+        self.core.create_project('demo')
+        root = self.core.workspaces / 'demo'
+        (root / 'index.html').write_text('Main checkout')
+        for args in (['init', '-q'], ['add', 'index.html'],
+                     ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', 'commit', '-qm', 'Fixture']):
+            subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+        task = 'preview-worktree'
+        worktree = self.core.create_worktree('demo', task)
+        (worktree / 'index.html').write_text('Task worktree')
+        with self.core._db() as db:
+            db.execute("INSERT INTO tasks(id,project,prompt,agent,mode,status,created_at,updated_at) "
+                       "VALUES(?, 'demo', '/preview', 'codex', 'build', 'QUEUED', 0, 0)", (task,))
+        self.addCleanup(self.core.cleanup_worktree, 'demo', task)
+        self.core._worker(task)
+        self.assertEqual(self.core.task(task)['status'], 'COMPLETED')
+        self.assertTrue(worktree.is_dir())
+        event = next(event for event in self.core.events(task) if event['kind'] == 'preview.link')
+        auth = {'Authorization': 'Bearer ' + self.core.token}
+        endpoint = self.base + f'/v1/tasks/{task}/preview-link?seq={event["seq"]}'
+        scope, _ = self.core.preview_link_target(task, event['seq'])
+        self.core.stop_preview(scope)
+        self.core.active_worktrees.clear()  # Simulate reopening a saved card after Bridge restart.
+        with urlopen(Request(endpoint, headers=auth), timeout=5) as response:
+            link = json.load(response)
+        self.assertTrue(link['worktree'])
+        with urlopen(Request(self.base + link['url'], headers=auth), timeout=5) as response:
+            self.assertEqual(response.read(), b'Task worktree')
+        with self.assertRaises(HTTPError) as missing:
+            urlopen(Request(endpoint + '&path=/missing', headers=auth), timeout=5)
+        with missing.exception as response:
+            self.assertEqual(response.code, 404)
+        self.core.cleanup_worktree('demo', task)
+        with self.assertRaises(HTTPError) as removed:
+            urlopen(Request(endpoint, headers=auth), timeout=5)
+        with removed.exception as response:
+            self.assertEqual(response.code, 410)
+
+    def test_preview_reports_starting_until_the_dev_server_listens(self):
+        self.core.create_project('demo')
+        root = self.core.workspaces / 'demo'
+        with socket.socket() as available:
+            available.bind(('127.0.0.1', 0))
+            port = available.getsockname()[1]
+        command = [sys.executable, '-c', 'import time; time.sleep(30)']
+        self.addCleanup(self.core.stop_preview, 'demo')
+        # Keep the fake child alive without a listener and advance the startup deadline.
+        with mock.patch.object(self.core, '_detect_preview_command', return_value=(command, root, port, 'fixture')), \
+                mock.patch('core.time', wraps=time) as clock:
+            clock.monotonic.side_effect = [0.0, 13.0]
+            self.assertEqual(self.core.start_preview('demo', port)['status'], 'starting')
+        self.assertEqual(self.core.preview('demo')['status'], 'starting')
+        with ThreadingHTTPServer(('127.0.0.1', port), BaseHTTPRequestHandler):
+            self.assertEqual(self.core.preview('demo')['status'], 'running')
 
     def test_webhook_settings_masked_and_docker_and_export_download(self):
         import json

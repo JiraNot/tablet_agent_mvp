@@ -5,6 +5,7 @@ This is a self-contained Android MVP bridge, not a production multi-tenant servi
 from __future__ import annotations
 
 import errno
+import http.client
 import json
 import ipaddress
 import os
@@ -29,7 +30,7 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from contextlib import ExitStack, contextmanager
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import dev_tools
 from runtime_temp import RuntimeTemp
@@ -662,6 +663,10 @@ class RepositoryScope(str):
     """A validated tool target encoded as project~folder for process and preview routing."""
 
 
+class WorktreePreviewScope(str):
+    """A task's isolated Preview, encoded as project~~task."""
+
+
 class LocalCore:
     def __init__(self, home: Path, *, github_pat_repositories=(), github_pat=''):
         self.github_pat_repositories = frozenset(name.casefold() for name in github_pat_repositories)
@@ -685,7 +690,7 @@ class LocalCore:
         self.pending_steers: dict[str, tuple[str, int, str]] = {}
         self.thread_candidates: dict[str, str] = {}
         self.previews: dict[str, dict[str, Any]] = {}
-        self.preview_start_locks: dict[str, threading.Lock] = {}
+        self.preview_start_locks: dict[str, threading.RLock] = {}
         from run_preview import RunPreview
         self.run_preview = RunPreview(self)
         from preview_handoff import PreviewHandoffs
@@ -1185,6 +1190,9 @@ class LocalCore:
         return self._dispatch_webhook(url, 'OmniDev Studio Test', 'Webhook notifications are connected and working.')
 
     def _project(self, name: str) -> Path:
+        if isinstance(name, WorktreePreviewScope):
+            project, _, task_id = name.partition('~~')
+            return self._preview_worktree(project, task_id)
         if isinstance(name, RepositoryScope):
             project, _, folder = name.partition('~')
             return self._repository_path(project, folder)
@@ -1234,6 +1242,39 @@ class LocalCore:
         if self._repository_names(self._project(project)):
             raise BridgeError('Select a repository for this project')
         return project
+
+    def _preview_worktree(self, project: str, task_id: str) -> Path:
+        base = self._project(project)
+        root = base / '.worktrees'
+        active = self.active_worktrees.get(task_id)
+        path = active if active and active.parent == root else root / f'task-{task_id}'
+        if (not NAME_RE.fullmatch(task_id) or root.is_symlink()
+                or path.is_symlink() or not path.is_dir() or not (path / '.git').is_file()
+                or (path / '.git').is_symlink()):
+            raise BridgeError('This task worktree is no longer available for Preview', 410)
+        return path
+
+    def task_preview_scope(self, project: str, task_id: str, repository: str = '', *, worktree=False) -> str:
+        scope = self.repository_scope(project, repository or None)
+        if not repository and (worktree or task_id in self.active_worktrees):
+            self._preview_worktree(project, task_id)
+            return WorktreePreviewScope(f'{project}~~{task_id}')
+        return scope
+
+    def preview_scope(self, target: str) -> str:
+        project, separator, task_id = target.partition('~~')
+        if separator:
+            if not NAME_RE.fullmatch(task_id) or self.task(task_id)['project'] != project:
+                raise BridgeError('Preview task does not belong to this project', 404)
+            return self.task_preview_scope(project, task_id, worktree=True)
+        project, separator, repository = target.partition('~')
+        return self.repository_scope(project, repository if separator else None)
+
+    def _has_worktree_preview(self, task_id: str) -> bool:
+        with self._db() as db:
+            rows = db.execute("SELECT message FROM events WHERE task_id=? AND kind IN "
+                              "('preview.link','preview.handoff')", (task_id,))
+            return any(json.loads(row['message']).get('worktree') for row in rows)
 
     def _file(self, project: str, rel: str) -> Path:
         base = self._project(project).resolve()
@@ -1871,7 +1912,8 @@ class LocalCore:
         if row is None:
             raise BridgeError('Preview card not found in this conversation', 404)
         link = json.loads(row['message'])
-        return self.repository_scope(row['project'], link['repository'] or None), link['path']
+        return self.task_preview_scope(row['project'], task_id, link['repository'],
+                                       worktree=link.get('worktree', False)), link['path']
 
     @staticmethod
     def _question_details(text: str) -> tuple[str, dict[str, Any] | None]:
@@ -2293,15 +2335,19 @@ class LocalCore:
 
     def create_worktree(self, project: str, task_id: str) -> Path:
         base = self._project(project)
+        if not NAME_RE.fullmatch(task_id):
+            raise BridgeError('Invalid worktree task ID')
         git_cmd = shutil.which('git') or 'git'
         if not (base / '.git').exists():
             raise BridgeError('Git repository required for worktree isolation')
         wt_root = base / '.worktrees'
+        if wt_root.is_symlink():
+            raise BridgeError('Worktree directory cannot be a symbolic link', 403)
         wt_root.mkdir(parents=True, exist_ok=True)
-        wt_dir = wt_root / f'task-{task_id[:8]}'
-        if wt_dir.exists():
-            shutil.rmtree(wt_dir, ignore_errors=True)
-        branch = f'agent/task-{task_id[:8]}'
+        wt_dir = wt_root / f'task-{task_id}'
+        if wt_dir.exists() or wt_dir.is_symlink():
+            raise BridgeError('This task worktree already exists', 409)
+        branch = f'agent/task-{task_id}'
         subprocess.run([git_cmd, 'branch', '-D', branch], cwd=base, capture_output=True, timeout=10)
         res = subprocess.run([git_cmd, 'worktree', 'add', '-b', branch, str(wt_dir)], cwd=base, capture_output=True, text=True, timeout=20)
         if res.returncode != 0:
@@ -2311,17 +2357,26 @@ class LocalCore:
         return wt_dir
 
     def cleanup_worktree(self, project: str, task_id: str):
+        scope = WorktreePreviewScope(f'{project}~~{task_id}')
         with self.lock:
-            wt_dir = self.active_worktrees.pop(task_id, None)
-        if not wt_dir or not wt_dir.exists():
-            return
-        try:
-            base = self._project(project)
-            git_cmd = shutil.which('git') or 'git'
-            subprocess.run([git_cmd, 'worktree', 'remove', '--force', str(wt_dir)], cwd=base, capture_output=True, timeout=15)
-            shutil.rmtree(wt_dir, ignore_errors=True)
-        except Exception:
-            pass
+            start_lock = self.preview_start_locks.setdefault(scope, threading.RLock())
+        with start_lock:
+            try:
+                wt_dir = self._preview_worktree(project, task_id)
+            except BridgeError:
+                return
+            self.stop_preview(scope)
+            try:
+                base = self._project(project)
+                git_cmd = shutil.which('git') or 'git'
+                subprocess.run([git_cmd, 'worktree', 'remove', '--force', str(wt_dir)], cwd=base, capture_output=True, timeout=15)
+                shutil.rmtree(wt_dir, ignore_errors=True)
+                if not wt_dir.exists():
+                    with self.lock:
+                        if self.active_worktrees.get(task_id) == wt_dir:
+                            self.active_worktrees.pop(task_id)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def list_worktrees(self, project: str) -> list[dict[str, Any]]:
         base = self._project(project)
@@ -3877,13 +3932,22 @@ class LocalCore:
         pending_interaction = None
         try:
             if self.task(task_id)['status']=='CANCELLED': return
+            if task_id not in self.active_worktrees and self._has_worktree_preview(task_id):
+                project_path = self._preview_worktree(project_name, task_id)
+                with self.lock:
+                    self.active_worktrees[task_id] = project_path
             effective_prompt = turn_prompt if (turn_prompt and turn_prompt.strip()) else rec['prompt']
             if self._is_coolify_report_prompt(effective_prompt):
                 self._run_coolify_report(task_id, project_name)
                 return
             preview_request = self._chat_preview_request(effective_prompt)
             if preview_request is not None:
-                self._open_chat_preview(rec, preview_request, preview_repository)
+                try:
+                    self._open_chat_preview(rec, preview_request, preview_repository)
+                except BridgeError as error:
+                    if self.task(task_id)['status'] != 'CANCELLED':
+                        self.append(task_id, 'error', str(error))
+                        self.set_status(task_id, 'FAILED', error=str(error))
                 return
             git_request = self._chat_github_push(effective_prompt)
             if git_request:
@@ -4157,7 +4221,8 @@ class LocalCore:
             try:
                 with self.lock:
                     self.live_streams.pop(task_id, None)
-                self.cleanup_worktree(project_name, task_id)
+                if task_id not in self.active_worktrees or not self._has_worktree_preview(task_id):
+                    self.cleanup_worktree(project_name, task_id)
                 with self.lock:
                     self.chat_workers.discard(task_id)
                     if pending_interaction is not None:
@@ -4310,9 +4375,52 @@ class LocalCore:
             p=item['process']
             logs = list(item.get('logs', []))
             if p.poll() is None:
-                return {'status':'running','url':f'http://127.0.0.1:{item["port"]}','stack':item.get('stack','node'),'logs':logs}
+                if not item.get('ready'):
+                    try:
+                        with socket.create_connection(('127.0.0.1', item['port']), timeout=0.2):
+                            item['ready'] = True
+                    except OSError:
+                        pass
+                return {'status': 'running' if item.get('ready') else 'starting',
+                        'url': f'http://127.0.0.1:{item["port"]}', 'stack': item.get('stack', 'node'), 'logs': logs}
             self.previews.pop(project,None)
         return {'status':'stopped','exit_code':p.returncode,'logs':logs}
+
+    @staticmethod
+    def check_preview_path(info, path):
+        """Check the requested document without reading its body or following external redirects."""
+        origin = urlsplit(info['url'])
+        port = origin.port
+        destination = origin._replace(path=path, query='', fragment='')
+        deadline = time.monotonic() + 5
+        for _ in range(5):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            connection = http.client.HTTPConnection('127.0.0.1', port, timeout=remaining)
+            try:
+                connection.request('GET', destination.path + ('?' + destination.query if destination.query else ''),
+                                   headers={'Accept': 'text/html'})
+                response = connection.getresponse()
+                status = response.status
+                location = response.getheader('Location')
+            except (OSError, http.client.HTTPException, ValueError) as error:
+                raise BridgeError('The Preview page did not respond. Check the dev server logs.', 503) from error
+            finally:
+                connection.close()
+            if status in (301, 302, 303, 307, 308) and location:
+                try:
+                    resolved = urlsplit(urljoin(destination.geturl(), location))
+                except ValueError as error:
+                    raise BridgeError('The Preview page returned an invalid redirect', 502) from error
+                if (resolved.scheme, resolved.netloc) != (origin.scheme, origin.netloc):
+                    raise BridgeError('The project redirected outside its Preview server', 502)
+                destination = resolved
+                continue
+            if status >= 400:
+                raise BridgeError(f'Preview page {path} returned HTTP {status}', status)
+            return
+        raise BridgeError('The Preview page did not resolve. Check its redirects and dev server logs.', 502)
 
     def _detect_preview_command(self, base: Path, port: int | None) -> tuple[list[str], Path, int, str]:
         # 1. Root package.json scripts.dev
@@ -4376,20 +4484,27 @@ class LocalCore:
 
     def start_preview(self, project: str, port: int | None = None):
         with self.lock:
-            start_lock = self.preview_start_locks.setdefault(project, threading.Lock())
+            start_lock = self.preview_start_locks.setdefault(project, threading.RLock())
         with start_lock:
             return self._start_preview(project, port)
 
     def _start_preview(self, project: str, port: int | None = None):
         base=self._project(project)
         current=self.preview(project)
-        if current['status']=='running':return current
-        if isinstance(project, RepositoryScope) and port is None:
+        if current['status'] in ('starting', 'running'):
+            return current
+        if isinstance(project, (RepositoryScope, WorktreePreviewScope)) and port is None:
             with socket.socket() as available:
                 available.bind(('127.0.0.1', 0))
                 port = available.getsockname()[1]
         dev_cmd, cwd_path, resolved_port, stack = self._detect_preview_command(base, port)
         if not 1024<=resolved_port<=65535:raise BridgeError('Port must be 1024-65535')
+        with socket.socket() as available:
+            available.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                available.bind(('127.0.0.1', resolved_port))
+            except OSError as error:
+                raise BridgeError('The Preview port is already in use', 409) from error
         env=os.environ.copy();env.update({'PORT':str(resolved_port),'HOST':'127.0.0.1','HOSTNAME':'127.0.0.1'})
         popen_kwargs: dict[str, Any] = {
             'cwd': cwd_path,
@@ -4417,24 +4532,21 @@ class LocalCore:
         self._register_pid(f'preview:{project}', proc, Path(dev_cmd[0]).stem or 'preview')
         with self.lock:self.previews[project]={'process':proc,'port':resolved_port,'stack':stack,'logs':log_buf}
         deadline = time.monotonic() + 12.0
-        status = 'starting'
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 with self.lock:self.previews.pop(project,None)
                 self._unregister_pid(f'preview:{project}')
                 err_tail = '\n'.join(list(log_buf)[-10:])
                 raise BridgeError(f'Preview server exited early (code {proc.returncode}): {err_tail[:300]}', 500)
-            try:
-                with socket.create_connection(('127.0.0.1', resolved_port), timeout=0.2):
-                    status = 'running'
-                    break
-            except OSError:
-                time.sleep(0.15)
-        return {'status':status,'url':f'http://127.0.0.1:{resolved_port}','stack':stack,'logs':list(log_buf),'note':'Framework must bind 127.0.0.1 and respect PORT'}
+            current = self.preview(project)
+            if current['status'] == 'running':
+                break
+            time.sleep(0.15)
+        return self.preview(project) | {'note': 'Framework must bind 127.0.0.1 and respect PORT'}
 
     def stop_preview(self,project:str):
         with self.lock:
-            start_lock = self.preview_start_locks.setdefault(project, threading.Lock())
+            start_lock = self.preview_start_locks.setdefault(project, threading.RLock())
         with start_lock:
             with self.lock:
                 p = self.previews.pop(project, None)
@@ -6493,7 +6605,7 @@ if __name__ == '__main__':
             if requested_repo not in ('', 'root'):
                 raise BridgeError('This project only has a root Preview')
             repository = ''
-        scope = self.repository_scope(project, repository or None)
+        scope = self.task_preview_scope(project, task_id, repository)
         status = self.preview(scope)
         if status['status'] == 'running' and not status.get('url'):
             raise BridgeError('The dev server has no Preview URL')
@@ -6506,13 +6618,14 @@ if __name__ == '__main__':
             status = self.start_preview(scope)
         if status['status'] != 'running' or not status.get('url'):
             raise BridgeError('The dev server is still starting. Check Run & Preview logs before opening it.')
+        self.check_preview_path(status, destination)
         with self.lock:
             if self.task(task_id)['status'] == 'CANCELLED':
                 return
             label = repository or project
             message = f'Preview is ready for {label}.'
             self.append(task_id, 'message', f'{message}\nPREVIEW_LINK: {repository or "root"} {destination}')
-            self.set_status(task_id, 'COMPLETED', result=message, verification='Bridge confirmed the repository dev server is running.')
+            self.set_status(task_id, 'COMPLETED', result=message, verification='Bridge checked the requested Preview page.')
 
     @staticmethod
     def _is_coolify_report_prompt(prompt: str) -> bool:

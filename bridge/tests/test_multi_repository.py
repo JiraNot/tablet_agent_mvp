@@ -90,6 +90,7 @@ class MultiRepositoryTests(unittest.TestCase):
         page = frontend / 'templates' / 'buildnow'
         page.mkdir(parents=True)
         (page / 'index.html').write_text('Buildnow test page')
+        (frontend / 'details.html').write_text('Details test page')
         asset = frontend / '_next'
         asset.mkdir()
         (asset / 'fixture.css').write_text('body { color: blue; }')
@@ -341,6 +342,9 @@ class MultiRepositoryTests(unittest.TestCase):
         self.start_server()
         self.existing_checkouts()
         self.core.group_projects('shop', list(self.folders))
+        page = self.core.workspaces / 'shop' / 'frontend' / 'templates' / 'buildnow'
+        page.mkdir(parents=True)
+        (page / 'index.html').write_text('Buildnow test page')
         with patch.object(self.core.adapters['codex'], 'is_available', return_value=False):
             result = json.loads(self.request('/v1/tasks', 'POST', {
                 'project': 'shop', 'mode': 'build', 'prompt': 'พรีวิวเว็บให้ดู',
@@ -358,6 +362,14 @@ class MultiRepositoryTests(unittest.TestCase):
             links = [json.loads(e['message']) for e in self.core.events(followup['id']) if e['kind'] == 'preview.link']
             self.assertEqual(links[-1], {'repository': 'frontend', 'path': '/templates/buildnow'})
             self.assertEqual(self.core.preview(self.core.repository_scope('shop', 'api'))['status'], 'stopped')
+            missing = self.core.start_task('shop', '/preview frontend /missing', 'plan',
+                                          task_id=result['id'], preview_repository='api')
+            failed = self.wait_for_task(missing['id'])
+            self.assertEqual(failed['status'], 'FAILED')
+            self.assertIn('HTTP 404', failed['error'])
+            self.assertTrue(any(e['kind'] == 'error' and 'HTTP 404' in e['message']
+                                for e in self.core.events(missing['id'])))
+            self.assertEqual(len([e for e in self.core.events(missing['id']) if e['kind'] == 'preview.link']), len(links))
 
     def test_queued_chat_preview_keeps_repository_selected_at_submission(self):
         self.existing_checkouts()
@@ -371,7 +383,10 @@ class MultiRepositoryTests(unittest.TestCase):
             release.wait(timeout=5)
             return 0, 'Fixture turn'
 
-        with patch.object(self.core.adapters['codex'], 'is_available', return_value=True),                 patch.object(self.core, '_run', side_effect=run),                 patch.object(self.core, 'start_preview', return_value={'status': 'running', 'url': 'http://127.0.0.1:39999'}) as start:
+        with patch.object(self.core.adapters['codex'], 'is_available', return_value=True), \
+                patch.object(self.core, '_run', side_effect=run), \
+                patch.object(self.core, 'check_preview_path'), \
+                patch.object(self.core, 'start_preview', return_value={'status': 'running', 'url': 'http://127.0.0.1:39999'}) as start:
             first = self.core.start_task('shop', 'fixture build')
             try:
                 self.assertTrue(began.wait(timeout=3))

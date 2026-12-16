@@ -268,6 +268,7 @@ async function switchView(view) {
   if (state.view === 'files' && view !== 'files' && isEnvFile(state.editingFile) && !$('fileEditor').readOnly) {
     setEnvironmentVisibility(false);
   }
+  if (state.view === 'preview' && view !== 'preview') clearChatPreview();
   state.view = view;
   $('appShell').classList.toggle('settings-open', view === 'settings');
   const main = $('mainContent');
@@ -456,6 +457,7 @@ function repositoryToolRoot() {
 }
 
 function resetRepositoryTools() {
+  clearChatPreview();
   clearTimeout(state.termTimer);
   state.termSeq = 0;
   $('terminalOutput').textContent = '';
@@ -2635,10 +2637,34 @@ function applyPreviewControlState(running, proxyUrl, labelText, logsText) {
 async function loadPreview(forceReload = false) {
   if (!state.selectedProject) return false;
   const root = repositoryToolRoot();
+  const worktree = activePreviewLink?.root === root && activePreviewLink.worktree ? activePreviewLink : null;
+  if (worktree) {
+    applyPreviewControlState(true, worktree.url, 'Task worktree Preview', '');
+    $('btnPreviewStop').hidden = true;
+    $('btnPreviewLogsToggle').hidden = true;
+    $('previewLogs').hidden = true;
+    if (forceReload) {
+      const entry = await api('GET', worktree.requestPath);
+      if (activePreviewLink !== worktree) return false;
+      const refreshed = new URL(entry.url, window.location.href);
+      if (refreshed.origin !== previewLinkOrigin) throw new Error('Invalid Preview origin');
+      worktree.url = refreshed.href;
+      $('previewFrame').src = worktree.url;
+    }
+    return true;
+  }
   const key = state.selectedRepository ? `${state.selectedProject}~${state.selectedRepository}` : state.selectedProject;
   const p = await api('GET', `${root}/preview`);
   if (root !== repositoryToolRoot()) return false;
   const running = Boolean(p.status === 'running' && p.url);
+  const fromChat = activePreviewLink?.root === root ? activePreviewLink : undefined;
+  if (fromChat && running) {
+    applyPreviewControlState(true, fromChat.url, `Preview running · ${p.stack || 'dev'}`, (p.logs || []).join('\n'));
+    lastPreviewRoot = root;
+    if (forceReload) $('previewFrame').src = fromChat.url;
+    return true;
+  }
+  if (fromChat) clearChatPreview();
   let proxyUrl = `/preview/${encodeURIComponent(key)}/`;
   if (running && state.authMode !== 'device') {
     try {
@@ -2650,9 +2676,15 @@ async function loadPreview(forceReload = false) {
     }
     if (root !== repositoryToolRoot()) return false;
   }
-  const label = running ? `Preview running · ${p.stack || 'dev'}` : 'Preview stopped';
+  const label = running ? `Preview running · ${p.stack || 'dev'}`
+    : p.status === 'starting' ? 'Preview starting…' : 'Preview stopped';
   const logs = (p.logs || []).join('\n');
   applyPreviewControlState(running, proxyUrl, label, logs);
+  if (p.status === 'starting') {
+    $('btnPreviewStart').hidden = true;
+    $('btnPreviewStop').hidden = false;
+    $('btnPreviewReload').hidden = false;
+  }
   if (running) lastPreviewRoot = root;
   if (running && forceReload && state.authMode === 'device') {
     $('previewFrame').src = `${proxyUrl}?_t=${Date.now()}`;
@@ -2706,7 +2738,7 @@ $('btnPreviewStart').addEventListener('click', () => safeRun(async () => {
   }
 }));
 
-$('btnPreviewReload').addEventListener('click', () => safeRun(() => loadPreview(true)));
+$('btnPreviewReload').addEventListener('click', () => safeRun(() => activePreviewLink?.ready ? sendPreviewLinkCommand('omnidev-preview-reload') : loadPreview(true)));
 $('btnPreviewOpen').addEventListener('click', (event) => {
   if (state.authMode === 'device') return;
   event.preventDefault();
@@ -2714,7 +2746,8 @@ $('btnPreviewOpen').addEventListener('click', (event) => {
   const popup = window.open('about:blank', '_blank');
   if (!popup) return showToast('Allow a new tab to open the preview');
   popup.opener = null;
-  return api('GET', `${repositoryToolRoot()}/preview/access`).then(({url}) => {
+  const target = activePreviewLink?.requestPath || `${repositoryToolRoot()}/preview/access`;
+  return api('GET', target).then(({url}) => {
     popup.location.replace(url);
   }).catch((error) => {
     popup.close();
@@ -3810,22 +3843,26 @@ function updatePreviewLinkStatus(message = '') {
 
 function setPreviewLinkControls(ready, canGoBack = false) {
   $('btnPreviewLinkBack').disabled = !ready || !canGoBack;
-  $('btnPreviewLinkReload').disabled = !ready;
   $('btnPreviewLinkReport').disabled = !ready;
 }
 
 function sendPreviewLinkCommand(command) {
-  if (previewLinkOrigin && $('dlgProjectPreviewLink').open) {
-    $('previewLinkFrame').contentWindow?.postMessage(command, previewLinkOrigin);
+  if (previewLinkOrigin && state.view === 'preview') {
+    $('previewFrame').contentWindow?.postMessage(command, previewLinkOrigin);
   }
 }
 
 window.addEventListener('message', event => {
-  if (event.origin !== previewLinkOrigin || event.source !== $('previewLinkFrame').contentWindow ||
-      !activePreviewLink || !$('dlgProjectPreviewLink').open) return;
+  if (event.origin !== previewLinkOrigin || event.source !== $('previewFrame').contentWindow ||
+      !activePreviewLink || state.view !== 'preview') return;
   const data = event.data;
   const current = activePreviewLink;
   if (data?.type === 'omnidev-preview-state') {
+    clearTimeout(current.readyTimeout);
+    if (!current.ready) {
+      current.ready = true;
+      updatePreviewLinkStatus();
+    }
     const path = previewLinkPath(data.path);
     if (path) {
       if (current.restore?.path === path) {
@@ -3844,12 +3881,12 @@ window.addEventListener('message', event => {
     const errors = Number.isSafeInteger(data.errors) ? Math.max(0, Math.min(data.errors, 999)) : 0;
     const details = `Preview issue on ${current.repository || current.project} ${path}\nElement: ${selector}\nBrowser errors observed: ${errors}`;
     setChatDraft([$('promptInput').value, details].filter(Boolean).join('\n\n'));
-    $('dlgProjectPreviewLink').close();
+    void switchView('chat');
     $('promptInput').focus();
     showToast('Issue added to the draft. Describe the problem or attach a screenshot before sending.');
   }
 });
-$('previewLinkFrame').addEventListener('load', () => {
+$('previewFrame').addEventListener('load', () => {
   if (activePreviewLink?.picking) {
     activePreviewLink.picking = false;
     $('btnPreviewLinkReport').textContent = 'Report issue';
@@ -3858,7 +3895,7 @@ $('previewLinkFrame').addEventListener('load', () => {
   sendPreviewLinkCommand('omnidev-preview-status');
 });
 $('btnPreviewLinkBack').addEventListener('click', () => sendPreviewLinkCommand('omnidev-preview-back'));
-$('btnPreviewLinkReload').addEventListener('click', () => sendPreviewLinkCommand('omnidev-preview-reload'));
+$('btnPreviewBackToChat').addEventListener('click', () => void switchView('chat'));
 $('btnPreviewLinkReport').addEventListener('click', () => {
   if (!activePreviewLink) return;
   const picking = activePreviewLink.picking = !activePreviewLink.picking;
@@ -3866,10 +3903,6 @@ $('btnPreviewLinkReport').addEventListener('click', () => {
   updatePreviewLinkStatus(picking ? 'Select the part of the page you want to report.' : '');
   sendPreviewLinkCommand(picking ? 'omnidev-preview-pick' : 'omnidev-preview-cancel-pick');
 });
-$('previewLinkViewport').addEventListener('change', () => {
-  $('previewLinkViewportWrap').dataset.viewport = $('previewLinkViewport').value;
-});
-
 async function pollPreviewBuild(current) {
   if (current.polling || !$('previewLinkAutoReload').checked) return;
   current.polling = true;
@@ -3891,13 +3924,15 @@ function previewLinkCard(event, task) {
   try { reference = JSON.parse(event.message); } catch { return null; }
   if (!task || !Number.isSafeInteger(event.seq) || !reference?.path) return null;
   const card = document.createElement('div');
-  card.className = 'msg-assistant-card';
+  card.className = 'msg-assistant-card chat-preview-card';
+  const title = document.createElement('strong');
+  title.textContent = 'Live website';
   const details = document.createElement('p');
   details.textContent = (reference.repository || state.selectedProject) + ' · ' + reference.path;
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'primary-btn small';
-  button.textContent = 'Open Preview';
+  button.textContent = 'Open in Run & Preview';
   button.addEventListener('click', () => safeRun(async () => {
     button.disabled = true;
     try {
@@ -3906,18 +3941,34 @@ function previewLinkCard(event, task) {
       const key = `${draftKey}:${event.seq}`;
       const restore = previewLinkBookmark?.key === key ? previewLinkBookmark : null;
       const path = `/v1/tasks/${encodeURIComponent(task)}/preview-link?seq=${event.seq}`;
-      const result = await api('GET', path + (restore ? `&path=${encodeURIComponent(restore.path)}` : ''));
-      if (task !== state.selectedTask || state.view !== 'chat') return;
+      const requestPath = path + (restore ? `&path=${encodeURIComponent(restore.path)}` : '');
+      const result = await api('GET', requestPath);
+      if (project !== state.selectedProject || task !== state.selectedTask || state.view !== 'chat') return;
       const url = new URL(result.url, window.location.href);
       if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Invalid Preview URL');
-      const dialog = $('dlgProjectPreviewLink');
+      const repository = reference.repository || '';
+      if (repository !== state.selectedRepository) {
+        state.selectedRepository = repository;
+        $('repositorySelect').value = repository;
+        resetRepositoryTools();
+      } else {
+        clearChatPreview();
+      }
       previewLinkOrigin = url.origin;
-      const current = { task, project, repository: reference.repository, path: reference.path, draftKey, key, restore };
+      const current = { task, project, repository, path: reference.path, draftKey, key, restore,
+        root: repositoryToolRoot(), url: url.href, requestPath, worktree: result.worktree === true };
       activePreviewLink = current;
-      updatePreviewLinkStatus();
+      $('previewChatActions').hidden = false;
+      $('previewFrame').setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+      updatePreviewLinkStatus('Loading the live website…');
+      current.readyTimeout = setTimeout(() => {
+        if (activePreviewLink === current && !current.ready) {
+          updatePreviewLinkStatus('Preview did not finish loading. Use Reload or check the dev server logs.');
+        }
+      }, 12000);
       setPreviewLinkControls(false);
-      if (!dialog.open) dialog.showModal();
-      $('previewLinkFrame').src = url.href;
+      await switchView('preview');
+      if (activePreviewLink !== current) return;
       clearInterval(previewLinkPoll);
       previewLinkPoll = setInterval(() => pollPreviewBuild(current), 3000);
       void pollPreviewBuild(current);
@@ -3925,17 +3976,23 @@ function previewLinkCard(event, task) {
       button.disabled = false;
     }
   }));
-  card.append(details, button);
+  card.append(title, details, button);
   return card;
 }
-$('dlgProjectPreviewLink').addEventListener('close', () => {
+function clearChatPreview() {
+  if (!activePreviewLink) return;
   previewLinkOrigin = '';
+  clearTimeout(activePreviewLink?.readyTimeout);
   activePreviewLink = undefined;
   clearInterval(previewLinkPoll);
   $('btnPreviewLinkReport').textContent = 'Report issue';
   setPreviewLinkControls(false);
-  $('previewLinkFrame').removeAttribute('src');
-});
+  $('previewChatActions').hidden = true;
+  $('btnPreviewLogsToggle').hidden = false;
+  updatePreviewLinkStatus();
+  applyPreviewControlState(false, '', 'Preview stopped', '');
+  $('previewFrame').removeAttribute('sandbox');
+}
 
 // The browser lives on the Bridge. Closing this viewer does not release it.
 const sharedPreviewDialog = $('dlgSharedPreview');

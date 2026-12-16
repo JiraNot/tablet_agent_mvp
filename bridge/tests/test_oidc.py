@@ -138,9 +138,11 @@ class AccountHTTPTests(LoopbackHTTP, unittest.TestCase):
                        "VALUES('preview-task','fixture','Preview','codex','build','COMPLETED',0,0)")
         self.core.append('preview-task', 'message', 'Ready\nPREVIEW_LINK: root /templates/buildnow')
         seq = self.core.events('preview-task')[-1]['seq']
-        with patch.object(self.core, 'preview', return_value={'status': 'running', 'url': 'http://127.0.0.1:29999'}):
+        with patch.object(self.core, 'preview', return_value={'status': 'running', 'url': 'http://127.0.0.1:29999'}), \
+                patch.object(self.core, 'check_preview_path') as check:
             status, _, body = self.request('GET', f'/v1/tasks/preview-task/preview-link?seq={seq}', cookie=web)
             self.assertEqual(status, 200)
+            check.assert_called_once_with({'status': 'running', 'url': 'http://127.0.0.1:29999'}, '/templates/buildnow')
             url = urlsplit(body['url'])
             target = url.path + '?' + url.query
             self.assertEqual(self.request('GET', target.split('&path=', 1)[0] + '&path=//outside.test', host=url.netloc)[0], 400)
